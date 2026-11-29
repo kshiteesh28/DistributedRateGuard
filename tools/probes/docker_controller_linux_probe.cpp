@@ -44,13 +44,19 @@ struct Checks final {
   bool observed_exit_proven{};
   bool pending_exit_proven{};
   bool repeat_stop_acknowledged{};
-  std::array<std::string, 8> status{
-      "not_run", "not_run", "not_run", "not_run", "not_run", "not_run", "not_run", "not_run"};
+  bool domain_inventory_exact_container{};
+  bool create_name_identity_match{};
+  bool wrong_policy_conflict_no_binding{};
+  bool never_created_name_not_found{};
+  std::array<std::string, 12> status{
+      "not_run", "not_run", "not_run", "not_run", "not_run", "not_run",
+      "not_run", "not_run", "not_run", "not_run", "not_run", "not_run"};
 
   [[nodiscard]] bool All() const noexcept {
     return pending_running && observed_running && tampered_stop_rejected &&
            original_still_running && stop_acknowledged && observed_exit_proven &&
-           pending_exit_proven && repeat_stop_acknowledged;
+           pending_exit_proven && repeat_stop_acknowledged && domain_inventory_exact_container &&
+           create_name_identity_match && wrong_policy_conflict_no_binding && never_created_name_not_found;
   }
 };
 
@@ -181,6 +187,39 @@ bool ValidApiVersion(std::string_view value) noexcept {
   });
 }
 
+bool ValidCreateName(std::string_view name, const DockerTargetBinding& binding,
+                     const OperationId& operation) noexcept {
+  auto hex = [](const auto& bytes) {
+    constexpr char digits[] = "0123456789abcdef";
+    std::string result;
+    result.reserve(bytes.size() * 2);
+    for (const auto byte : bytes) {
+      result.push_back(digits[byte >> 4]);
+      result.push_back(digits[byte & 0x0f]);
+    }
+    return result;
+  };
+  try {
+    const bool operation_zero = std::all_of(operation.begin(), operation.end(), [](auto b) { return b == 0; });
+    const bool domain_zero = std::all_of(binding.domain_id.begin(), binding.domain_id.end(), [](auto b) { return b == 0; });
+    const bool epoch_zero = std::all_of(binding.epoch_id.begin(), binding.epoch_id.end(), [](auto b) { return b == 0; });
+    if (operation_zero || domain_zero || epoch_zero) return false;
+    return name == "rg1-" + hex(binding.domain_id) + "-" + hex(binding.epoch_id) + "-" + hex(operation);
+  } catch (...) { return false; }
+}
+
+template <class Bytes>
+std::string HexLower(const Bytes& bytes) {
+  constexpr char digits[] = "0123456789abcdef";
+  std::string result;
+  result.reserve(bytes.size() * 2);
+  for (const auto byte : bytes) {
+    result.push_back(digits[byte >> 4]);
+    result.push_back(digits[byte & 0x0f]);
+  }
+  return result;
+}
+
 template <std::size_t N>
 bool ParseHex(const Json& object, const char* key, std::array<std::uint8_t, N>& out) {
   std::string text;
@@ -202,12 +241,12 @@ bool ParseHex(const Json& object, const char* key, std::array<std::uint8_t, N>& 
 bool ParseFixture(const Json& root, std::string& socket, std::string& api,
                   DockerTargetBinding& binding, ObservedContainerTarget& observed,
                   ClockIdentity& clock_id, LinuxPidNamespaceIdentity& observer_ns,
-                  OperationId& stop_op) {
+                  OperationId& stop_op, DockerCreateIntentIdentity& create_intent) {
   if (!ExactKeys(root, {"schema_version", "socket_path", "api_version", "binding",
                         "recorded_process", "expected_clock_identity",
-                        "expected_observer_pid_namespace", "stop_operation_id"})) return false;
+                        "expected_observer_pid_namespace", "stop_operation_id", "create_intent"})) return false;
   std::uint32_t schema{};
-  if (!ReadUnsigned(root, "schema_version", schema) || schema != 1 ||
+  if (!ReadUnsigned(root, "schema_version", schema) || schema != 2 ||
       !ReadString(root, "socket_path", socket, 107) || socket.front() != '/' ||
       !ReadString(root, "api_version", api, 16) || !ValidApiVersion(api)) return false;
 
@@ -224,6 +263,21 @@ bool ParseFixture(const Json& root, std::string& socket, std::string& api,
       !ReadString(b, "participant_id", binding.participant_id, 64) ||
       !ReadString(b, "container_id", binding.container_id, 64)) return false;
   binding.role = ParticipantRole::Replica;
+
+  const auto& ci = root.at("create_intent");
+  if (!ExactKeys(ci, {"create_operation_id", "create_name"}) ||
+      !ParseHex(ci, "create_operation_id", create_intent.create_operation_id) ||
+      std::all_of(create_intent.create_operation_id.begin(), create_intent.create_operation_id.end(), [](auto b) { return b == 0; }) ||
+      !ReadString(ci, "create_name", create_intent.create_name, 128)) return false;
+  create_intent.domain_id = binding.domain_id;
+  create_intent.epoch_id = binding.epoch_id;
+  create_intent.authority_incarnation = binding.authority_incarnation;
+  create_intent.policy_digest = binding.policy_digest;
+  create_intent.role = binding.role;
+  create_intent.slot_id = binding.slot_id;
+  create_intent.participant_id = binding.participant_id;
+  create_intent.incarnation = binding.incarnation;
+  if (!ValidCreateName(create_intent.create_name, binding, create_intent.create_operation_id)) return false;
 
   const auto& p = root.at("recorded_process");
   if (!ExactKeys(p, {"host_pid", "pid_start_ticks"}) ||
@@ -362,7 +416,8 @@ bool ParseAndRun(const Json& root, Checks& checks, std::string& api_text,
   ClockIdentity identity{};
   LinuxPidNamespaceIdentity observer_ns{};
   OperationId stop_op{};
-  if (!ParseFixture(root, socket, api, binding, observed, identity, observer_ns, stop_op)) return false;
+  DockerCreateIntentIdentity create_intent{};
+  if (!ParseFixture(root, socket, api, binding, observed, identity, observer_ns, stop_op, create_intent)) return false;
 
   setup_stage = "trusted_linux_clock_factory";
   auto clock_result = CreateLinuxClock(identity);
@@ -427,6 +482,83 @@ bool ParseAndRun(const Json& root, Checks& checks, std::string& api_text,
   checks.repeat_stop_acknowledged = IsStopAck(stop_result, stop_op, DockerStopAcknowledgement::Kind::AlreadyStopped);
   checks.status[7] = StopStatus(stop_result);
 
+  setup_stage = "inventory_diagnostics";
+  const DockerDomainInventoryScope inventory_scope{binding.domain_id};
+  auto make_deadline = [&]() -> std::optional<ControllerDeadline> {
+    auto d = MakeDefaultInspectDeadline(clock);
+    if (const auto* value = std::get_if<ControllerDeadline>(&d)) return *value;
+    return std::nullopt;
+  };
+  auto deadline = make_deadline();
+  if (!deadline) { checks.status[8] = "deadline_unavailable"; return true; }
+  auto inventory_result = controller.ListDomainInventory(inventory_scope, *deadline, cancel);
+  if (const auto* inventory = std::get_if<DockerDomainInventory>(&inventory_result)) {
+    checks.domain_inventory_exact_container = inventory->completeness == DockerInventoryCompleteness::Complete &&
+        inventory->queried_domain == binding.domain_id && inventory->records_omitted_count == 0 &&
+        std::any_of(inventory->records.begin(), inventory->records.end(), [&](const auto& row) {
+          return row.binding.container_id == binding.container_id && row.create_name == create_intent.create_name &&
+              row.binding.domain_id == binding.domain_id && row.binding.epoch_id == binding.epoch_id &&
+              row.binding.authority_incarnation == binding.authority_incarnation &&
+              row.binding.policy_digest == binding.policy_digest && row.binding.role == binding.role &&
+              row.binding.slot_id == binding.slot_id && row.binding.participant_id == binding.participant_id &&
+              row.binding.incarnation == binding.incarnation;
+        });
+    checks.status[8] = checks.domain_inventory_exact_container ? "complete_exact_container_found" : "inventory_not_exact_complete";
+  } else {
+    const auto& failure = std::get<DockerControllerFailure>(inventory_result);
+    checks.status[8] = "controller_error_" + std::to_string(static_cast<unsigned>(failure.code));
+  }
+
+  deadline = make_deadline();
+  if (!deadline) { checks.status[9] = "deadline_unavailable"; return true; }
+  auto matched_result = controller.ResolveCreateName(create_intent, *deadline, cancel);
+  if (const auto* resolution = std::get_if<DockerCreateNameResolution>(&matched_result)) {
+    checks.create_name_identity_match = resolution->observation == CreateNameObservation::IdentityMatched &&
+        resolution->observed_binding.has_value() && resolution->observed_binding->container_id == binding.container_id &&
+        resolution->observed_binding->domain_id == binding.domain_id &&
+        resolution->observed_binding->epoch_id == binding.epoch_id &&
+        resolution->observed_binding->authority_incarnation == binding.authority_incarnation &&
+        resolution->observed_binding->policy_digest == binding.policy_digest &&
+        resolution->observed_binding->role == binding.role && resolution->observed_binding->slot_id == binding.slot_id &&
+        resolution->observed_binding->participant_id == binding.participant_id &&
+        resolution->observed_binding->incarnation == binding.incarnation;
+    checks.status[9] = checks.create_name_identity_match ? "identity_matched" : "create_name_not_matched";
+  } else {
+    checks.status[9] = "controller_error_" + std::to_string(static_cast<unsigned>(std::get<DockerControllerFailure>(matched_result).code));
+  }
+
+  auto wrong_policy = create_intent;
+  wrong_policy.policy_digest[0] ^= 0x80U;
+  if (std::all_of(wrong_policy.policy_digest.begin(), wrong_policy.policy_digest.end(), [](auto b) { return b == 0; }))
+    wrong_policy.policy_digest.back() = 1;
+  deadline = make_deadline();
+  if (!deadline) { checks.status[10] = "deadline_unavailable"; return true; }
+  auto conflict_result = controller.ResolveCreateName(wrong_policy, *deadline, cancel);
+  if (const auto* resolution = std::get_if<DockerCreateNameResolution>(&conflict_result)) {
+    checks.wrong_policy_conflict_no_binding = resolution->observation == CreateNameObservation::Conflict &&
+        !resolution->observed_binding.has_value();
+    checks.status[10] = checks.wrong_policy_conflict_no_binding ? "identity_conflict_no_binding" : "wrong_policy_not_conflict";
+  } else {
+    checks.status[10] = "controller_error_" + std::to_string(static_cast<unsigned>(std::get<DockerControllerFailure>(conflict_result).code));
+  }
+
+  auto missing = create_intent;
+  missing.create_operation_id[0] ^= 0x01U;
+  if (std::all_of(missing.create_operation_id.begin(), missing.create_operation_id.end(), [](auto b) { return b == 0; }))
+    missing.create_operation_id.back() = 1;
+  missing.create_name = "rg1-" + HexLower(missing.domain_id) + "-" + HexLower(missing.epoch_id) +
+      "-" + HexLower(missing.create_operation_id);
+  deadline = make_deadline();
+  if (!deadline) { checks.status[11] = "deadline_unavailable"; return true; }
+  auto missing_result = controller.ResolveCreateName(missing, *deadline, cancel);
+  if (const auto* resolution = std::get_if<DockerCreateNameResolution>(&missing_result)) {
+    checks.never_created_name_not_found = resolution->observation == CreateNameObservation::NotFoundDiagnostic &&
+        !resolution->observed_binding.has_value();
+    checks.status[11] = checks.never_created_name_not_found ? "not_found_diagnostic_no_binding" : "missing_name_not_diagnostic";
+  } else {
+    checks.status[11] = "controller_error_" + std::to_string(static_cast<unsigned>(std::get<DockerControllerFailure>(missing_result).code));
+  }
+
   api_text = api;
   clock_scope = "trusted expected CLOCK_MONOTONIC namespace; host placement is externally qualified";
   return true;
@@ -449,6 +581,10 @@ void Emit(const Checks& c, std::string_view api, std::string_view clock_scope,
           {"observed_runtime_and_process_exit", c.observed_exit_proven},
           {"pending_runtime_exit", c.pending_exit_proven},
           {"repeat_stop_already_stopped", c.repeat_stop_acknowledged},
+          {"domain_inventory_exact_container", c.domain_inventory_exact_container},
+          {"create_name_identity_match", c.create_name_identity_match},
+          {"wrong_policy_conflict_no_binding", c.wrong_policy_conflict_no_binding},
+          {"never_created_name_not_found_diagnostic", c.never_created_name_not_found},
           {"status", c.status}
       }}
   };

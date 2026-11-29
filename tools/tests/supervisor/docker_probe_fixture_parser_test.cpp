@@ -17,7 +17,7 @@ int failures = 0;
 
 Json ValidFixture() {
   return Json{
-      {"schema_version", 1},
+      {"schema_version", 2},
       {"socket_path", "/var/run/docker.sock"},
       {"api_version", "1.48"},
       {"binding", {
@@ -41,6 +41,9 @@ Json ValidFixture() {
       }},
       {"expected_observer_pid_namespace", {{"device", 33}, {"inode", 44}}},
       {"stop_operation_id", std::string(32, '7')},
+      {"create_intent", {{"create_operation_id", std::string(32, '8')},
+                           {"create_name", "rg1-" + std::string(32, '1') + "-" +
+                                               std::string(32, '2') + "-" + std::string(32, '8')}}},
   };
 }
 
@@ -52,8 +55,9 @@ void TestValidFixtureCarriesClockIdentityIntoObservedTarget() {
   ClockIdentity expected{};
   LinuxPidNamespaceIdentity observer{};
   OperationId stop_op{};
+  DockerCreateIntentIdentity create_intent{};
 
-  CHECK(ParseFixture(fixture, socket, api, binding, observed, expected, observer, stop_op));
+  CHECK(ParseFixture(fixture, socket, api, binding, observed, expected, observer, stop_op, create_intent));
   CHECK(socket == "/var/run/docker.sock");
   CHECK(api == "1.48");
   CHECK(observed.clock_identity == expected);
@@ -68,6 +72,11 @@ void TestValidFixtureCarriesClockIdentityIntoObservedTarget() {
   CHECK(observed.binding.container_id == binding.container_id);
   CHECK(observer.device == 33 && observer.inode == 44);
   CHECK(stop_op[0] == 0x77);
+  CHECK(create_intent.create_operation_id[0] == 0x88);
+  CHECK(create_intent.create_name == fixture.at("create_intent").at("create_name").get<std::string>());
+  CHECK(create_intent.domain_id == binding.domain_id);
+  CHECK(create_intent.epoch_id == binding.epoch_id);
+  CHECK(create_intent.policy_digest == binding.policy_digest);
 }
 
 void TestMissingOrInvalidClockIdentityIsRejected() {
@@ -96,14 +105,46 @@ void TestMissingOrInvalidClockIdentityIsRejected() {
     ClockIdentity expected{};
     LinuxPidNamespaceIdentity observer{};
     OperationId stop_op{};
-    CHECK(!ParseFixture(fixture, socket, api, binding, observed, expected, observer, stop_op));
+  DockerCreateIntentIdentity create_intent{};
+    CHECK(!ParseFixture(fixture, socket, api, binding, observed, expected, observer, stop_op, create_intent));
   }
 }
+
+void TestInvalidCreateIntentIsRejected() {
+  for (const auto* bad : {"missing", "unknown_field", "zero_operation", "bad_name",
+                          "wrong_domain", "wrong_epoch", "wrong_operation", "old_schema"}) {
+    Json fixture = ValidFixture();
+    auto& intent = fixture["create_intent"];
+    if (std::string_view(bad) == "missing") fixture.erase("create_intent");
+    else if (std::string_view(bad) == "unknown_field") intent["extra"] = 1;
+    else if (std::string_view(bad) == "zero_operation") {
+      intent["create_operation_id"] = std::string(32, '0');
+      intent["create_name"] = "rg1-" + std::string(32, '1') + "-" + std::string(32, '2') + "-" + std::string(32, '0');
+    } else if (std::string_view(bad) == "bad_name") intent["create_name"] = "rg1-invalid";
+    else if (std::string_view(bad) == "old_schema") fixture["schema_version"] = 1;
+    else {
+      const std::string domain = std::string_view(bad) == "wrong_domain" ? std::string(32, '9') : std::string(32, '1');
+      const std::string epoch = std::string_view(bad) == "wrong_epoch" ? std::string(32, '9') : std::string(32, '2');
+      const std::string operation = std::string_view(bad) == "wrong_operation" ? std::string(32, '9') : std::string(32, '8');
+      intent["create_name"] = "rg1-" + domain + "-" + epoch + "-" + operation;
+    }
+    std::string socket, api;
+    DockerTargetBinding binding{};
+    ObservedContainerTarget observed{};
+    ClockIdentity expected{};
+    LinuxPidNamespaceIdentity observer{};
+    OperationId stop_op{};
+    DockerCreateIntentIdentity create_intent{};
+    CHECK(!ParseFixture(fixture, socket, api, binding, observed, expected, observer, stop_op, create_intent));
+  }
+}
+
 }  // namespace
 
 int main() {
   TestValidFixtureCarriesClockIdentityIntoObservedTarget();
   TestMissingOrInvalidClockIdentityIsRejected();
+  TestInvalidCreateIntentIsRejected();
   if (failures != 0) return EXIT_FAILURE;
   std::cout << "Docker probe fixture parser checks passed\n";
   return EXIT_SUCCESS;
