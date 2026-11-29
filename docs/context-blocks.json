@@ -25,10 +25,10 @@
   },
   "state": {
     "documents": "reviewed_specifications_revision_8_5_5_13",
-    "implementation": "rg006_inventory_component_verified_review_ready_full_runtime_release_gates_open",
+    "implementation": "rg006_inventory_component_verified_merged_full_runtime_release_gates_open",
     "benchmarks": "not_run",
     "model_checking": "not_run",
-    "note": "PR25 inventory diagnostics passed exact-source run46207373697 at e54b400deda10fd10c963d69a4822eeed8dcceb1; source remains on the review branch pending feature integration. Full RG006/RG011/runtime/release gates remain open. PR13/main remains unmerged."
+    "note": "PR25 merged into feature as 261a0957756480c56d5de059fa4c2ec21d57f9ed after exact-source run 46207373697, exact ten-document readback and pre/post-merge source comparison. Main remains71393cf; PR13 is the only open PR and stays unmerged. Full lifecycle/runtime/release gates remain open."
   },
   "constraints": [
     "Single Docker Linux VM/shared verified CLOCK_MONOTONIC provenance.",
@@ -398,7 +398,8 @@
       "artifact_id": 15288707861,
       "artifact_sha256": "bbbfa002a4b7835ee627551a9d02aba74e14f24057700c4359e7e5d0e1eedc68",
       "full_story_done": false,
-      "pull_request_status": "ready_for_feature_merge"
+      "pull_request_status": "merged_to_feature",
+      "merge_commit": "261a0957756480c56d5de059fa4c2ec21d57f9ed"
     },
     "previous_documentation_checks": {
       "source_revisions": {
@@ -450,12 +451,26 @@
       "full_runtime_acceptance": false,
       "scope": "PR25 read-only inventory diagnostics, exact-source component qualification; documentation-only comparison/readback before feature merge",
       "readback_files": 10,
-      "readback_exact": "pending",
-      "post_test_comparison": "pending"
+      "readback_exact": true,
+      "post_test_comparison": "Only ten documentation files follow tested source; checked before and after PR25 feature merge. Ten final files read back exactly."
+    },
+    "next_witness_review": {
+      "path": "docs/reviews/RG-007-witness-encoding-review.md",
+      "status": "proposed_not_selected_not_implemented",
+      "reviewed_by": [
+        "Senior developer",
+        "Master",
+        "Junior developer"
+      ],
+      "remaining_decisions": [
+        "Initial refill timestamp source",
+        "Journal artifact path and recovery-reader allowlist/budget integration"
+      ],
+      "durable_ack_implemented": false
     }
   },
   "next_actions": [
-    "Merge independently accepted PR25 into feature after exact documentation readback and source/base comparison; do not merge PR13/main.",
+    "Select and freeze the proposed RG007 witness encoding/immutable commit-payload/journal contract, including initial refill timestamp source and journal artifact-path/recovery-reader integration; then implement independent witness validation and durable journal in separate reviewable increments.",
     "Use accepted RG-011-A1 as a test-support development input; specify RG-011-A2 runtime joins and continue RG006 diagnostic inventory/launch-fencing contracts without minting reset authority.",
     "Integrate the verified PR23 control/probe component into separately designed durable launch/recovery orchestration and verified successor authorization. No current component grants serving or reset authority.",
     "Then RG006 manifest/fencing and RG007 witness before strict runtime/adapter/Release A acceptance.",
@@ -1365,11 +1380,11 @@
         },
         {
           "path": "tests/supervisor/docker_inventory_test.cpp",
-          "status": "implemented_PR25_component_verified"
+          "status": "implemented_component_verified"
         },
         {
           "path": "tests/supervisor/docker_inventory_independent_test.cpp",
-          "status": "implemented_PR25_component_verified"
+          "status": "implemented_component_verified"
         }
       ],
       "classes": [
@@ -1446,7 +1461,7 @@
           "status": "not_run"
         }
       ],
-      "first_action": "Integrate independently verified PR25 into feature; then continue separately designed durable launch/recovery and successor-fencing integration. Preserve full RG006 AC01–03 and AT-09/28; inventory observations grant no reset/activation authority.",
+      "first_action": "Continue separately designed durable launch/recovery and successor-fencing integration after verified inventory diagnostics. Preserve RG006 AC01–03 and AT-09/28; list/name/404 observations grant no reset or activation authority.",
       "input_dependency_contracts": [
         {
           "contract": "RG-003-A",
@@ -1486,7 +1501,7 @@
         "pull_request": 25,
         "branch": "feature/RG-006-docker-inventory",
         "head": "e54b400deda10fd10c963d69a4822eeed8dcceb1",
-        "status": "component_verified_review_ready",
+        "status": "component_verified_merged_to_feature",
         "contract": "docs/contracts/docker-inventory-v1.md",
         "contract_revision": 1,
         "evidence_checkpoint": "docs/evidence/RG-006-I.md",
@@ -1505,10 +1520,10 @@
           "An empty list, a 404, an exact-name match, or a complete point-in-time response is not process-exit/fencing/activation/reset/successor evidence.",
           "RG-006-AC01 through AC03 and AT-09/AT-28 remain pending; full RG-006 remains in progress."
         ],
-        "acceptance_claimed": false,
         "component_verification_claimed": true,
         "full_story_acceptance_claimed": false,
-        "run": 46207373697
+        "run": 46207373697,
+        "merge_commit": "261a0957756480c56d5de059fa4c2ec21d57f9ed"
       }
     },
     {
@@ -2457,5 +2472,5 @@
     "historical_actual_effort": "unknown_not_recorded",
     "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/SCRUM-WORK-LOG.md"
   },
-  "generated_at_utc": "2026-11-29T00:54:39Z"
+  "generated_at_utc": "2026-11-29T00:57:00Z"
 }
