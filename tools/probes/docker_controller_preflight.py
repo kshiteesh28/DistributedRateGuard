@@ -94,6 +94,14 @@ def _canonical_int(text: Any, *, minimum: int = -(1 << 63), maximum: int = (1 <<
     return value
 
 
+def _create_name(domain_id: str, epoch_id: str, operation_id: str) -> str:
+    values = (domain_id, epoch_id, operation_id)
+    if any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{32}", value)
+           or value == "0" * 32 for value in values):
+        raise PreflightError("create_name_identity_invalid")
+    return "rg1-" + "-".join(values)
+
+
 def _clock_fields(obs: Any) -> tuple[list[str], dict[str, int | str]]:
     if not isinstance(obs, dict) or type(obs.get("schema_version")) is not int or obs.get("schema_version") != 1:
         raise PreflightError("clock_observation_invalid")
@@ -208,17 +216,23 @@ def _http_get_version(sock_path: str) -> dict[str, Any]:
     finally:
         s.close()
     raw = bytes(data)
+    class _RetainedBuffer(io.BytesIO):
+        # HTTPResponse may close/clear its fp after the declared body. Keep the
+        # bounded memory cursor so trailing bytes cannot disappear with fp.
+        def close(self):
+            pass
     class _MemorySocket:
         def __init__(self, payload: bytes):
-            self.payload = payload
+            self.stream = _RetainedBuffer(payload)
         def makefile(self, mode: str):
             if mode != "rb":
                 raise PreflightError("docker_version_http_invalid")
-            return io.BytesIO(self.payload)
+            return self.stream
         def close(self):
             pass
     try:
-        response = http.client.HTTPResponse(_MemorySocket(raw))
+        memory_socket = _MemorySocket(raw)
+        response = http.client.HTTPResponse(memory_socket)
         response.begin()
         if response.status != 200 or response.version not in (10, 11):
             raise PreflightError("docker_version_http_status")
@@ -237,7 +251,9 @@ def _http_get_version(sock_path: str) -> dict[str, Any]:
         body = response.read(MAX_HTTP + 1)
         if len(body) > MAX_HTTP:
             raise PreflightError("docker_version_response_too_large")
-        if response.fp is not None and response.fp.read(1):
+        if length is not None and len(body) != int(length):
+            raise PreflightError("docker_version_http_invalid")
+        if memory_socket.stream.read(1):
             raise PreflightError("docker_version_http_extra_bytes")
     except PreflightError:
         raise
@@ -406,7 +422,7 @@ def _safe_probe_diagnostics(result: dict[str, Any]) -> dict[str, Any]:
         safe["probe_setup_stage"] = stage
     checks = result.get("checks")
     raw = checks.get("status") if isinstance(checks, dict) else None
-    if isinstance(raw, list) and len(raw) == 8:
+    if isinstance(raw, list) and len(raw) == 12:
         safe["probe_status_codes"] = [value if isinstance(value, str) and value in statuses
                                       else "unrecognized" for value in raw]
     return safe
@@ -451,7 +467,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         participant = secrets.token_hex(16)
         incarnation = secrets.token_hex(16)
         stop_op = secrets.token_hex(16)
-        name = "rateguard-probe-" + secrets.token_hex(12)
+        create_operation_id = secrets.token_hex(16)
+        name = _create_name(domain, epoch, create_operation_id)
         labels = {
             LABELS[0]: domain, LABELS[1]: epoch, LABELS[2]: authority, LABELS[3]: policy,
             LABELS[4]: "replica", LABELS[5]: "7", LABELS[6]: participant, LABELS[7]: incarnation,
@@ -486,8 +503,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                        "policy_digest": policy, "role": "replica", "slot_id": 7,
                        "participant_id": participant, "incarnation": incarnation, "container_id": cid}
             fixture = {
-                "schema_version": 1, "socket_path": DOCKER_SOCKET, "api_version": engine["api_version"],
+                "schema_version": 2, "socket_path": DOCKER_SOCKET, "api_version": engine["api_version"],
                 "binding": binding, "recorded_process": {"host_pid": host_pid, "pid_start_ticks": ticks},
+                "create_intent": {"create_operation_id": create_operation_id, "create_name": name},
                 "expected_clock_identity": clock,
                 "expected_observer_pid_namespace": {"device": ns.st_dev, "inode": ns.st_ino},
                 "stop_operation_id": stop_op,
@@ -514,7 +532,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 raise PreflightError("probe_result_invalid")
             expected_checks = ("pending_running", "observed_running", "tampered_stop_rejected_unsent",
                                "original_still_running", "one_stop_acknowledged", "observed_runtime_and_process_exit",
-                               "pending_runtime_exit", "repeat_stop_already_stopped")
+                               "pending_runtime_exit", "repeat_stop_already_stopped",
+                               "domain_inventory_exact_container", "create_name_identity_match",
+                               "wrong_policy_conflict_no_binding", "never_created_name_not_found_diagnostic")
             checks = probe_result.get("checks", {}) if isinstance(probe_result, dict) else {}
             safe_checks = {name: checks.get(name) is True for name in expected_checks}
             if (type(probe_result.get("schema_version")) is not int or probe_result.get("schema_version") != 1 or probe_result.get("passed") is not True

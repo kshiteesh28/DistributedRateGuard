@@ -81,16 +81,26 @@ class PreflightDriverTests(unittest.TestCase):
     def test_probe_diagnostics_preserve_only_fixed_status_enums(self):
         result = {"setup_stage": "docker_controller_factory", "checks": {"status": [
             "matched_running", "controller_error_6", "controller_error_7_possibly_sent",
-            "unknown_reason_15", "already_stopped", "not_run", "secret-value", {"secret": "value"}]}}
+            "unknown_reason_15", "already_stopped", "not_run", "secret-value", {"secret": "value"},
+            "not_run", "not_run", "not_run", "not_run"]}}
         self.assertEqual(preflight._safe_probe_diagnostics(result), {
             "probe_setup_stage": "docker_controller_factory", "probe_status_codes": [
                 "matched_running", "controller_error_6", "controller_error_7_possibly_sent",
-                "unknown_reason_15", "already_stopped", "not_run", "unrecognized", "unrecognized"]})
+                "unknown_reason_15", "already_stopped", "not_run", "unrecognized", "unrecognized",
+                "not_run", "not_run", "not_run", "not_run"]})
 
     def test_probe_diagnostics_drop_untrusted_stage_and_oversized_status_list(self):
         self.assertEqual(preflight._safe_probe_diagnostics({
-            "setup_stage": "private child output", "checks": {"status": ["matched_running"] * 9}}), {})
+            "setup_stage": "private child output", "checks": {"status": ["matched_running"] * 13}}), {})
         self.assertEqual(preflight._safe_probe_diagnostics({"setup_stage": [], "checks": None}), {})
+
+    def test_create_name_is_canonical_and_binds_all_three_ids(self):
+        domain, epoch, operation = "01" * 16, "02" * 16, "03" * 16
+        self.assertEqual(preflight._create_name(domain, epoch, operation),
+                         "rg1-" + domain + "-" + epoch + "-" + operation)
+        for bad in ("0" * 32, "A" * 32, "01" * 15, None):
+            with self.assertRaises(preflight.PreflightError):
+                preflight._create_name(bad, epoch, operation)
 
     def _run_to_create_with_image_inspect(self, image_reply: bytes) -> list[tuple[str, ...]]:
         calls: list[tuple[str, ...]] = []
@@ -208,6 +218,23 @@ class PreflightDriverTests(unittest.TestCase):
                     preflight._http_get_version(preflight.DOCKER_SOCKET)
             self.assertTrue(fake.closed)
 
+    def test_http_version_rejects_incomplete_or_extra_framed_body_bytes(self):
+        body = b'{"ApiVersion":"1.57","MinAPIVersion":"1.42"}'
+        short_length = (b"HTTP/1.1 200 OK\r\nContent-Length: " +
+                        str(len(body) + 100).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+        extra_after_length = (b"HTTP/1.1 200 OK\r\nContent-Length: " +
+                              str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body + b"x")
+        extra_after_chunked = (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" +
+                               f"{len(body):x}\r\n".encode() + body + b"\r\n0\r\n\r\nx")
+        missing_chunk_end = (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" +
+                             f"{len(body):x}\r\n".encode() + body + b"\r\n")
+        for response in (short_length, extra_after_length, extra_after_chunked, missing_chunk_end):
+            fake, patch_stat, patch_socket, patch_peercred = self.fake_http(response)
+            with patch_stat, patch_socket, patch_peercred:
+                with self.assertRaises(preflight.PreflightError):
+                    preflight._http_get_version(preflight.DOCKER_SOCKET)
+            self.assertTrue(fake.closed)
+
     def test_image_inspect_uses_one_format_value_and_one_qualified_reference(self):
         repo_digest = "example/image@sha256:" + "a" * 64
         image_id = "sha256:" + "b" * 64
@@ -311,3 +338,4 @@ class PreflightDriverTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
