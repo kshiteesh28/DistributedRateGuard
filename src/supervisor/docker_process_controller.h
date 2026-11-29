@@ -18,6 +18,7 @@
 #include <optional>
 #include <string>
 #include <variant>
+#include <vector>
 
 namespace rateguard::supervisor {
 
@@ -30,6 +31,8 @@ inline constexpr std::size_t kDockerMaxJsonDepth = 16;
 inline constexpr std::size_t kDockerMaxJsonFields = 256;
 inline constexpr std::size_t kDockerMaxJsonNodes = 4'096;
 inline constexpr std::size_t kDockerMaxJsonStringBytes = 16'384;
+inline constexpr std::size_t kDockerMaxInventoryRecords = 256;
+inline constexpr std::size_t kDockerMaxInventoryIssues = 256;
 
 struct DockerTargetBinding final {
   RuntimeDomainId domain_id{};
@@ -168,6 +171,61 @@ using DockerInspectResult =
 using DockerStopResult =
     std::variant<DockerStopAcknowledgement, DockerControllerFailure>;
 
+struct DockerDomainInventoryScope final {
+  RuntimeDomainId domain_id{};
+};
+
+struct DockerCreateIntentIdentity final {
+  RuntimeDomainId domain_id{};
+  EpochId epoch_id{};
+  IncarnationId authority_incarnation{};
+  PolicyDigest policy_digest{};
+  ParticipantRole role{};
+  std::uint32_t slot_id{};
+  std::string participant_id;
+  IncarnationId incarnation{};
+  OperationId create_operation_id{};
+  std::string create_name;
+};
+
+enum class DockerInventoryIssueCode : std::uint8_t {
+  MalformedRow, MissingIdentity, InvalidContainerId, MissingLabel,
+  LabelMismatch, InvalidLabelValue, InvalidCreateName,
+  DuplicateContainerId, DuplicateCreateName, CreateNameConflict
+};
+enum class DockerInventoryCompleteness : std::uint8_t { Incomplete, Complete };
+
+struct DockerInventoryIssue final {
+  DockerInventoryIssueCode code{};
+  std::optional<std::uint32_t> response_index;
+  std::optional<std::string> canonical_container_id;
+};
+struct DockerDomainContainerRecord final {
+  DockerTargetBinding binding;
+  std::string create_name;
+};
+struct DockerDomainInventory final {
+  RuntimeDomainId queried_domain{};
+  DockerInventoryCompleteness completeness{DockerInventoryCompleteness::Incomplete};
+  platform::MonoNanos completed_at{};
+  std::uint32_t response_row_count{};
+  std::uint32_t records_omitted_count{};
+  std::vector<DockerDomainContainerRecord> records;
+  std::vector<DockerInventoryIssue> issues;
+  bool issues_truncated{};
+};
+enum class CreateNameObservation : std::uint8_t { IdentityMatched, NotFoundDiagnostic, Conflict };
+struct DockerCreateNameResolution final {
+  CreateNameObservation observation{CreateNameObservation::Conflict};
+  std::optional<DockerTargetBinding> observed_binding;
+  std::optional<DockerInventoryIssue> issue;
+  platform::MonoNanos completed_at{};
+};
+using DockerDomainInventoryResult =
+    std::variant<DockerDomainInventory, DockerControllerFailure>;
+using DockerCreateNameResolutionResult =
+    std::variant<DockerCreateNameResolution, DockerControllerFailure>;
+
 class IRecoveryProcessController {
  public:
   virtual ~IRecoveryProcessController() = default;
@@ -193,6 +251,13 @@ class IRecoveryProcessController {
   [[nodiscard]] virtual DockerStopResult RequestStop(
       const RecoveryContainerTarget& target, const OperationId& operation_id,
       ControllerDeadline deadline,
+      const std::atomic_bool& cancel_requested) noexcept = 0;
+
+  [[nodiscard]] virtual DockerDomainInventoryResult ListDomainInventory(
+      const DockerDomainInventoryScope& scope, ControllerDeadline deadline,
+      const std::atomic_bool& cancel_requested) noexcept = 0;
+  [[nodiscard]] virtual DockerCreateNameResolutionResult ResolveCreateName(
+      const DockerCreateIntentIdentity& identity, ControllerDeadline deadline,
       const std::atomic_bool& cancel_requested) noexcept = 0;
 };
 
@@ -225,3 +290,4 @@ using DockerProcessControllerCreateResult =
     const DockerProcessControllerConfig& config, platform::IClock& clock) noexcept;
 
 }  // namespace rateguard::supervisor
+

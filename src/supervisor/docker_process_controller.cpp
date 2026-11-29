@@ -452,6 +452,193 @@ std::string_view BodyView(const std::vector<std::uint8_t>& body) noexcept {
   return {reinterpret_cast<const char*>(body.data()), body.size()};
 }
 
+
+template <std::size_t N>
+bool ParseHexArray(std::string_view value, std::array<std::uint8_t, N>& output) noexcept {
+  if (!CanonicalHexId(value, N)) return false;
+  auto nibble = [](char c) -> std::uint8_t {
+    return static_cast<std::uint8_t>(c <= '9' ? c - '0' : c - 'a' + 10);
+  };
+  for (std::size_t i = 0; i < N; ++i)
+    output[i] = static_cast<std::uint8_t>((nibble(value[2 * i]) << 4U) | nibble(value[2 * i + 1]));
+  return true;
+}
+
+bool ParseCanonicalSlot(std::string_view value, std::uint32_t& out) noexcept {
+  if (value.empty() || (value.size() > 1 && value.front() == '0')) return false;
+  const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), out);
+  return error == std::errc{} && end == value.data() + value.size();
+}
+
+bool ParseRole(std::string_view value, ParticipantRole& role) noexcept {
+  if (value == "authority") role = ParticipantRole::Authority;
+  else if (value == "replica") role = ParticipantRole::Replica;
+  else if (value == "adapter") role = ParticipantRole::Adapter;
+  else if (value == "witness") role = ParticipantRole::Witness;
+  else return false;
+  return true;
+}
+
+bool ValidCreateName(std::string_view value) noexcept {
+  if (value.size() != 102 || value.substr(0, 4) != "rg1-") return false;
+  if (value[36] != '-' || value[69] != '-') return false;
+  std::array<std::uint8_t, 16> domain{}, epoch{}, operation{};
+  return ParseHexArray(value.substr(4, 32), domain) && !AllZero(domain) &&
+      ParseHexArray(value.substr(37, 32), epoch) && !AllZero(epoch) &&
+      ParseHexArray(value.substr(70, 32), operation) && !AllZero(operation);
+}
+
+std::string InventoryPath(std::string_view version, const RuntimeDomainId& domain) {
+  const std::string filter_json = "{\"label\":[\"io.rateguard.domain=" + Hex(domain) + "\"]}";
+  static constexpr char kHexChars[] = "0123456789ABCDEF";
+  std::string encoded;
+  encoded.reserve(filter_json.size() * 3);
+  for (unsigned char c : filter_json) {
+    const bool unreserved = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                            (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~';
+    if (unreserved) encoded.push_back(static_cast<char>(c));
+    else { encoded.push_back('%'); encoded.push_back(kHexChars[c >> 4U]); encoded.push_back(kHexChars[c & 15U]); }
+  }
+  std::string path;
+  path.reserve(version.size() + encoded.size() + 40);
+  path.append("/v").append(version).append("/containers/json?all=true&filters=").append(encoded);
+  return path;
+}
+
+std::string CreateInspectPath(std::string_view version, std::string_view name) {
+  std::string path;
+  path.reserve(version.size() + name.size() + 32);
+  path.append("/v").append(version).append("/containers/").append(name).append("/json");
+  return path;
+}
+
+bool FinalGate(platform::IClock& clock, ControllerDeadline deadline,
+               const std::atomic_bool& cancel, platform::MonoNanos& sample,
+               DockerControllerErrorCode& error) noexcept {
+  if (cancel.load(std::memory_order_relaxed)) { error = DockerControllerErrorCode::Cancelled; return false; }
+  try {
+    if (!clock.Healthy()) { error = DockerControllerErrorCode::ClockUnavailable; return false; }
+    auto result = clock.Now();
+    auto* now = std::get_if<platform::MonoNanos>(&result);
+    if (now == nullptr) { error = DockerControllerErrorCode::ClockUnavailable; return false; }
+    sample = *now;
+    if (cancel.load(std::memory_order_relaxed)) { error = DockerControllerErrorCode::Cancelled; return false; }
+    if (!clock.Healthy()) { error = DockerControllerErrorCode::ClockUnavailable; return false; }
+    if (sample.value >= deadline.at.value) { error = DockerControllerErrorCode::TimedOut; return false; }
+    error = DockerControllerErrorCode::InvalidDeadline;
+    return true;
+  } catch (...) { error = DockerControllerErrorCode::ClockUnavailable; return false; }
+}
+
+struct InventoryParsedRow final {
+  std::optional<DockerDomainContainerRecord> record;
+  DockerInventoryIssueCode issue{DockerInventoryIssueCode::MalformedRow};
+  std::optional<std::string> candidate_id;
+};
+
+InventoryParsedRow ParseInventoryRow(const Json& row, const RuntimeDomainId& queried_domain,
+                                     bool inspect_shape = false) {
+  InventoryParsedRow out;
+  if (!row.is_object()) { out.issue = DockerInventoryIssueCode::MalformedRow; return out; }
+  std::string id;
+  const Json* id_json = Member(row, "Id");
+  if (id_json == nullptr || !id_json->is_string()) { out.issue = DockerInventoryIssueCode::MissingIdentity; return out; }
+  id = id_json->get<std::string>();
+  if (!CanonicalHexId(id, 32)) { out.issue = DockerInventoryIssueCode::InvalidContainerId; return out; }
+  out.candidate_id = id;
+
+  const Json* label_container = Member(row, "Labels");
+  if (inspect_shape) {
+    const Json* config = Member(row, "Config");
+    if (config == nullptr || !config->is_object()) {
+      out.issue = DockerInventoryIssueCode::MissingIdentity; return out;
+    }
+    label_container = Member(*config, "Labels");
+  }
+  if (label_container == nullptr || !label_container->is_object()) {
+    out.issue = DockerInventoryIssueCode::MissingIdentity; return out;
+  }
+  const Json* labels = label_container;
+  const std::array<const char*, 8> keys{{"io.rateguard.domain", "io.rateguard.epoch",
+    "io.rateguard.authority", "io.rateguard.policy", "io.rateguard.role",
+    "io.rateguard.slot", "io.rateguard.participant", "io.rateguard.incarnation"}};
+  std::array<std::string, 8> values;
+  for (std::size_t i = 0; i < keys.size(); ++i) {
+    const auto it = labels->find(keys[i]);
+    if (it == labels->end()) { out.issue = DockerInventoryIssueCode::MissingLabel; return out; }
+    if (!it->is_string()) { out.issue = DockerInventoryIssueCode::InvalidLabelValue; return out; }
+    values[i] = it->get<std::string>();
+  }
+  DockerTargetBinding b;
+  b.container_id = std::move(id);
+  if (!ParseHexArray(values[0], b.domain_id) || !ParseHexArray(values[1], b.epoch_id) ||
+      !ParseHexArray(values[2], b.authority_incarnation) ||
+      !ParseHexArray(values[3], b.policy_digest) || !ParseRole(values[4], b.role) ||
+      !ParseCanonicalSlot(values[5], b.slot_id) || !ValidParticipantId(values[6]) ||
+      !ParseHexArray(values[7], b.incarnation)) {
+    out.issue = DockerInventoryIssueCode::InvalidLabelValue; return out;
+  }
+  b.participant_id = values[6];
+  if (!ValidateRecoveryContainerTarget(PendingContainerTarget{b})) {
+    out.issue = DockerInventoryIssueCode::InvalidLabelValue; return out;
+  }
+  if (b.domain_id != queried_domain) { out.issue = DockerInventoryIssueCode::LabelMismatch; return out; }
+
+  std::string slash_name;
+  if (inspect_shape) {
+    const Json* name = Member(row, "Name");
+    if (name == nullptr || !name->is_string()) {
+      out.issue = DockerInventoryIssueCode::InvalidCreateName; return out;
+    }
+    slash_name = name->get<std::string>();
+  } else {
+    const Json* names = Member(row, "Names");
+    if (names == nullptr || !names->is_array() || names->size() != 1 || !(*names)[0].is_string()) {
+      out.issue = DockerInventoryIssueCode::InvalidCreateName; return out;
+    }
+    slash_name = (*names)[0].get<std::string>();
+  }
+  if (slash_name.size() != 103 || slash_name.front() != '/' || !ValidCreateName(std::string_view(slash_name).substr(1))) {
+    out.issue = DockerInventoryIssueCode::InvalidCreateName; return out;
+  }
+  const std::string canonical_name = slash_name.substr(1);
+  const std::string_view name_view(canonical_name);
+  std::array<std::uint8_t, 16> name_domain{}, name_epoch{}, name_operation{};
+  if (!ParseHexArray(name_view.substr(4, 32), name_domain) || name_domain != b.domain_id ||
+      !ParseHexArray(name_view.substr(37, 32), name_epoch) || name_epoch != b.epoch_id ||
+      !ParseHexArray(name_view.substr(70, 32), name_operation) || AllZero(name_operation)) {
+    out.issue = DockerInventoryIssueCode::InvalidCreateName; return out;
+  }
+  out.record.emplace(DockerDomainContainerRecord{std::move(b), canonical_name});
+  return out;
+}
+
+bool ValidCreateIntent(const DockerCreateIntentIdentity& identity) noexcept {
+  if (AllZero(identity.domain_id) || AllZero(identity.epoch_id) ||
+      AllZero(identity.authority_incarnation) || AllZero(identity.policy_digest) ||
+      AllZero(identity.incarnation) || AllZero(identity.create_operation_id) ||
+      !ValidParticipantId(identity.participant_id)) return false;
+  switch (identity.role) {
+    case ParticipantRole::Authority:
+      if (identity.slot_id != 0 || identity.incarnation != identity.authority_incarnation) return false;
+      break;
+    case ParticipantRole::Replica:
+      break;
+    case ParticipantRole::Adapter:
+    case ParticipantRole::Witness:
+      if (identity.slot_id != 0) return false;
+      break;
+    default: return false;
+  }
+  if (!ValidCreateName(identity.create_name)) return false;
+  std::array<std::uint8_t, 16> domain{}, epoch{}, operation{};
+  const std::string_view name(identity.create_name);
+  return ParseHexArray(name.substr(4, 32), domain) && domain == identity.domain_id &&
+      ParseHexArray(name.substr(37, 32), epoch) && epoch == identity.epoch_id &&
+      ParseHexArray(name.substr(70, 32), operation) && operation == identity.create_operation_id;
+}
+
+
 class DockerProcessController final : public IRecoveryProcessController {
  public:
   DockerProcessController(std::string api_version, platform::IClock& clock,
@@ -659,6 +846,153 @@ class DockerProcessController final : public IRecoveryProcessController {
                      true);
     } catch (...) {
       return Failure(DockerControllerErrorCode::AllocationFailure, stop_request_possibly_sent);
+    }
+  }
+
+
+  DockerDomainInventoryResult ListDomainInventory(
+      const DockerDomainInventoryScope& scope, ControllerDeadline deadline,
+      const std::atomic_bool& cancel_requested) noexcept override {
+    if (AllZero(scope.domain_id)) return Failure(DockerControllerErrorCode::InvalidTarget);
+    DockerControllerErrorCode deadline_error{};
+    if (!ValidateDeadline(clock_, deadline, cancel_requested, false, deadline_error))
+      return Failure(deadline_error);
+    try {
+      const std::string path = InventoryPath(api_version_, scope.domain_id);
+      if (path.size() > kUnixHttpMaxTargetBytes)
+        return Failure(DockerControllerErrorCode::InvalidTarget);
+      const auto response_result = transport_->RoundTrip(
+          UnixHttpMethod::Get, path, deadline.at, cancel_requested);
+      if (const auto* failure = std::get_if<UnixHttpFailure>(&response_result))
+        return InspectTransportFailure(*failure);
+      const auto& response = std::get<UnixHttpResponse>(response_result);
+      if (response.status != 200) return Failure(DockerControllerErrorCode::TransportUnavailable);
+      if (response.body.size() > kDockerMaxInspectBodyBytes)
+        return Failure(DockerControllerErrorCode::ResponseTooLarge);
+
+      Json root;
+      if (!ParseBoundedJson(BodyView(response.body), root) || !root.is_array())
+        return Failure(DockerControllerErrorCode::InvalidJson);
+      if (root.size() > std::numeric_limits<std::uint32_t>::max())
+        return Failure(DockerControllerErrorCode::InvalidJson);
+
+      DockerDomainInventory result;
+      result.queried_domain = scope.domain_id;
+      result.completeness = DockerInventoryCompleteness::Complete;
+      result.response_row_count = static_cast<std::uint32_t>(root.size());
+      std::set<std::string> seen_ids;
+      std::set<std::string> seen_names;
+      auto add_issue = [&](DockerInventoryIssueCode code, std::size_t index,
+                           const std::optional<std::string>& id) {
+        result.completeness = DockerInventoryCompleteness::Incomplete;
+        if (result.issues.size() < kDockerMaxInventoryIssues) {
+          result.issues.push_back(DockerInventoryIssue{code, static_cast<std::uint32_t>(index), id});
+        } else {
+          result.issues_truncated = true;
+        }
+      };
+      for (std::size_t i = 0; i < root.size(); ++i) {
+        InventoryParsedRow parsed = ParseInventoryRow(root[i], scope.domain_id);
+        if (!parsed.record) {
+          add_issue(parsed.issue, i, parsed.candidate_id);
+          continue;
+        }
+        const auto& record = *parsed.record;
+        if (seen_ids.find(record.binding.container_id) != seen_ids.end()) {
+          add_issue(DockerInventoryIssueCode::DuplicateContainerId, i, record.binding.container_id);
+          continue;
+        }
+        if (seen_names.find(record.create_name) != seen_names.end()) {
+          add_issue(DockerInventoryIssueCode::DuplicateCreateName, i, record.binding.container_id);
+          continue;
+        }
+        seen_ids.insert(record.binding.container_id);
+        seen_names.insert(record.create_name);
+        if (result.records.size() < kDockerMaxInventoryRecords) {
+          result.records.push_back(std::move(*parsed.record));
+        } else {
+          result.completeness = DockerInventoryCompleteness::Incomplete;
+          if (result.records_omitted_count != std::numeric_limits<std::uint32_t>::max())
+            ++result.records_omitted_count;
+        }
+      }
+      std::sort(result.records.begin(), result.records.end(), [](const auto& a, const auto& b) {
+        return a.binding.container_id < b.binding.container_id;
+      });
+      platform::MonoNanos completed{};
+      DockerControllerErrorCode final_error{};
+      if (!FinalGate(clock_, deadline, cancel_requested, completed, final_error)) return Failure(final_error);
+      result.completed_at = completed;
+      return result;
+    } catch (const std::bad_alloc&) {
+      return Failure(DockerControllerErrorCode::AllocationFailure);
+    } catch (...) {
+      return Failure(DockerControllerErrorCode::InvalidJson);
+    }
+  }
+
+  DockerCreateNameResolutionResult ResolveCreateName(
+      const DockerCreateIntentIdentity& identity, ControllerDeadline deadline,
+      const std::atomic_bool& cancel_requested) noexcept override {
+    if (!ValidCreateIntent(identity)) return Failure(DockerControllerErrorCode::InvalidTarget);
+    DockerControllerErrorCode deadline_error{};
+    if (!ValidateDeadline(clock_, deadline, cancel_requested, false, deadline_error))
+      return Failure(deadline_error);
+    try {
+      const std::string path = CreateInspectPath(api_version_, identity.create_name);
+      if (path.size() > kUnixHttpMaxTargetBytes)
+        return Failure(DockerControllerErrorCode::InvalidTarget);
+      const auto response_result = transport_->RoundTrip(
+          UnixHttpMethod::Get, path, deadline.at, cancel_requested);
+      if (const auto* failure = std::get_if<UnixHttpFailure>(&response_result))
+        return InspectTransportFailure(*failure);
+      const auto& response = std::get<UnixHttpResponse>(response_result);
+      if (response.body.size() > kDockerMaxInspectBodyBytes)
+        return Failure(DockerControllerErrorCode::ResponseTooLarge);
+      DockerCreateNameResolution result;
+      if (response.status == 404) {
+        result.observation = CreateNameObservation::NotFoundDiagnostic;
+      } else if (response.status != 200) {
+        return Failure(DockerControllerErrorCode::TransportUnavailable);
+      } else {
+        Json root;
+        if (!ParseBoundedJson(BodyView(response.body), root) || !root.is_object())
+          return Failure(DockerControllerErrorCode::InvalidJson);
+        InventoryParsedRow parsed = ParseInventoryRow(root, identity.domain_id, true);
+        if (!parsed.record) {
+          result.observation = CreateNameObservation::Conflict;
+          result.issue = DockerInventoryIssue{parsed.issue, std::nullopt, parsed.candidate_id};
+        } else {
+          const auto& found = parsed.record->binding;
+          const bool all_labels_match = found.domain_id == identity.domain_id &&
+              found.epoch_id == identity.epoch_id &&
+              found.authority_incarnation == identity.authority_incarnation &&
+              found.policy_digest == identity.policy_digest && found.role == identity.role &&
+              found.slot_id == identity.slot_id && found.participant_id == identity.participant_id &&
+              found.incarnation == identity.incarnation;
+          if (!all_labels_match) {
+            result.observation = CreateNameObservation::Conflict;
+            result.issue = DockerInventoryIssue{DockerInventoryIssueCode::LabelMismatch,
+                                                 std::nullopt, found.container_id};
+          } else if (parsed.record->create_name != identity.create_name) {
+            result.observation = CreateNameObservation::Conflict;
+            result.issue = DockerInventoryIssue{DockerInventoryIssueCode::CreateNameConflict,
+                                                 std::nullopt, found.container_id};
+          } else {
+            result.observation = CreateNameObservation::IdentityMatched;
+            result.observed_binding = found;
+          }
+        }
+      }
+      platform::MonoNanos completed{};
+      DockerControllerErrorCode final_error{};
+      if (!FinalGate(clock_, deadline, cancel_requested, completed, final_error)) return Failure(final_error);
+      result.completed_at = completed;
+      return result;
+    } catch (const std::bad_alloc&) {
+      return Failure(DockerControllerErrorCode::AllocationFailure);
+    } catch (...) {
+      return Failure(DockerControllerErrorCode::InvalidJson);
     }
   }
 
