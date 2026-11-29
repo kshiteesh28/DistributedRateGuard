@@ -218,6 +218,23 @@ class PreflightDriverTests(unittest.TestCase):
                     preflight._http_get_version(preflight.DOCKER_SOCKET)
             self.assertTrue(fake.closed)
 
+    def test_http_version_rejects_incomplete_or_extra_framed_body_bytes(self):
+        body = b'{"ApiVersion":"1.57","MinAPIVersion":"1.42"}'
+        short_length = (b"HTTP/1.1 200 OK\r\nContent-Length: " +
+                        str(len(body) + 100).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+        extra_after_length = (b"HTTP/1.1 200 OK\r\nContent-Length: " +
+                              str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body + b"x")
+        extra_after_chunked = (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" +
+                               f"{len(body):x}\r\n".encode() + body + b"\r\n0\r\n\r\nx")
+        missing_chunk_end = (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" +
+                             f"{len(body):x}\r\n".encode() + body + b"\r\n")
+        for response in (short_length, extra_after_length, extra_after_chunked, missing_chunk_end):
+            fake, patch_stat, patch_socket, patch_peercred = self.fake_http(response)
+            with patch_stat, patch_socket, patch_peercred:
+                with self.assertRaises(preflight.PreflightError):
+                    preflight._http_get_version(preflight.DOCKER_SOCKET)
+            self.assertTrue(fake.closed)
+
     def test_image_inspect_uses_one_format_value_and_one_qualified_reference(self):
         repo_digest = "example/image@sha256:" + "a" * 64
         image_id = "sha256:" + "b" * 64

@@ -216,17 +216,23 @@ def _http_get_version(sock_path: str) -> dict[str, Any]:
     finally:
         s.close()
     raw = bytes(data)
+    class _RetainedBuffer(io.BytesIO):
+        # HTTPResponse may close/clear its fp after the declared body. Keep the
+        # bounded memory cursor so trailing bytes cannot disappear with fp.
+        def close(self):
+            pass
     class _MemorySocket:
         def __init__(self, payload: bytes):
-            self.payload = payload
+            self.stream = _RetainedBuffer(payload)
         def makefile(self, mode: str):
             if mode != "rb":
                 raise PreflightError("docker_version_http_invalid")
-            return io.BytesIO(self.payload)
+            return self.stream
         def close(self):
             pass
     try:
-        response = http.client.HTTPResponse(_MemorySocket(raw))
+        memory_socket = _MemorySocket(raw)
+        response = http.client.HTTPResponse(memory_socket)
         response.begin()
         if response.status != 200 or response.version not in (10, 11):
             raise PreflightError("docker_version_http_status")
@@ -245,7 +251,9 @@ def _http_get_version(sock_path: str) -> dict[str, Any]:
         body = response.read(MAX_HTTP + 1)
         if len(body) > MAX_HTTP:
             raise PreflightError("docker_version_response_too_large")
-        if response.fp is not None and response.fp.read(1):
+        if length is not None and len(body) != int(length):
+            raise PreflightError("docker_version_http_invalid")
+        if memory_socket.stream.read(1):
             raise PreflightError("docker_version_http_extra_bytes")
     except PreflightError:
         raise
