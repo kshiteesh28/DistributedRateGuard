@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "generated_date": "2026-11-28",
+  "generated_date": "2026-11-29",
   "recheck_mutable_state": true,
   "objective": "Implement DistributedRateGuard releases A/B/C from the reviewed contracts, with independent acceptance evidence for every story.",
   "repository": {
@@ -21,14 +21,14 @@
     "PRD": 8,
     "SRD": 5,
     "HLD": 5,
-    "LLD": 12
+    "LLD": 13
   },
   "state": {
-    "documents": "reviewed_specifications_revision_8_5_5_12",
-    "implementation": "rg011_a1_component_verified_merged_full_runtime_release_gates_open",
+    "documents": "reviewed_specifications_revision_8_5_5_13",
+    "implementation": "rg006_inventory_component_verified_review_ready_full_runtime_release_gates_open",
     "benchmarks": "not_run",
     "model_checking": "not_run",
-    "note": "PR24 merged to feature as cd218968d9f28a0b95a4fc80f136656b6506ec03 after exact-source acceptance; full RG011/runtime joins/release gates remain open. PR13/main remains unmerged."
+    "note": "PR25 inventory diagnostics passed exact-source run46207373697 at e54b400deda10fd10c963d69a4822eeed8dcceb1; source remains on the review branch pending feature integration. Full RG006/RG011/runtime/release gates remain open. PR13/main remains unmerged."
   },
   "constraints": [
     "Single Docker Linux VM/shared verified CLOCK_MONOTONIC provenance.",
@@ -220,8 +220,9 @@
       "LLD 8 records recovery-reader API/caps and distinguishes fatal initial ownership failure from incomplete later diagnostics; read-only scan is not fencing.",
       "LLD 9 and layout v1 define shared canonical paths, independent manifest retention, ReadyCandidate-only comparison, shared budgets and the generic-store path-binding integration boundary.",
       "LLD 10 records bounded Unix HTTP transport; LLD 11 records source-present Docker inspect/stop and process-probe components. PR23 component-scope native qualification passed on run 46103748414; full lifecycle and successor authorization remain pending.",
-      "LLD 12 adds the PR24 StrictSequenceOracle boundary, distinct from future ReplayModel/CLI; exact-source CI is pending and no runtime provenance or release gate is claimed.",
-      "LLD12 records accepted RG-011-A1 as a pure model/golden development input; RG-011-A2 runtime provenance/comparison and full Release-B replay remain unimplemented. No production reuse of the oracle is allowed."
+      "LLD 12 adds the PR24 StrictSequenceOracle boundary, distinct from future ReplayModel/CLI; exact-source CI passed run46169772434 and no runtime provenance or release gate is claimed.",
+      "LLD12 records accepted RG-011-A1 as a pure model/golden development input; RG-011-A2 runtime provenance/comparison and full Release-B replay remain unimplemented. No production reuse of the oracle is allowed.",
+      "LLD13 §23 records read-only inventory/exact-name diagnostics verified on run46207373697; no launch/fencing/reset authority or BootstrapV1 migration."
     ],
     "latest_rg006_runtime_ownership": {
       "status": "component_verified_merged_to_feature",
@@ -325,33 +326,6 @@
       "pull_request_status": "merged_to_feature",
       "merge_commit": "dd43694ccb16a394e64914a5f7f85617a835a0a4"
     },
-    "latest_documentation_checks": {
-      "source_revisions": {
-        "PRD": 8,
-        "SRD": 5,
-        "HLD": 5,
-        "LLD": 12
-      },
-      "local_validation": {
-        "relative_links": 154,
-        "fenced_blocks": 11,
-        "stories": 14,
-        "dependency_edges": 37,
-        "unique_acceptance_ids": 42,
-        "source_revisions": {
-          "PRD": 8,
-          "SRD": 5,
-          "HLD": 5,
-          "LLD": 12
-        }
-      },
-      "full_runtime_acceptance": false,
-      "scope": "PR24 synthetic oracle component; readback and documentation-only comparison required before feature integration",
-      "readback_files": 10,
-      "readback_exact": true,
-      "local_anchors_matched": true,
-      "post_test_comparison": "Only ten documentation files differ from tested source; checked before and after merge."
-    },
     "latest_rg011a": {
       "status": "component_verified",
       "pull_request": 24,
@@ -401,15 +375,93 @@
       "pull_request_status": "merged_to_feature",
       "verification_json": "docs/evidence/RG-011-A/verification.json",
       "merge_commit": "cd218968d9f28a0b95a4fc80f136656b6506ec03"
+    },
+    "latest_rg006_docker_inventory": {
+      "status": "component_verified",
+      "pull_request": 25,
+      "branch": "feature/RG-006-docker-inventory",
+      "tested_head": "e54b400deda10fd10c963d69a4822eeed8dcceb1",
+      "tested_merge_ref": "0c32610ff00b1882ad458910930b9511eeddecc6",
+      "tested_base": "39523f7c21559dcb50972d698fc6ff15cfcbd747",
+      "run": 46207373697,
+      "job": 141173122275,
+      "evidence": "docs/evidence/RG-006-I.md",
+      "verification_json": "docs/evidence/RG-006-I/verification.json",
+      "native_summary": "docs/evidence/RG-006-I/native-summary.json",
+      "ctest_groups_per_clean_build": 79,
+      "clean_builds": 2,
+      "python_tests": 31,
+      "matching_generated_files": 12,
+      "sanitizer_groups": 54,
+      "native_checks": 12,
+      "owned_cleanup": true,
+      "artifact_id": 15288707861,
+      "artifact_sha256": "bbbfa002a4b7835ee627551a9d02aba74e14f24057700c4359e7e5d0e1eedc68",
+      "full_story_done": false,
+      "pull_request_status": "ready_for_feature_merge"
+    },
+    "previous_documentation_checks": {
+      "source_revisions": {
+        "PRD": 8,
+        "SRD": 5,
+        "HLD": 5,
+        "LLD": 12
+      },
+      "local_validation": {
+        "relative_links": 154,
+        "fenced_blocks": 11,
+        "stories": 14,
+        "dependency_edges": 37,
+        "unique_acceptance_ids": 42,
+        "source_revisions": {
+          "PRD": 8,
+          "SRD": 5,
+          "HLD": 5,
+          "LLD": 12
+        }
+      },
+      "full_runtime_acceptance": false,
+      "scope": "PR24 synthetic oracle component; readback and documentation-only comparison required before feature integration",
+      "readback_files": 10,
+      "readback_exact": true,
+      "local_anchors_matched": true,
+      "post_test_comparison": "Only ten documentation files differ from tested source; checked before and after merge."
+    },
+    "latest_documentation_checks": {
+      "source_revisions": {
+        "PRD": 8,
+        "SRD": 5,
+        "HLD": 5,
+        "LLD": 13
+      },
+      "local_validation": {
+        "relative_links": 162,
+        "fenced_blocks": 14,
+        "stories": 14,
+        "dependency_edges": 37,
+        "unique_acceptance_ids": 42,
+        "source_revisions": {
+          "PRD": 8,
+          "SRD": 5,
+          "HLD": 5,
+          "LLD": 13
+        }
+      },
+      "full_runtime_acceptance": false,
+      "scope": "PR25 read-only inventory diagnostics, exact-source component qualification; documentation-only comparison/readback before feature merge",
+      "readback_files": 10,
+      "readback_exact": "pending",
+      "post_test_comparison": "pending"
     }
   },
   "next_actions": [
+    "Merge independently accepted PR25 into feature after exact documentation readback and source/base comparison; do not merge PR13/main.",
     "Use accepted RG-011-A1 as a test-support development input; specify RG-011-A2 runtime joins and continue RG006 diagnostic inventory/launch-fencing contracts without minting reset authority.",
-    "Wait for exact-source Linux CI for PR24 strict-sequence oracle; record component evidence only on green, then continue separate RG-011B full replay and RG-003-D/005/007/008 runtime provenance joins.",
     "Integrate the verified PR23 control/probe component into separately designed durable launch/recovery orchestration and verified successor authorization. No current component grants serving or reset authority.",
     "Then RG006 manifest/fencing and RG007 witness before strict runtime/adapter/Release A acceptance.",
     "Keep production session caching disabled; native SDK qualification is test-only.",
-    "Maintain per-agent logs and leave main implementation merges to Product Owner control."
+    "Maintain per-agent logs and leave main implementation merges to Product Owner control.",
+    "Freeze canonical witness transition/fingerprint/immutable commit-payload and journal-creation contracts before RG007/008 implementation. Resolve initial refill timestamp source and journal artifact-path/reader integration. Model validation is not DurableAck."
   ],
   "authorization": {
     "documentation_and_merge": "Explicitly authorized by user in this task.",
@@ -480,7 +532,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 12,
+          "revision": 13,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -587,7 +639,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 12,
+          "revision": 13,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -682,7 +734,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 12,
+          "revision": 13,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -880,7 +932,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 12,
+          "revision": 13,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -1135,7 +1187,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 12,
+          "revision": 13,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -1310,6 +1362,14 @@
         {
           "path": "tools/tests/supervisor/docker_probe_fixture_parser_test.cpp",
           "status": "implemented_component_verified"
+        },
+        {
+          "path": "tests/supervisor/docker_inventory_test.cpp",
+          "status": "implemented_PR25_component_verified"
+        },
+        {
+          "path": "tests/supervisor/docker_inventory_independent_test.cpp",
+          "status": "implemented_PR25_component_verified"
         }
       ],
       "classes": [
@@ -1353,7 +1413,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 12,
+          "revision": 13,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -1386,7 +1446,7 @@
           "status": "not_run"
         }
       ],
-      "first_action": "Proceed with separately designed launch/recovery and successor-fencing integration; preserve the full RG-006 AC01-03 gates and do not infer full lifecycle acceptance from PR23 component qualification.",
+      "first_action": "Integrate independently verified PR25 into feature; then continue separately designed durable launch/recovery and successor-fencing integration. Preserve full RG006 AC01–03 and AT-09/28; inventory observations grant no reset/activation authority.",
       "input_dependency_contracts": [
         {
           "contract": "RG-003-A",
@@ -1421,7 +1481,35 @@
       "unix_http_transport_evidence": "docs/evidence/RG-006-G.md",
       "docker_process_control_contract": "docs/contracts/docker-process-control-v1.md",
       "docker_process_control_evidence": "docs/evidence/RG-006-H.md",
-      "native_qualification_status": "passed_component_scope_run_46103748414"
+      "native_qualification_status": "passed_component_scope_run_46103748414",
+      "inventory_diagnostic_component": {
+        "pull_request": 25,
+        "branch": "feature/RG-006-docker-inventory",
+        "head": "e54b400deda10fd10c963d69a4822eeed8dcceb1",
+        "status": "component_verified_review_ready",
+        "contract": "docs/contracts/docker-inventory-v1.md",
+        "contract_revision": 1,
+        "evidence_checkpoint": "docs/evidence/RG-006-I.md",
+        "evidence_status": "exact_source_component_verified",
+        "design_reference": "LLD13 §23",
+        "scope": "Read-only ListDomainInventory and ResolveCreateName GET observations; no create/start/stop/activation/reset operation added.",
+        "caps": {
+          "decoded_body_bytes": 262144,
+          "json_nodes": 4096,
+          "retained_records": 256,
+          "retained_issues": 256
+        },
+        "limits_and_exclusions": [
+          "The existing parser profile is unchanged; list output caps do not promise complete coverage of a maximum 1024-participant roster or all retained epochs.",
+          "BootstrapV1 is unchanged and does not persist create_name, so this resolver cannot clear a real unknown-Create recovery yet.",
+          "An empty list, a 404, an exact-name match, or a complete point-in-time response is not process-exit/fencing/activation/reset/successor evidence.",
+          "RG-006-AC01 through AC03 and AT-09/AT-28 remain pending; full RG-006 remains in progress."
+        ],
+        "acceptance_claimed": false,
+        "component_verification_claimed": true,
+        "full_story_acceptance_claimed": false,
+        "run": 46207373697
+      }
     },
     {
       "id": "RG-007",
@@ -1496,7 +1584,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 12,
+          "revision": 13,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -1624,7 +1712,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 12,
+          "revision": 13,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -1771,7 +1859,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 12,
+          "revision": 13,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -1895,7 +1983,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 12,
+          "revision": 13,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -1997,7 +2085,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 12,
+          "revision": 13,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -2104,7 +2192,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 12,
+          "revision": 13,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -2203,7 +2291,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 12,
+          "revision": 13,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -2301,7 +2389,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 12,
+          "revision": 13,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -2369,5 +2457,5 @@
     "historical_actual_effort": "unknown_not_recorded",
     "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/SCRUM-WORK-LOG.md"
   },
-  "generated_at_utc": "2026-11-28T17:38:36Z"
+  "generated_at_utc": "2026-11-29T00:54:39Z"
 }
