@@ -860,3 +860,13 @@ foreach(name IN LISTS RG_STRICT_ORACLE_MUTANT_NAMES)
   set_tests_properties(rateguard.strict_oracle_mutant_${name}
     PROPERTIES WILL_FAIL TRUE TIMEOUT 90)
 endforeach()
+
+# RG-006 diagnostic-only Docker inventory and exact Create-name lookup.
+add_docker_control_test(rateguard_docker_inventory_tests
+  tests/supervisor/docker_inventory_test.cpp docker_inventory)
+target_link_libraries(rateguard_docker_inventory_tests PRIVATE
+  rateguard_docker_process_controller nlohmann_json::nlohmann_json)
+add_docker_control_test(rateguard_docker_inventory_independent_tests
+  tests/supervisor/docker_inventory_independent_test.cpp docker_inventory_independent)
+target_link_libraries(rateguard_docker_inventory_independent_tests PRIVATE
+  rateguard_docker_process_controller nlohmann_json::nlohmann_json)
