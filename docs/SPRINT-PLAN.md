@@ -1,8 +1,8 @@
 # Agile Sprint Plan — DistributedRateGuard
 
-**Date:** 2026-11-29  
+**Date:** 2026-12-01  
 **Status:** RG-001 component verified; Sprint 0 deployment gate open. RG-002 component verified; RG-003-A and RG-004-A/B1/B2/B3 implementation inputs verified; full integration pending. Product Owner authorized development and testing on 2026-11-12.  
-**Source contracts:** PRD 8 / SRD 5 from `main`; HLD 5 / LLD 13 startup, artifact-layout, diagnostic-recovery, bounded transport/control and strict-oracle clarification and current implementation tracking on `feature/distributed-rateguard`; LLD 13 §23 records verified inventory-diagnostic scope. See [PRD](PRD.md), [SRD](SRD.md), [HLD](HLD.md), [LLD](LLD.md), [stories](STORIES.md), and [JSON context blocks](context-blocks.json). Final promotion to `main` remains PR #13.
+**Source contracts:** PRD 8 / SRD 5 from `main`; HLD 5 / LLD 14 startup, artifact-layout, diagnostic-recovery, bounded transport/control and strict-oracle clarification and current implementation tracking on `feature/distributed-rateguard`; LLD 13 §23 records verified inventory-diagnostic scope. See [PRD](PRD.md), [SRD](SRD.md), [HLD](HLD.md), [LLD](LLD.md), [stories](STORIES.md), and [JSON context blocks](context-blocks.json). Final promotion to `main` remains PR #13.
 
 ## Current delivery checkpoint — 2026-11-29
 
@@ -96,6 +96,8 @@ RG-001 API/helpers and the primary hosted Ubuntu package build are verified in [
 RG-002 policy/arithmetic is implemented on a stacked branch in [PR #6](https://github.com/kshiteesh28/DistributedRateGuard/pull/6); its final cap/crypto extensions passed both clean builds in run 43353832066 and independent Tester acceptance. See [RG-002 evidence](evidence/RG-002.md). RG-003-A clock component passed Linux/sanitizer checks and independent review; full RG-003 integration remains pending. Pure foundations may proceed; enforcement cannot activate until its runtime prerequisites pass. RG-004-A TLS/UTC compatibility is independently accepted in [PR #9](https://github.com/kshiteesh28/DistributedRateGuard/pull/9); [run 43980308204](https://github.com/kshiteesh28/DistributedRateGuard/actions/runs/43980308204) passed normal/clean/sanitizer checks. Constrained Docker clock observations matched, but service topology and the actual target deployment gate remain open. Typed certificate-registry input B1 is verified separately below. Production manifest binding, authorization, expiry wrappers, full-system tests, benchmarks, model checking, witness durability and process fencing remain pending.
 
 The [per-agent scrum work log](SCRUM-WORK-LOG.md) records handoffs, findings, failures, corrections and exact evidence. Earlier agent-minute estimates remain estimates; actual historical effort was not recorded. No release completion or main merge is claimed.
+
+**Latest strict witness increment:** [PR26](https://github.com/kshiteesh28/DistributedRateGuard/pull/26) passed [run 46562581500](evidence/RG-007-A.md):84 CTest groups twice,37 Python tests,12 matching generated files,58 sanitizer groups and one detected compiled unsafe control. The selected [witness/journal v1 contract](contracts/witness-journal-v1.md) resolves initialization-time and journal-path decisions. Four real-code test suites cover protocol, writer, state and independent integration; recovery diagnostics keep their existing64MiB budget. Full RG007, authenticated transport, authority/admission/adapter integration and release gates remain open. Main promotion is still PR13.
 
 ## Named dependency contracts
 

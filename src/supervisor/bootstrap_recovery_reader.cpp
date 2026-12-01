@@ -8,6 +8,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits>
+#include <map>
 #include <set>
 #include <string_view>
 #include <sys/stat.h>
@@ -23,6 +24,8 @@ using platform::file::UniqueFd;
 constexpr char kLockName[] = "owner.lock";
 constexpr char kAnchorName[] = "runtime-anchor.json";
 using namespace epoch_layout_v1;
+static_assert(std::string_view(witness_v1::kJournalFileName) ==
+              std::string_view(epoch_layout_v1::kWitnessJournalFileName));
 
 bool Fail(IRecoveryReaderIo* io, RecoveryReaderIoPoint point) noexcept {
   return io != nullptr && io->FailAt(point);
@@ -222,7 +225,7 @@ void ProcessBootstrapIntent(ScanContext& ctx, int root_fd, std::size_t epoch_ind
       continue;
     }
     if (entry.name == kIntentFileName) found_intent = true;
-    else if (entry.name != kManifestStoreDirectoryName)
+    else if (entry.name != kManifestStoreDirectoryName && entry.name != kWitnessJournalFileName)
       AddEpochIssue(ctx, epoch_index, RecoveryIssueCode::EpochHasUnexpectedEntry);
   }
   if (ctx.stop) return;
@@ -587,10 +590,122 @@ void ProcessManifestStore(ScanContext& ctx, int root_fd, std::size_t epoch_index
     AddEpochIssue(ctx, epoch_index, RecoveryIssueCode::ManifestStoreChanged);
 }
 
+void ProcessWitnessJournal(ScanContext& ctx, int root_fd, std::size_t epoch_index,
+                           const Entry& root_entry,
+                           const std::optional<RecoveryFileIdentity>& expected,
+                           bool baseline_failed) {
+  namespace w = witness_v1;
+  auto& epoch = ctx.snapshot.epochs[epoch_index];
+  UniqueFd directory(::openat(root_fd, epoch.directory_name.c_str(),
+      O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+  struct stat directory_fd{}, directory_path{}, file_path{};
+  if (directory.get() < 0 || ::fstat(directory.get(), &directory_fd) != 0 ||
+      !IsOwnedPrivateDirectory(directory_fd) || !SameInode(root_entry.st, directory_fd) ||
+      ::fstatat(root_fd, epoch.directory_name.c_str(), &directory_path, AT_SYMLINK_NOFOLLOW) != 0 ||
+      !SameInode(directory_fd, directory_path)) {
+    AddEpochIssue(ctx, epoch_index, RecoveryIssueCode::WitnessJournalChanged);
+    return;
+  }
+  if (::fstatat(directory.get(), kWitnessJournalFileName, &file_path, AT_SYMLINK_NOFOLLOW) != 0) {
+    if (errno != ENOENT || expected || baseline_failed)
+      AddEpochIssue(ctx, epoch_index, RecoveryIssueCode::WitnessJournalChanged);
+    return;  // Optional in BootstrapV1; absence proves nothing about history.
+  }
+  epoch.witness_journal.emplace();
+  auto& diagnostic = *epoch.witness_journal;
+  diagnostic.file_identity = Identity(file_path);
+  if (!expected || baseline_failed || !(Identity(file_path) == *expected)) {
+    AddEpochIssue(ctx, epoch_index, RecoveryIssueCode::WitnessJournalChanged);
+    return;
+  }
+  if (!IsOwnedIntentFile(file_path) || file_path.st_size < static_cast<off_t>(w::kFileHeaderBytes)) {
+    AddEpochIssue(ctx, epoch_index, RecoveryIssueCode::InvalidWitnessJournal);
+    return;
+  }
+  const auto extent = static_cast<std::uint64_t>(file_path.st_size);
+  if (extent > w::kMaxJournalBytes || extent > kMaxRecoveryAggregateBytes - ctx.bytes_reserved) {
+    AddEpochIssue(ctx, epoch_index, RecoveryIssueCode::WitnessJournalTooLarge);
+    return;
+  }
+  if (!ChargeRead(ctx, static_cast<std::size_t>(extent), epoch_index)) return;
+  if (Fail(ctx.io, RecoveryReaderIoPoint::OpenWitnessJournal)) {
+    AddEpochIssue(ctx, epoch_index, RecoveryIssueCode::WitnessJournalReadFailed);return;
+  }
+  UniqueFd file(::openat(directory.get(), kWitnessJournalFileName,
+      O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+  struct stat opened{};
+  if (file.get()<0 || ::fstat(file.get(),&opened)!=0 || !(Identity(opened)==Identity(file_path))) {
+    AddEpochIssue(ctx, epoch_index, RecoveryIssueCode::WitnessJournalChanged);return;
+  }
+  std::string contents;
+  if (Fail(ctx.io, RecoveryReaderIoPoint::ReadWitnessJournal) ||
+      !ReadAll(file.get(),contents,static_cast<std::size_t>(extent))) {
+    AddEpochIssue(ctx, epoch_index, RecoveryIssueCode::WitnessJournalReadFailed);return;
+  }
+  struct stat after{}, path_after{}, dir_after{}, dir_path_after{};
+  if (Fail(ctx.io, RecoveryReaderIoPoint::RevalidateWitnessJournal) ||
+      ::fstat(file.get(),&after)!=0 || ::fstatat(directory.get(),kWitnessJournalFileName,&path_after,AT_SYMLINK_NOFOLLOW)!=0 ||
+      !(Identity(after)==Identity(opened)) || !(Identity(path_after)==Identity(opened)) ||
+      ::fstat(directory.get(),&dir_after)!=0 || !(Identity(dir_after)==Identity(directory_fd)) ||
+      ::fstatat(root_fd,epoch.directory_name.c_str(),&dir_path_after,AT_SYMLINK_NOFOLLOW)!=0 ||
+      !(Identity(dir_path_after)==Identity(directory_fd))) {
+    AddEpochIssue(ctx, epoch_index, RecoveryIssueCode::WitnessJournalChanged);return;
+  }
+  const std::span<const std::uint8_t> bytes(reinterpret_cast<const std::uint8_t*>(contents.data()),contents.size());
+  const auto parsed=w::DecodeHeader(bytes.first(w::kFileHeaderBytes));
+  const auto* header=std::get_if<w::JournalHeader>(&parsed);
+  if (!header) { AddEpochIssue(ctx,epoch_index,RecoveryIssueCode::WitnessJournalDecodeFailure);return; }
+  diagnostic.header=*header;
+  const auto& inventory=epoch.inventory;
+  if (!inventory || header->binding.domain_id!=inventory->domain_id() ||
+      header->binding.epoch_id!=inventory->epoch_id() ||
+      header->binding.authority_incarnation!=inventory->authority_incarnation() ||
+      header->binding.policy_digest!=inventory->policy_digest()) {
+    AddEpochIssue(ctx,epoch_index,RecoveryIssueCode::WitnessJournalBindingMismatch);return;
+  }
+  std::size_t position=w::kFileHeaderBytes;
+  std::uint64_t count=0;
+  w::Digest previous{};
+  std::map<std::string,w::BucketImage> last;
+  while (position<bytes.size()) {
+    if (bytes.size()-position<25) { AddEpochIssue(ctx,epoch_index,RecoveryIssueCode::WitnessJournalDecodeFailure);return; }
+    std::uint32_t suffix=0;
+    for (const auto b:bytes.subspan(position+21,4))suffix=(suffix<<8)|b;
+    if (suffix>w::kMaxRecordBytes-25 || static_cast<std::size_t>(suffix)>bytes.size()-position-25) {
+      AddEpochIssue(ctx,epoch_index,RecoveryIssueCode::WitnessJournalDecodeFailure);return;
+    }
+    const auto length=static_cast<std::size_t>(suffix)+25;
+    const auto decoded=w::DecodeRecord(bytes.subspan(position,length),header->binding);
+    const auto* record=std::get_if<w::DecodedRecord>(&decoded);
+    if (!record || count==std::numeric_limits<std::uint64_t>::max() || record->index!=count+1 ||
+        record->previous_hash!=previous || record->commit.commit_ns<header->genesis_ns) {
+      AddEpochIssue(ctx,epoch_index,RecoveryIssueCode::WitnessJournalDecodeFailure);return;
+    }
+    const auto& c=record->commit;
+    const auto before_hash=w::StateHash(header->binding,c.before);
+    const auto after_hash=w::StateHash(header->binding,c.after);
+    const auto* bh=std::get_if<w::Digest>(&before_hash);
+    const auto* ah=std::get_if<w::Digest>(&after_hash);
+    auto existing=last.find(c.request.tenant_id);
+    if (!bh || !ah || *bh!=c.request.previous_state_hash || *ah!=c.new_state_hash ||
+        (existing!=last.end() && existing->second!=c.before) ||
+        (existing==last.end() && (last.size()>=10'000 || c.before.version!=0 || c.before.last_refill_ns!=header->genesis_ns))) {
+      AddEpochIssue(ctx,epoch_index,RecoveryIssueCode::WitnessJournalDecodeFailure);return;
+    }
+    last.insert_or_assign(c.request.tenant_id,c.after);
+    ++count;previous=record->record_hash;position+=length;
+  }
+  diagnostic.record_count=count;
+  diagnostic.last_record_hash=previous;
+  diagnostic.encoding_chain_complete=true;
+}
+
 void ProcessEpochArtifacts(ScanContext& ctx, int root_fd, std::size_t epoch_index,
                            const Entry& root_entry) {
   std::optional<RecoveryFileIdentity> expected_store;
+  std::optional<RecoveryFileIdentity> expected_journal;
   bool baseline_stat_failed = false;
+  bool journal_baseline_failed = false;
   UniqueFd epoch_fd(::openat(root_fd, ctx.snapshot.epochs[epoch_index].directory_name.c_str(),
       O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
   if (epoch_fd.get() >= 0) {
@@ -599,12 +714,19 @@ void ProcessEpochArtifacts(ScanContext& ctx, int root_fd, std::size_t epoch_inde
       expected_store = Identity(path_stat);
     else if (errno != ENOENT)
       baseline_stat_failed = true;
+    if (::fstatat(epoch_fd.get(), kWitnessJournalFileName, &path_stat, AT_SYMLINK_NOFOLLOW) == 0)
+      expected_journal = Identity(path_stat);
+    else if (errno != ENOENT)
+      journal_baseline_failed = true;
   } else {
     baseline_stat_failed = true;
+    journal_baseline_failed = true;
   }
   ProcessBootstrapIntent(ctx, root_fd, epoch_index, root_entry);
   if (!ctx.stop)
     ProcessManifestStore(ctx, root_fd, epoch_index, root_entry, expected_store, baseline_stat_failed);
+  if (!ctx.stop)
+    ProcessWitnessJournal(ctx, root_fd, epoch_index, root_entry, expected_journal, journal_baseline_failed);
 }
 
 }  // namespace

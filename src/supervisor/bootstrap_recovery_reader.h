@@ -6,6 +6,7 @@
 #include "supervisor/bootstrap_inventory.h"
 #include "supervisor/manifest_codec.h"
 #include "supervisor/runtime_owner.h"
+#include "supervisor/witness_protocol.h"
 
 #include <array>
 #include <cstddef>
@@ -84,6 +85,12 @@ enum class RecoveryIssueCode : std::uint8_t {
   ManifestCodecDigestMismatch,
   ManifestCandidateMismatch,
   ManifestBootstrapNotReady,
+  InvalidWitnessJournal,
+  WitnessJournalReadFailed,
+  WitnessJournalChanged,
+  WitnessJournalTooLarge,
+  WitnessJournalBindingMismatch,
+  WitnessJournalDecodeFailure,
 };
 
 struct RecoveryEpochDiagnostic final {
@@ -104,6 +111,17 @@ struct RecoveryEpochDiagnostic final {
     std::optional<std::array<std::uint8_t, 32>> canonical_digest;
   };
   std::optional<ManifestDiagnostic> manifest_store;
+  struct WitnessJournalDiagnostic final {
+    RecoveryFileIdentity file_identity{};
+    std::optional<witness_v1::JournalHeader> header;
+    std::uint64_t record_count{};
+    witness_v1::Digest last_record_hash{};
+    // Full-file encoding/hash/chain/state-link checks only. No policy math,
+    // fsync proof, missing-file proof, active recovery or serving capability.
+    bool encoding_chain_complete{};
+    bool transition_semantics_verified{};
+  };
+  std::optional<WitnessJournalDiagnostic> witness_journal;
   std::vector<RecoveryIssueCode> issues;
   bool issues_truncated{};
 };
@@ -162,6 +180,9 @@ enum class RecoveryReaderIoPoint : std::uint8_t {
   ReadManifestFile,
   RevalidateManifestFile,
   RevalidateManifestStore,
+  OpenWitnessJournal,
+  ReadWitnessJournal,
+  RevalidateWitnessJournal,
 };
 
 class IRecoveryReaderIo {
