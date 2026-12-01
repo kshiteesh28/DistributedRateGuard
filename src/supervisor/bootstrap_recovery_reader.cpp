@@ -225,7 +225,8 @@ void ProcessBootstrapIntent(ScanContext& ctx, int root_fd, std::size_t epoch_ind
       continue;
     }
     if (entry.name == kIntentFileName) found_intent = true;
-    else if (entry.name != kManifestStoreDirectoryName && entry.name != kWitnessJournalFileName)
+    else if (entry.name != kManifestStoreDirectoryName && entry.name != kWitnessJournalFileName &&
+             entry.name != kWitnessSocketFileName)
       AddEpochIssue(ctx, epoch_index, RecoveryIssueCode::EpochHasUnexpectedEntry);
   }
   if (ctx.stop) return;
@@ -700,12 +701,54 @@ void ProcessWitnessJournal(ScanContext& ctx, int root_fd, std::size_t epoch_inde
   diagnostic.encoding_chain_complete=true;
 }
 
+void ProcessWitnessSocket(ScanContext& ctx, int root_fd, std::size_t epoch_index,
+                          const Entry& root_entry,
+                          const std::optional<RecoveryFileIdentity>& expected,
+                          bool baseline_failed) {
+  auto& epoch = ctx.snapshot.epochs[epoch_index];
+  UniqueFd directory(::openat(root_fd, epoch.directory_name.c_str(),
+      O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+  struct stat dir{}, path{}, socket{};
+  if (directory.get() < 0 || ::fstat(directory.get(), &dir) != 0 ||
+      !IsOwnedPrivateDirectory(dir) || !SameInode(root_entry.st, dir) ||
+      ::fstatat(root_fd, epoch.directory_name.c_str(), &path, AT_SYMLINK_NOFOLLOW) != 0 ||
+      !SameInode(dir, path)) {
+    AddEpochIssue(ctx, epoch_index, RecoveryIssueCode::WitnessSocketChanged);
+    return;
+  }
+  if (::fstatat(directory.get(), kWitnessSocketFileName, &socket, AT_SYMLINK_NOFOLLOW) != 0) {
+    if (errno != ENOENT || expected || baseline_failed)
+      AddEpochIssue(ctx, epoch_index, RecoveryIssueCode::WitnessSocketChanged);
+    return;
+  }
+  epoch.witness_socket = Identity(socket);
+  if (!expected || baseline_failed || !(Identity(socket) == *expected)) {
+    AddEpochIssue(ctx, epoch_index, RecoveryIssueCode::WitnessSocketChanged);
+    return;
+  }
+  if (!S_ISSOCK(socket.st_mode) || socket.st_uid != ::geteuid() ||
+      (socket.st_mode & 07777) != 0600 || socket.st_nlink != 1) {
+    AddEpochIssue(ctx, epoch_index, RecoveryIssueCode::InvalidWitnessSocket);
+    return;
+  }
+  struct stat after{}, dir_after{}, path_after{};
+  if (Fail(ctx.io, RecoveryReaderIoPoint::RevalidateWitnessSocket) ||
+      ::fstatat(directory.get(), kWitnessSocketFileName, &after, AT_SYMLINK_NOFOLLOW) != 0 ||
+      !(Identity(after) == Identity(socket)) || ::fstat(directory.get(), &dir_after) != 0 ||
+      !(Identity(dir_after) == Identity(dir)) ||
+      ::fstatat(root_fd, epoch.directory_name.c_str(), &path_after, AT_SYMLINK_NOFOLLOW) != 0 ||
+      !(Identity(path_after) == Identity(dir)))
+    AddEpochIssue(ctx, epoch_index, RecoveryIssueCode::WitnessSocketChanged);
+}
+
 void ProcessEpochArtifacts(ScanContext& ctx, int root_fd, std::size_t epoch_index,
                            const Entry& root_entry) {
   std::optional<RecoveryFileIdentity> expected_store;
   std::optional<RecoveryFileIdentity> expected_journal;
+  std::optional<RecoveryFileIdentity> expected_socket;
   bool baseline_stat_failed = false;
   bool journal_baseline_failed = false;
+  bool socket_baseline_failed = false;
   UniqueFd epoch_fd(::openat(root_fd, ctx.snapshot.epochs[epoch_index].directory_name.c_str(),
       O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
   if (epoch_fd.get() >= 0) {
@@ -718,15 +761,22 @@ void ProcessEpochArtifacts(ScanContext& ctx, int root_fd, std::size_t epoch_inde
       expected_journal = Identity(path_stat);
     else if (errno != ENOENT)
       journal_baseline_failed = true;
+    if (::fstatat(epoch_fd.get(), kWitnessSocketFileName, &path_stat, AT_SYMLINK_NOFOLLOW) == 0)
+      expected_socket = Identity(path_stat);
+    else if (errno != ENOENT)
+      socket_baseline_failed = true;
   } else {
     baseline_stat_failed = true;
     journal_baseline_failed = true;
+    socket_baseline_failed = true;
   }
   ProcessBootstrapIntent(ctx, root_fd, epoch_index, root_entry);
   if (!ctx.stop)
     ProcessManifestStore(ctx, root_fd, epoch_index, root_entry, expected_store, baseline_stat_failed);
   if (!ctx.stop)
     ProcessWitnessJournal(ctx, root_fd, epoch_index, root_entry, expected_journal, journal_baseline_failed);
+  if (!ctx.stop)
+    ProcessWitnessSocket(ctx, root_fd, epoch_index, root_entry, expected_socket, socket_baseline_failed);
 }
 
 }  // namespace
