@@ -117,4 +117,34 @@ Result<GenesisSeed> GenesisSeed::Create(std::shared_ptr<const policy::PolicySnap
     return GenesisSeed{std::move(p),h,*identity};
   });
 }
+Result<std::size_t> MaxEncodedRecordBytes(const StrictRequest& request) noexcept {
+  return Guard<std::size_t>([&] {
+    CheckRequest(request);
+    const std::size_t bound=378+request.tenant_id.size()+request.operation_id.size();
+    Require(bound<=kMaxRecordBytes,Error::ResourceLimit);
+    return bound;
+  });
+}
+
+Result<Digest> GenesisRoot(const policy::PolicySnapshot& policy,
+                          const EpochBinding& binding,std::uint64_t genesis_ns) noexcept {
+  return Guard<Digest>([&] {
+    Require(ValidBinding(binding)&&policy.mode()==policy::Mode::Strict&&
+      policy.epoch_id()==binding.epoch_id&&policy.authority_incarnation()==binding.authority_incarnation,
+      Error::WrongEpochOrPolicy);
+    const auto digest=policy::CanonicalPolicyCodec::Digest(policy);
+    const auto* pd=std::get_if<Digest>(&digest);
+    Require(pd&&*pd==binding.policy_digest,Error::WrongEpochOrPolicy);
+    Require(!policy.tenants().empty()&&policy.tenants().size()<=10'000,Error::ResourceLimit);
+    std::vector<const policy::TenantPolicy*> tenants;
+    tenants.reserve(policy.tenants().size());
+    for(const auto& t:policy.tenants())tenants.push_back(&t);
+    std::sort(tenants.begin(),tenants.end(),[](auto* a,auto* b){return a->tenant_id<b->tenant_id;});
+    Writer w;w.limit=25+32*tenants.size();w.Domain("RGWITNESS-GENESIS-V1");
+    w.U32(static_cast<std::uint32_t>(tenants.size()));
+    for(const auto* t:tenants)w.Raw(Take(StateHash(binding,
+      {t->tenant_id,0,t->initial_balance_subunits(),genesis_ns})));
+    return Take(Hash(w.b));
+  });
+}
 }  // namespace rateguard::supervisor::witness_v1

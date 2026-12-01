@@ -10,6 +10,7 @@
 
 namespace rateguard::supervisor::witness_v1 {
 namespace detail {
+struct ReservationProof;
 
 struct TenantState final {
   const policy::TenantPolicy* policy{};
@@ -20,6 +21,8 @@ struct TenantState final {
   Digest pending_fingerprint{};
   Digest pending_payload_hash{};
   std::optional<std::uint64_t> pending_nonce;
+  std::shared_ptr<const ReservationProof> pending_proof;
+  std::size_t reserved_bytes{};
   bool append_in_flight{};
 };
 
@@ -30,6 +33,10 @@ struct WitnessState final {
   JournalHeader header;
   std::vector<TenantState> tenants;
   std::size_t pending_count{};
+  std::size_t pending_limit{kMaxPendingRecords};
+  std::uint64_t byte_limit{};
+  std::uint64_t committed_bytes{kFileHeaderBytes};
+  std::uint64_t reserved_bytes{};
   std::uint64_t next_nonce{1};
   bool nonce_exhausted{};
   bool draining{};
@@ -172,6 +179,7 @@ Result<std::unique_ptr<WitnessStateMachine>> WitnessStateMachine::Create(
     const GenesisSeed& seed, std::unique_ptr<JournalWriter> writer) noexcept {
   if (!writer || !seed.policy() || seed.policy()->mode() != policy::Mode::Strict)
     return Error::UnsupportedMode;
+  if (!writer->pristine()) return Error::StateMismatch;
   if (!ValidBinding(seed.binding()) || writer->header().binding != seed.header().binding ||
       writer->header().genesis_ns != seed.header().genesis_ns ||
       writer->header().genesis_root != seed.header().genesis_root ||
@@ -181,6 +189,8 @@ Result<std::unique_ptr<WitnessStateMachine>> WitnessStateMachine::Create(
     state->policy = seed.policy();
     state->header = seed.header();
     state->writer = std::move(writer);
+    state->pending_limit=std::min(kMaxPendingRecords,state->writer->limits().max_pending_records);
+    state->byte_limit=state->writer->limits().max_journal_bytes;
     const auto& policies = state->policy->tenants();
     if (policies.empty() || policies.size() > policy::PolicyLoader::kMaxTenants)
       return Error::ResourceLimit;
@@ -270,7 +280,12 @@ Result<Reservation> WitnessStateMachine::Validate(
       return Error::FingerprintConflict;
 
     if (state->draining || state->writer->draining()) return Error::Draining;
-    if (tenant.pending_nonce) return Error::Busy;
+    if (tenant.pending_nonce) {
+      if(tenant.pending_proof&&SameRequestForValidation(tenant.pending_proof->request,request)&&
+         supplied_image==tenant.image)return Reservation(tenant.pending_proof);
+      return tenant.pending_proof&&SameTransaction(tenant.pending_proof->request,request)
+          ?Error::FingerprintConflict:Error::Busy;
+    }
     if (tenant.image.version == std::numeric_limits<std::uint64_t>::max()) return Error::VersionExhausted;
 
     if (request.version <= tenant.image.version) return Error::StaleVersion;
@@ -289,8 +304,19 @@ Result<Reservation> WitnessStateMachine::Validate(
       state->draining = true;
       return Error::StateMismatch;
     }
-    if (state->pending_count >= kMaxPendingRecords) return Error::ResourceLimit;
+    if (state->pending_count >= state->pending_limit) return Error::ResourceLimit;
     if (state->nonce_exhausted) return Error::ResourceLimit;
+    const auto maximum=MaxEncodedRecordBytes(request);
+    const auto* bytes=std::get_if<std::size_t>(&maximum);
+    if(!bytes)return std::get<Error>(maximum);
+    if(state->committed_bytes>state->byte_limit||
+       state->reserved_bytes>state->byte_limit-state->committed_bytes) {
+      state->draining=true;return Error::StateMismatch;
+    }
+    if(*bytes>state->byte_limit-state->committed_bytes-state->reserved_bytes) {
+      if(state->reserved_bytes==0)state->draining=true;
+      return Error::ResourceLimit;
+    }
     auto fp = RequestFingerprint(request);
     if (const auto* error = std::get_if<Error>(&fp)) return *error;
     auto proof = std::make_shared<detail::ReservationProof>();
@@ -302,6 +328,9 @@ Result<Reservation> WitnessStateMachine::Validate(
     if (state->next_nonce == std::numeric_limits<std::uint64_t>::max()) state->nonce_exhausted = true;
     else ++state->next_nonce;
     tenant.pending_nonce = proof->nonce;
+    tenant.pending_proof=proof;
+    tenant.reserved_bytes=*bytes;
+    state->reserved_bytes+=*bytes;
     tenant.append_in_flight = false;
     ++state->pending_count;
     return Reservation(std::move(proof));
@@ -436,6 +465,20 @@ Result<DurableAck> WitnessStateMachine::Commit(
     tenant.pending_fingerprint = {};
     tenant.pending_payload_hash = {};
     tenant.pending_nonce.reset();
+    if(tenant.reserved_bytes>state->reserved_bytes) {
+      state->draining=true;return Error::DurabilityUncertain;
+    }
+    const auto bound=MaxEncodedRecordBytes(retained->request);
+    const auto* maximum=std::get_if<std::size_t>(&bound);
+    const auto actual=maximum ? *maximum-(retained->retry_ns?0U:8U) : 0U;
+    if(!maximum||actual>tenant.reserved_bytes||actual>state->byte_limit||
+       state->committed_bytes>state->byte_limit-actual) {
+      state->draining=true;return Error::DurabilityUncertain;
+    }
+    state->reserved_bytes-=tenant.reserved_bytes;
+    state->committed_bytes+=actual;
+    tenant.reserved_bytes=0;
+    tenant.pending_proof.reset();
     tenant.append_in_flight = false;
     if (state->pending_count > 0) --state->pending_count;
   }
@@ -453,6 +496,10 @@ Check WitnessStateMachine::AbortBeforeCommit(const Reservation& reservation) noe
   auto& tenant = state->tenants[proof->tenant_index];
   if (!tenant.pending_nonce || *tenant.pending_nonce != proof->nonce) return Error::InvalidRequest;
   if (tenant.append_in_flight) return Error::DurabilityUncertain;
+  if(tenant.reserved_bytes>state->reserved_bytes){state->draining=true;return Error::StateMismatch;}
+  state->reserved_bytes-=tenant.reserved_bytes;
+  tenant.reserved_bytes=0;
+  tenant.pending_proof.reset();
   tenant.pending_nonce.reset();
   if (state->pending_count > 0) --state->pending_count;
   return std::monostate{};
