@@ -1,0 +1,437 @@
+#include "authority/authority_engine.h"
+#include "policy/canonical_codec.h"
+#include "policy/policy_loader.h"
+#include "supervisor/epoch_artifact_layout.h"
+#include "supervisor/witness_state.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <cstdint>
+#include <filesystem>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <unordered_map>
+#include <variant>
+
+namespace {
+namespace auth = rateguard::authority;
+namespace pol = rateguard::policy;
+namespace plat = rateguard::platform;
+namespace sup = rateguard::supervisor;
+namespace w = rateguard::supervisor::witness_v1;
+namespace ev = rateguard::events;
+namespace contract = rateguard::v1::contract;
+
+int failures = 0;
+#define CHECK(x) do { if (!(x)) { std::cerr << __FILE__ << ':' << __LINE__ << " CHECK failed: " #x "\n"; ++failures; } } while (false)
+
+template <std::size_t N>
+std::array<std::uint8_t, N> Fill(std::uint8_t v) {
+  std::array<std::uint8_t, N> out{};
+  out.fill(v);
+  return out;
+}
+
+std::string PolicyJson() {
+  const std::string epoch(32, '2'), authority_id(32, '3'), trust(64, '4'), replica(32, '5');
+  return "{\"schema_version\":1,\"mode\":\"strict\",\"epoch_id\":\"" + epoch +
+      "\",\"authority_incarnation\":\"" + authority_id + "\",\"trust_root_sha256\":\"" + trust +
+      "\",\"replica_slots\":[{\"slot_id\":7,\"incarnation_id\":\"" + replica +
+      "\"}],\"tenants\":[{\"tenant_id\":\"tenant-a\",\"capacity_units\":\"2\","
+      "\"rate_units_per_second\":\"2\",\"operations\":[{\"operation_id\":\"read\","
+      "\"cost_units\":\"1\"},{\"operation_id\":\"write\",\"cost_units\":\"2\"}]}],"
+      "\"principals\":[{\"uri\":\"spiffe://rateguard.local/authority/" + authority_id +
+      "\",\"role\":\"authority\",\"permissions\":[]},{\"uri\":\"spiffe://rateguard.local/replica/7/" +
+      replica + "\",\"role\":\"replica\",\"slot_id\":7,\"permissions\":[]},{"
+      "\"uri\":\"spiffe://rateguard.local/adapter/test\",\"role\":\"adapter\","
+      "\"permissions\":[{\"tenant_id\":\"tenant-a\",\"operation_id\":\"read\"},"
+      "{\"tenant_id\":\"tenant-a\",\"operation_id\":\"write\"}]}]}";
+}
+
+class StableClock final : public plat::IClock {
+ public:
+  plat::ClockResult<plat::MonoNanos> Now() override {
+    return plat::MonoNanos{now.load(std::memory_order_relaxed)};
+  }
+  plat::ClockResult<plat::ClockIdentity> Provenance() override { return identity; }
+  bool Healthy() const override { return healthy.load(std::memory_order_relaxed); }
+  void Set(std::uint64_t value) { now.store(value, std::memory_order_relaxed); }
+  plat::ClockIdentity identity{Fill<16>(0x11), 1, 2, 0, 0, 0, 0, 1};
+  std::atomic<std::uint64_t> now{100};
+  std::atomic<bool> healthy{true};
+};
+
+class TempDir final {
+ public:
+  TempDir() {
+    std::array<char, 64> path{};
+    constexpr std::string_view pattern = "/tmp/rg008-authority-independent-XXXXXX";
+    std::copy(pattern.begin(), pattern.end(), path.begin());
+    if (char* made = ::mkdtemp(path.data())) path_ = made;
+  }
+  ~TempDir() { if (!path_.empty()) std::filesystem::remove_all(path_); }
+  const std::string& path() const { return path_; }
+ private:
+  std::string path_;
+};
+
+class RunningController final : public sup::IProcessController {
+ public:
+  std::variant<sup::StopAck, sup::ControllerError> RequestStop(
+      const sup::Participant& expected, const sup::OperationId& op) override {
+    (void)expected; (void)op; return sup::ControllerError::Unavailable;
+  }
+  std::variant<sup::ProcessObservation, sup::ControllerError> Inspect(
+      const sup::Participant& expected) override {
+    ++inspections;
+    return sup::ProcessObservation{expected, sup::ProcessState::Running};
+  }
+  std::size_t inspections{};
+};
+
+bool SameRequest(const w::StrictRequest& a, const w::StrictRequest& b) {
+  return a.binding == b.binding && a.mode == b.mode && a.tenant_id == b.tenant_id &&
+      a.version == b.version && a.attempt_id == b.attempt_id &&
+      a.operation_id == b.operation_id && a.cost_units == b.cost_units &&
+      a.previous_state_hash == b.previous_state_hash;
+}
+
+class JournalWitnessAdapter final : public auth::IStateWitness {
+ public:
+  explicit JournalWitnessAdapter(w::WitnessStateMachine& machine) : machine_(machine) {}
+
+  auth::WitnessResult<auth::WitnessPermit> Validate(
+      const w::StrictRequest& request, const w::BucketImage& before,
+      plat::MonoNanos deadline, const std::atomic_bool& cancelled) noexcept override {
+    (void)deadline; (void)cancelled;
+    ++validate_calls;
+    if (pending_permit_ && pending_before_ && SameRequest(pending_permit_->request, request) &&
+        *pending_before_ == before) {
+      if (lose_next_validate_response.exchange(false))
+        return auth::WitnessFailure{w::Error::TimedOut, contract::Commitment::Possible};
+      return *pending_permit_;
+    }
+    auto result = machine_.Validate(request, before);
+    if (auto* error = std::get_if<w::Error>(&result))
+      return auth::WitnessFailure{*error, contract::Commitment::NotCommitted};
+    const std::uint64_t token = next_token_++;
+    reservations_.emplace(token, std::get<w::Reservation>(std::move(result)));
+    const auto fingerprint = w::RequestFingerprint(request);
+    if (const auto* digest = std::get_if<w::Digest>(&fingerprint)) {
+      pending_permit_ = auth::WitnessPermit{token, request, *digest};
+      pending_before_ = before;
+      if (lose_next_validate_response.exchange(false))
+        return auth::WitnessFailure{w::Error::TimedOut, contract::Commitment::Possible};
+      return *pending_permit_;
+    }
+    return auth::WitnessFailure{w::Error::CryptoFailure, contract::Commitment::NotCommitted};
+  }
+
+  auth::WitnessResult<auth::WitnessReceipt> Commit(
+      const auth::WitnessPermit& permit, const w::StrictCommit& commit,
+      plat::MonoNanos deadline, const std::atomic_bool& cancelled) noexcept override {
+    (void)cancelled;
+    ++commit_calls;
+    auto found = reservations_.find(permit.token);
+    if (found == reservations_.end())
+      return auth::WitnessFailure{w::Error::StateMismatch, contract::Commitment::NotCommitted};
+    auto result = machine_.Commit(found->second, commit, deadline);
+    if (auto* error = std::get_if<w::Error>(&result))
+      return auth::WitnessFailure{*error, contract::Commitment::Possible};
+    const auto& ack = std::get<w::DurableAck>(result);
+    auth::WitnessReceipt receipt{commit.request.binding, commit.request.tenant_id,
+        commit.request.version, ack.identity().request_fingerprint, ack.payload_hash(),
+        ack.journal_index(), ack.record_hash()};
+    reservations_.erase(found);
+    pending_permit_.reset();
+    pending_before_.reset();
+    if (lose_next_commit_ack.exchange(false))
+      return auth::WitnessFailure{w::Error::TimedOut, contract::Commitment::Possible};
+    return receipt;
+  }
+
+  auth::WitnessResult<auth::WitnessQuery> QueryAck(
+      const w::StrictCommit& commit, plat::MonoNanos deadline,
+      const std::atomic_bool& cancelled) noexcept override {
+    (void)deadline; (void)cancelled;
+    ++query_calls;
+    auto result = machine_.QueryAck(commit);
+    if (result.state == w::AckQueryState::Unknown)
+      return auth::WitnessFailure{w::Error::IoFailure, contract::Commitment::Possible};
+    if (result.state == w::AckQueryState::NotFound)
+      return auth::WitnessQuery{auth::WitnessQueryState::NotFound, std::nullopt};
+    if (!result.ack)
+      return auth::WitnessFailure{w::Error::InvalidRecord, contract::Commitment::Possible};
+    const auto& ack = *result.ack;
+    auth::WitnessReceipt receipt{ack.identity().binding, ack.identity().tenant_id,
+        ack.identity().version, ack.identity().request_fingerprint, ack.payload_hash(),
+        ack.journal_index(), ack.record_hash()};
+    return auth::WitnessQuery{auth::WitnessQueryState::Durable, receipt};
+  }
+
+  auth::WitnessResult<std::monostate> Abort(
+      const auth::WitnessPermit& permit, plat::MonoNanos deadline,
+      const std::atomic_bool& cancelled) noexcept override {
+    (void)deadline; (void)cancelled;
+    ++abort_calls;
+    auto found = reservations_.find(permit.token);
+    if (found == reservations_.end()) return std::monostate{};
+    auto result = machine_.AbortBeforeCommit(found->second);
+    if (std::holds_alternative<w::Error>(result))
+      return auth::WitnessFailure{std::get<w::Error>(result), contract::Commitment::NotCommitted};
+    reservations_.erase(found);
+    pending_permit_.reset();
+    pending_before_.reset();
+    return std::monostate{};
+  }
+
+  std::atomic_bool lose_next_commit_ack{false};
+  std::atomic_bool lose_next_validate_response{false};
+  std::size_t validate_calls{}, commit_calls{}, query_calls{}, abort_calls{};
+ private:
+  w::WitnessStateMachine& machine_;
+  std::uint64_t next_token_{1};
+  std::unordered_map<std::uint64_t, w::Reservation> reservations_;
+  std::optional<auth::WitnessPermit> pending_permit_;
+  std::optional<w::BucketImage> pending_before_;
+};
+
+class EngineFixture final {
+ public:
+  TempDir temp;
+  StableClock clock;
+  std::shared_ptr<const pol::PolicySnapshot> policy;
+  std::unique_ptr<sup::RuntimeOwner> owner;
+  std::optional<sup::InitialEpochClaim> claim;
+  std::optional<w::GenesisSeed> seed;
+  std::unique_ptr<w::WitnessStateMachine> machine;
+  std::unique_ptr<JournalWitnessAdapter> witness;
+  RunningController controller;
+  std::shared_ptr<sup::EpochGate> gate;
+  std::unique_ptr<auth::AuthorityEngine> engine;
+  std::optional<ev::EventRecorder> recorder;
+  bool ready{};
+
+  EngineFixture() {
+    if (temp.path().empty()) { CHECK(false); return; }
+    auto loaded = pol::PolicyLoader::Load(PolicyJson());
+    auto* policy_value = std::get_if<std::shared_ptr<const pol::PolicySnapshot>>(&loaded);
+    if (!policy_value) { CHECK(false); return; }
+    policy = *policy_value;
+
+    auto owner_result = sup::RuntimeOwner::CreateNew(temp.path() + "/runtime", Fill<16>(0x11));
+    auto* owner_value = std::get_if<std::unique_ptr<sup::RuntimeOwner>>(&owner_result);
+    if (!owner_value) { CHECK(false); return; }
+    owner = std::move(*owner_value);
+    auto claim_result = owner->ClaimInitialEpoch(Fill<16>(0x22));
+    auto* claim_value = std::get_if<sup::InitialEpochClaim>(&claim_result);
+    if (!claim_value) { CHECK(false); return; }
+    claim.emplace(std::move(*claim_value));
+
+    auto seed_result = w::GenesisSeed::Create(policy, Fill<16>(0x11), clock);
+    auto* seed_value = std::get_if<w::GenesisSeed>(&seed_result);
+    if (!seed_value) { CHECK(false); return; }
+    seed.emplace(std::move(*seed_value));
+    const auto epoch_name = sup::epoch_layout_v1::FormatEpochDirectoryName(seed->binding().epoch_id);
+    auto* name = std::get_if<std::string>(&epoch_name);
+    if (!name) { CHECK(false); return; }
+    auto root_fd = claim->DuplicateRootFd();
+    auto* fd = std::get_if<int>(&root_fd);
+    if (!fd || *fd < 0) { CHECK(false); return; }
+    const bool made = ::mkdirat(*fd, name->c_str(), 0700) == 0;
+    (void)::close(*fd);
+    if (!made) { CHECK(false); return; }
+    auto writer_result = w::JournalWriter::CreateNew(*owner, *seed, clock);
+    auto* writer = std::get_if<std::unique_ptr<w::JournalWriter>>(&writer_result);
+    if (!writer) { CHECK(false); return; }
+    auto machine_result = w::WitnessStateMachine::Create(*seed, std::move(*writer));
+    auto* machine_value = std::get_if<std::unique_ptr<w::WitnessStateMachine>>(&machine_result);
+    if (!machine_value) { CHECK(false); return; }
+    machine = std::move(*machine_value);
+    witness = std::make_unique<JournalWitnessAdapter>(*machine);
+
+    auto digest_result = pol::CanonicalPolicyCodec::Digest(*policy);
+    auto* digest = std::get_if<pol::Digest32>(&digest_result);
+    if (!digest) { CHECK(false); return; }
+    sup::EpochCandidate candidate;
+    candidate.epoch_id = seed->binding().epoch_id;
+    candidate.authority_incarnation = seed->binding().authority_incarnation;
+    candidate.policy_digest = *digest;
+    candidate.clock_identity = clock.identity;
+    auto add = [&](sup::ParticipantRole role, std::string id, std::uint32_t slot,
+                   std::uint8_t incarnation, std::uint8_t container, std::uint64_t pid) {
+      candidate.participants.push_back({role, slot, std::move(id), Fill<16>(incarnation),
+          {std::string(64, static_cast<char>(container)), pid, pid + 100}, clock.identity});
+    };
+    add(sup::ParticipantRole::Authority, "authority", 0, 0x33, 'a', 1001);
+    add(sup::ParticipantRole::Replica, "replica-7", 7, 0x55, 'b', 1002);
+    add(sup::ParticipantRole::Adapter, "adapter-1", 0, 0x66, 'c', 1003);
+    add(sup::ParticipantRole::Witness, "witness", 0, 0x77, 'd', 1004);
+    auto gate_result = sup::EpochGate::Create(candidate, controller);
+    auto* gate_value = std::get_if<std::shared_ptr<sup::EpochGate>>(&gate_result);
+    if (!gate_value) { CHECK(false); return; }
+    gate = *gate_value;
+    if (!std::holds_alternative<std::monostate>(gate->Activate())) { CHECK(false); return; }
+
+    ev::RunPlan run_plan{seed->binding().epoch_id, *digest,
+        {{ev::ProducerOwner::Authority, 0, 8}}, 1U << 20};
+    auto recorder_result = ev::EventRecorder::Create(std::move(run_plan));
+    auto* recorder_value = std::get_if<ev::EventRecorder>(&recorder_result);
+    if (!recorder_value) { CHECK(false); return; }
+    recorder.emplace(std::move(*recorder_value));
+    auto producer_result = recorder->AttachProducer(ev::ProducerOwner::Authority, 0);
+    auto* producer = std::get_if<ev::EventRecorder::ProducerHandle>(&producer_result);
+    if (!producer) { CHECK(false); return; }
+    const auto drain_id = Fill<16>(0x99);
+    auto engine_result = auth::AuthorityEngine::Create(policy, seed->header(), clock.identity,
+        clock, *witness, *gate, drain_id, std::move(*producer));
+    auto* engine_value = std::get_if<std::unique_ptr<auth::AuthorityEngine>>(&engine_result);
+    if (!engine_value) { CHECK(false); return; }
+    engine = std::move(*engine_value);
+    ready = true;
+  }
+};
+
+auth::TrustedRequest Request(std::uint8_t attempt, std::string op) {
+  return {"tenant-a", std::move(op), Fill<16>(attempt)};
+}
+
+void TestRealJournalBackedAllowAndLimitedSequence() {
+  EngineFixture f;
+  CHECK(f.ready);
+  if (!f.ready) return;
+  const std::atomic_bool cancelled{false};
+  auto first = f.engine->CheckTrusted(Request(1, "write"), plat::MonoNanos{10'000'000}, cancelled);
+  CHECK(std::holds_alternative<auth::StrictDecision>(first));
+  if (const auto* decision = std::get_if<auth::StrictDecision>(&first)) {
+    CHECK(decision->outcome == contract::DecisionOutcome::Allow);
+    CHECK(decision->version == 1 && decision->commit_ns == 100 && decision->cost_units == 2);
+    CHECK(!decision->retry_delay_ns);
+  }
+  CHECK(f.witness->validate_calls == 1 && f.witness->commit_calls == 1);
+  CHECK(!f.engine->draining() && f.gate->phase() == sup::EpochPhase::Active);
+
+  // The durable prior ALLOW consumed the whole bucket. A different attempt at
+  // the same monotonic instant must produce a known LIMITED with a 500ms retry.
+  auto second = f.engine->CheckTrusted(Request(2, "read"), plat::MonoNanos{10'000'000}, cancelled);
+  CHECK(std::holds_alternative<auth::StrictDecision>(second));
+  if (const auto* decision = std::get_if<auth::StrictDecision>(&second)) {
+    CHECK(decision->outcome == contract::DecisionOutcome::Limited);
+    CHECK(decision->version == 2 && decision->commit_ns == 100 && decision->cost_units == 1);
+    CHECK(decision->retry_delay_ns && *decision->retry_delay_ns == 500'000'000);
+  }
+  CHECK(f.witness->validate_calls == 2 && f.witness->commit_calls == 2);
+  CHECK(!f.engine->draining());
+}
+
+void TestInvalidSelectorAndBeforeDispatchDeadlineDoNotReachWitness() {
+  EngineFixture f;
+  CHECK(f.ready);
+  if (!f.ready) return;
+  // The event producer belongs to the run manifest and must be bound to the
+  // same epoch and policy digest as the witness journal before an engine can
+  // be constructed.
+  auto wrong_digest = Fill<32>(0xe1);
+  ev::RunPlan wrong_plan{f.seed->binding().epoch_id, wrong_digest,
+      {{ev::ProducerOwner::Authority, 1, 1}}, 1U << 20};
+  auto wrong_recorder = ev::EventRecorder::Create(std::move(wrong_plan));
+  CHECK(std::holds_alternative<ev::EventRecorder>(wrong_recorder));
+  if (auto* run = std::get_if<ev::EventRecorder>(&wrong_recorder)) {
+    auto attached = run->AttachProducer(ev::ProducerOwner::Authority, 1);
+    CHECK(std::holds_alternative<ev::EventRecorder::ProducerHandle>(attached));
+    if (auto* producer = std::get_if<ev::EventRecorder::ProducerHandle>(&attached)) {
+      auto rejected = auth::AuthorityEngine::Create(f.policy, f.seed->header(), f.clock.identity,
+          f.clock, *f.witness, *f.gate, Fill<16>(0x98), std::move(*producer));
+      CHECK(std::holds_alternative<contract::ServiceError>(rejected));
+    }
+  }
+  const std::atomic_bool cancelled{false};
+  auto unknown = f.engine->CheckTrusted(Request(1, "not-configured"), plat::MonoNanos{1000}, cancelled);
+  CHECK(std::holds_alternative<contract::ServiceError>(unknown));
+  CHECK(f.witness->validate_calls == 0 && f.witness->commit_calls == 0);
+  auto expired = f.engine->CheckTrusted(Request(2, "read"), plat::MonoNanos{100}, cancelled);
+  CHECK(std::holds_alternative<contract::ServiceError>(expired));
+  if (const auto* error = std::get_if<contract::ServiceError>(&expired)) {
+    CHECK(error->category == contract::ErrorCategory::Deadline);
+    CHECK(error->commitment == contract::Commitment::NotCommitted);
+  }
+  CHECK(f.witness->validate_calls == 0 && f.witness->commit_calls == 0);
+  CHECK(!f.engine->draining() && f.gate->phase() == sup::EpochPhase::Active);
+}
+
+void TestLostDurableAckReconcilesWithoutAllowOrReopening() {
+  EngineFixture f;
+  CHECK(f.ready);
+  if (!f.ready) return;
+  f.witness->lose_next_commit_ack.store(true);
+  const std::atomic_bool cancelled{false};
+  auto first = f.engine->CheckTrusted(Request(3, "write"), plat::MonoNanos{10'000'000}, cancelled);
+  CHECK(std::holds_alternative<contract::ServiceError>(first));
+  CHECK(f.engine->draining());
+  CHECK(f.gate->phase() == sup::EpochPhase::Draining);
+  if (const auto* error = std::get_if<contract::ServiceError>(&first)) {
+    CHECK(error->category == contract::ErrorCategory::Deadline);
+    CHECK(error->commitment == contract::Commitment::Possible);
+  }
+  CHECK(f.witness->commit_calls == 1);
+
+  auto reconciled = f.engine->Reconcile("tenant-a", plat::MonoNanos{20'000'000}, cancelled);
+  CHECK(std::holds_alternative<auth::WitnessQuery>(reconciled));
+  if (const auto* query = std::get_if<auth::WitnessQuery>(&reconciled)) {
+    CHECK(query->state == auth::WitnessQueryState::Durable);
+    CHECK(query->receipt.has_value());
+    if (query->receipt) CHECK(query->receipt->version == 1 && query->receipt->journal_index == 1);
+  }
+  CHECK(f.witness->query_calls == 1);
+  // Reconciliation supplies durable evidence, never an ALLOW response and
+  // never restores the local epoch gate to Active.
+  auto retry = f.engine->CheckTrusted(Request(4, "read"), plat::MonoNanos{30'000'000}, cancelled);
+  CHECK(std::holds_alternative<contract::ServiceError>(retry));
+  CHECK(f.gate->phase() == sup::EpochPhase::Draining && f.engine->draining());
+  CHECK(f.witness->validate_calls == 1 && f.witness->commit_calls == 1);
+}
+
+void TestLostValidateResponseRetriesSameReservationThenAbortsNoCharge() {
+  EngineFixture f;
+  CHECK(f.ready);
+  if (!f.ready) return;
+  f.witness->lose_next_validate_response.store(true);
+  const std::atomic_bool cancelled{false};
+  auto result = f.engine->CheckTrusted(Request(5, "write"), plat::MonoNanos{10'000'000}, cancelled);
+  CHECK(std::holds_alternative<contract::ServiceError>(result));
+  if (const auto* error = std::get_if<contract::ServiceError>(&result))
+    CHECK(error->commitment == contract::Commitment::NotCommitted);
+  CHECK(f.witness->validate_calls == 2);
+  CHECK(f.witness->abort_calls == 1 && f.witness->commit_calls == 0);
+  CHECK(!f.engine->draining() && f.gate->phase() == sup::EpochPhase::Active);
+  auto before = f.machine->ExpectedImage("tenant-a");
+  CHECK(std::holds_alternative<w::BucketImage>(before));
+  if (const auto* image = std::get_if<w::BucketImage>(&before))
+    CHECK(image->version == 0 && image->balance_subunits == 2'000'000'000ULL);
+  // The durable journal still has only its file header: retry/abort did not
+  // commit a new sequence or debit.
+  const auto journal = f.temp.path() + "/runtime/" +
+      std::get<std::string>(sup::epoch_layout_v1::FormatEpochDirectoryName(f.seed->binding().epoch_id)) +
+      "/" + w::kJournalFileName;
+  struct stat st{};
+  CHECK(::stat(journal.c_str(), &st) == 0);
+  if (::stat(journal.c_str(), &st) == 0)
+    CHECK(static_cast<std::uint64_t>(st.st_size) == w::kFileHeaderBytes);
+}
+}
+
+int main() {
+  TestRealJournalBackedAllowAndLimitedSequence();
+  TestInvalidSelectorAndBeforeDispatchDeadlineDoNotReachWitness();
+  TestLostDurableAckReconcilesWithoutAllowOrReopening();
+  TestLostValidateResponseRetriesSameReservationThenAbortsNoCharge();
+  if (failures) std::cerr << failures << " independent strict authority checks failed\n";
+  return failures ? 1 : 0;
+}

@@ -379,17 +379,13 @@ void TestJournalByteLimitFailsClosedWithoutWritingRecord() {
   StrictRequest request{f.seed->binding(), Mode::Strict, "tenant-a", 1, Fill<16>(0x49),
       "read", 1, std::get<Digest>(StateHash(f.seed->binding(), before))};
   auto proof = f.machine->Validate(request, before);
-  CHECK(std::holds_alternative<Reservation>(proof));
-  if (!std::holds_alternative<Reservation>(proof)) return;
-  auto candidate = MakeCommit(f, before, "read", 1, 100, Outcome::Allow,
-                              1'000'000'000ULL, std::nullopt, 0x49);
-  auto result = f.machine->Commit(std::get<Reservation>(proof), candidate,
-                                  MonoNanos{1'000'000'000});
-  CHECK(std::holds_alternative<Error>(result));
-  if (const auto* error = std::get_if<Error>(&result)) CHECK(*error == Error::ResourceLimit);
+  CHECK(std::holds_alternative<Error>(proof));
+  if (const auto* error = std::get_if<Error>(&proof)) CHECK(*error == Error::ResourceLimit);
   CHECK(f.machine->draining());
   CHECK(Current(f) == before);
   CHECK(FileSize(f.journal_path()) == kFileHeaderBytes);
+  auto candidate = MakeCommit(f, before, "read", 1, 100, Outcome::Allow,
+                              1'000'000'000ULL, std::nullopt, 0x49);
   const auto query = f.machine->QueryAck(candidate);
   CHECK(query.state != AckQueryState::Durable); // resource exhaustion cannot mint a receipt.
 }
@@ -413,7 +409,7 @@ void TestRejectedCandidatesAndReservationIsolation() {
   auto proof = f.machine->Validate(base_request, before);
   CHECK(std::holds_alternative<Reservation>(proof));
   if (!std::holds_alternative<Reservation>(proof)) return;
-  CHECK(std::holds_alternative<Error>(f.machine->Validate(base_request, before))); // tenant reservation serializes.
+  CHECK(std::holds_alternative<Reservation>(f.machine->Validate(base_request, before))); // exact retry reuses the reservation.
   CHECK(std::holds_alternative<std::monostate>(f.machine->AbortBeforeCommit(std::get<Reservation>(proof))));
   auto retry_proof = f.machine->Validate(base_request, before);
   CHECK(std::holds_alternative<Reservation>(retry_proof));
@@ -514,9 +510,46 @@ void TestGenesisAndWriterClockIdentityFailures() {
   CHECK(!f.machine->draining()); // The unused second factory attempt cannot affect the live writer.
 }
 
+void TestIdempotentReservationsAndExactByteBudget() {
+  // tenant-a/read has a 390-byte maximum record including optional retry.
+  Fixture f(nullptr,JournalWriterLimits{kFileHeaderBytes+390+382,1});
+  CHECK(f.ready);if(!f.ready)return;
+  auto before=Current(f);
+  StrictRequest r{f.seed->binding(),Mode::Strict,"tenant-a",1,Fill<16>(0x61),
+    "read",1,std::get<Digest>(StateHash(f.seed->binding(),before))};
+  const auto root=GenesisRoot(*f.seed->policy(),f.seed->binding(),f.seed->header().genesis_ns);
+  CHECK(std::holds_alternative<Digest>(root));
+  if(auto* h=std::get_if<Digest>(&root))CHECK(*h==f.seed->header().genesis_root);
+  const auto maximum=MaxEncodedRecordBytes(r);
+  CHECK(std::holds_alternative<std::size_t>(maximum));
+  if(auto* n=std::get_if<std::size_t>(&maximum))CHECK(*n==390);
+  auto first=f.machine->Validate(r,before),duplicate=f.machine->Validate(r,before);
+  CHECK(std::holds_alternative<Reservation>(first)&&std::holds_alternative<Reservation>(duplicate));
+  if(!std::holds_alternative<Reservation>(first)||!std::holds_alternative<Reservation>(duplicate))return;
+  CHECK(std::holds_alternative<std::monostate>(f.machine->AbortBeforeCommit(std::get<Reservation>(duplicate))));
+  CHECK(std::holds_alternative<Error>(f.machine->AbortBeforeCommit(std::get<Reservation>(first))));
+  auto fresh=f.machine->Validate(r,before);
+  CHECK(std::holds_alternative<Reservation>(fresh));if(!std::holds_alternative<Reservation>(fresh))return;
+  CHECK(std::holds_alternative<Error>(f.machine->AbortBeforeCommit(std::get<Reservation>(first))));
+  auto c=MakeCommit(f,before,"read",1,100,Outcome::Allow,1'000'000'000ULL,std::nullopt,0x61);
+  auto ack=f.machine->Commit(std::get<Reservation>(fresh),c,MonoNanos{1'000'000});
+  CHECK(std::holds_alternative<DurableAck>(ack));
+  CHECK(FileSize(f.journal_path())==kFileHeaderBytes+382);
+  before=Current(f);r.version=2;r.attempt_id=Fill<16>(0x62);
+  r.previous_state_hash=std::get<Digest>(StateHash(f.seed->binding(),before));
+  auto second=f.machine->Validate(r,before);
+  CHECK(std::holds_alternative<Reservation>(second));if(!std::holds_alternative<Reservation>(second))return;
+  c=MakeCommit(f,before,"read",1,100,Outcome::Allow,0,std::nullopt,0x62);
+  ack=f.machine->Commit(std::get<Reservation>(second),c,MonoNanos{1'000'000});
+  CHECK(std::holds_alternative<DurableAck>(ack));
+  CHECK(FileSize(f.journal_path())==kFileHeaderBytes+764);
+  CHECK(!f.machine->draining());
+}
+
 }  // namespace
 
 int main() {
+  TestIdempotentReservationsAndExactByteBudget();
   TestDurableAllowExactReplayAndLimitedAdvance();
   TestFutureCommitTimestampIsRejectedWithoutAppend();
   TestJournalUncertainCommitNeverPublishesExpectedImage();

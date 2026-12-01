@@ -13,13 +13,15 @@
     manifest-store/                 # optional until manifest creation
       owner.lock                    # empty
       manifest.json
+    witness-journal.v1               # optional bounded diagnostic journal
+    witness.sock                     # optional private local IPC socket
 ```
 
 Epoch IDs are nonzero. Shared `epoch_layout_v1` constants and checked parse/format helpers define these exact names. Helpers do not access the filesystem or confer ownership. Root ownership remains RuntimeOwner's responsibility.
 
 BootstrapStore creates the epoch directory and durable intent before process start. ManifestStore creates a separate, new `manifest-store` directory after the complete observed candidate is available. It does not initialize over an existing directory or adopt an existing ACTIVE epoch. Creation/phase persistence remain separate transitions; this layout does not make them one transaction.
 
-Witness/journal and recovery-operation artifacts are not yet recognized. Their paths and validators must be added before those modules are integrated. An unknown directory is never accepted merely because a future feature might use it.
+The optional witness-journal.v1 is recognized by the strict journal validator. The optional witness.sock must be an owned single-link0600 Unix socket with stable metadata beneath the private epoch directory. It is inspected without connecting or unlinking. Presence or absence proves neither listener liveness nor process exit; unexpected socket names, symlinks, regular files, wrong modes and changes remain incomplete diagnostics. Recovery-operation artifacts remain unrecognized; an unknown directory is never accepted merely because a future feature might use it.
 
 ## Recovery interpretation
 

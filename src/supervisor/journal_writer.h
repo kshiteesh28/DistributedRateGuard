@@ -96,6 +96,9 @@ class JournalWriter final {
   [[nodiscard]] AckQuery QueryAck(const StrictCommit& commit) const noexcept;
   [[nodiscard]] const JournalHeader& header() const noexcept;
   [[nodiscard]] bool draining() const noexcept;
+  [[nodiscard]] JournalWriterLimits limits() const noexcept;
+  // Construction handoff only; a state machine never adopts a used writer.
+  [[nodiscard]] bool pristine() const noexcept;
 
  private:
   explicit JournalWriter(std::shared_ptr<detail::JournalWriterState> state) noexcept

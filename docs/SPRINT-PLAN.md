@@ -2,9 +2,13 @@
 
 **Date:** 2026-12-01  
 **Status:** RG-001 component verified; Sprint 0 deployment gate open. RG-002 component verified; RG-003-A and RG-004-A/B1/B2/B3 implementation inputs verified; full integration pending. Product Owner authorized development and testing on 2026-11-12.  
-**Source contracts:** PRD 8 / SRD 5 from `main`; HLD 5 / LLD 14 startup, artifact-layout, diagnostic-recovery, bounded transport/control and strict-oracle clarification and current implementation tracking on `feature/distributed-rateguard`; LLD 13 §23 records verified inventory-diagnostic scope. See [PRD](PRD.md), [SRD](SRD.md), [HLD](HLD.md), [LLD](LLD.md), [stories](STORIES.md), and [JSON context blocks](context-blocks.json). Final promotion to `main` remains PR #13.
+**Source contracts:** PRD 8 / SRD 5 from `main`; HLD 5 / LLD 15 startup, artifact-layout, diagnostic-recovery, bounded transport/control and strict-oracle clarification and current implementation tracking on `feature/distributed-rateguard`; LLD 13 §23 records verified inventory-diagnostic scope. See [PRD](PRD.md), [SRD](SRD.md), [HLD](HLD.md), [LLD](LLD.md), [stories](STORIES.md), and [JSON context blocks](context-blocks.json). Final promotion to `main` remains PR #13.
 
-## Current delivery checkpoint — 2026-11-29
+## Current delivery checkpoint — 2026-12-01
+
+PR27 adds the strict internal AuthorityEngine and authenticated supervisor-owned Linux witness IPC, including precommit journal reservations, real gate/event dependencies, lost-response handling and native process-identity tests. [Evidence and remaining scope](evidence/RG-008-A.md), [class design](LLD.md#25-strict-authority-core-and-local-witness-ipc--revision-15), and [per-agent work](SCRUM-WORK-LOG.md) record the exact-source qualification status. The full RG007/RG008 stories remain open until external authenticated services, process lifecycle composition and runtime evidence joins pass. Minute estimates below remain planning estimates, not measured agent execution times or release results.
+
+## Historical delivery checkpoint — 2026-11-29
 
 PR24 / RG-011A corrected source `b26d4fa4aa8e6e6a9126d83e1299217431594a5a` passed [exact-source Linux verification](evidence/RG-011-A.md) (run 46169772434). Initial run 46169353785 failed during test-harness compilation before CTest and is excluded. Observed checks passed:77 CTest groups in each clean build,29 Python tests,12 generated-file matches and 52 sanitizer groups, including3 positive oracle sanitizer groups; both clean builds also ran11 negative controls. The one-million-malformed-row case is only a model resource-cap test. The 120–185 active-minute contract estimate is a scoped estimate, not actual effort; CI wait time is excluded. PR24 merged as cd218968 after documentation-only verification. Full RG-011, runtime joins and release gates remain open.
 

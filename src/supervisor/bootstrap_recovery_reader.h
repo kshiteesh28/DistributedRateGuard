@@ -91,6 +91,8 @@ enum class RecoveryIssueCode : std::uint8_t {
   WitnessJournalTooLarge,
   WitnessJournalBindingMismatch,
   WitnessJournalDecodeFailure,
+  InvalidWitnessSocket,
+  WitnessSocketChanged,
 };
 
 struct RecoveryEpochDiagnostic final {
@@ -122,6 +124,8 @@ struct RecoveryEpochDiagnostic final {
     bool transition_semantics_verified{};
   };
   std::optional<WitnessJournalDiagnostic> witness_journal;
+  // Metadata only: presence/absence never proves listener liveness or fencing.
+  std::optional<RecoveryFileIdentity> witness_socket;
   std::vector<RecoveryIssueCode> issues;
   bool issues_truncated{};
 };
@@ -183,6 +187,7 @@ enum class RecoveryReaderIoPoint : std::uint8_t {
   OpenWitnessJournal,
   ReadWitnessJournal,
   RevalidateWitnessJournal,
+  RevalidateWitnessSocket,
 };
 
 class IRecoveryReaderIo {

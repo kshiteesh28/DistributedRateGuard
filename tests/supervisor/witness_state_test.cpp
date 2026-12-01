@@ -284,7 +284,7 @@ void TestSameTenantReservationAndDifferentTenantProgress() {
   auto held = f.machine->Validate(ra, a);
   CHECK(std::holds_alternative<Reservation>(held));
   auto busy = f.machine->Validate(ra, a);
-  CHECK(std::holds_alternative<Error>(busy) && std::get<Error>(busy) == Error::Busy);
+  CHECK(std::holds_alternative<Reservation>(busy)); // lost Validate response replays one permit
   auto b = Image(f, "tenant-b");
   auto bh = StateHash(f.seed->binding(), b);
   StrictRequest rb{f.seed->binding(), rateguard::policy::Mode::Strict, "tenant-b", 1,

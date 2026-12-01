@@ -9,6 +9,9 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <cstring>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <variant>
@@ -28,7 +31,7 @@ struct TempRoot final {
   std::string root;
   TempRoot() {
     std::array<char, 64> pattern{};
-    const std::string seed = "/tmp/rateguard-bootstrap-recovery-XXXXXX";
+    const std::string seed = "/tmp/rg-recover-XXXXXX";
     std::copy(seed.begin(), seed.end(), pattern.begin());
     char* made = ::mkdtemp(pattern.data());
     CHECK(made != nullptr);
@@ -801,9 +804,51 @@ void TestWitnessJournalReadFaultsRemainIncomplete() {
   }
 }
 
+void TestWitnessSocketDiagnosticOnly() {
+  for (const auto* kind : {"valid", "mode", "regular", "symlink", "fault"}) {
+    TempRoot temp;
+    const auto plan = MakePlan();
+    CreateHistory(temp.root, plan);
+    const auto path = temp.root + "/" + EpochName(plan.epoch_id) + "/witness.sock";
+    int socket_fd = -1;
+    if (std::string_view(kind) == "regular") {
+      WriteJournal(path, {});
+    } else if (std::string_view(kind) == "symlink") {
+      CHECK(::symlink("missing", path.c_str()) == 0);
+    } else {
+      socket_fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+      CHECK(socket_fd >= 0);
+      sockaddr_un address{};
+      address.sun_family = AF_UNIX;
+      CHECK(path.size() < sizeof(address.sun_path));
+      std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
+      const auto bound = ::bind(socket_fd, reinterpret_cast<sockaddr*>(&address), sizeof(address));
+      if (bound != 0) std::perror("recovery fixture bind");
+      CHECK(bound == 0);
+      CHECK(::chmod(path.c_str(), std::string_view(kind) == "mode" ? 0640 : 0600) == 0);
+      CHECK(::close(socket_fd) == 0);
+    }
+    auto owner = OpenRecoveryOwner(temp, plan);
+    FailOnce fault(RecoveryReaderIoPoint::RevalidateWitnessSocket);
+    const auto result = BootstrapRecoveryReader::Read(*owner,
+        std::string_view(kind) == "fault" ? &fault : nullptr);
+    CHECK(std::holds_alternative<std::shared_ptr<const BootstrapRecoverySnapshot>>(result));
+    const auto snapshot = std::get<std::shared_ptr<const BootstrapRecoverySnapshot>>(result);
+    CHECK(snapshot->epochs.size() == 1 && snapshot->epochs[0].inventory);
+    CHECK(snapshot->epochs[0].witness_socket.has_value());
+    CHECK(snapshot->scan_complete == (std::string_view(kind) == "valid"));
+    if (std::string_view(kind) == "fault")
+      CHECK(fault.consumed && HasIssue(*snapshot, RecoveryIssueCode::WitnessSocketChanged));
+    else if (std::string_view(kind) != "valid")
+      CHECK(HasIssue(*snapshot, RecoveryIssueCode::InvalidWitnessSocket));
+    CHECK(std::filesystem::exists(path) || std::filesystem::is_symlink(path));
+  }
+}
+
 }  // namespace
 
 int main() {
+  TestWitnessSocketDiagnosticOnly();
   TestWitnessJournalDiagnosticAndCorruptFiles();
   TestWitnessJournalReadFaultsRemainIncomplete();
   TestRecoveryScanRetainsPendingRosterAndCanRepeat();

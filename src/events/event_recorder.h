@@ -437,6 +437,14 @@ class EventRecorder final {
     [[nodiscard]] std::uint32_t producer_index() const noexcept {
       return producer_ ? producer_->producer_index : 0;
     }
+    [[nodiscard]] const EpochId& epoch_id() const noexcept {
+      static const EpochId empty{};
+      return run_ ? run_->epoch_id : empty;
+    }
+    [[nodiscard]] const PolicyDigest& policy_digest() const noexcept {
+      static const PolicyDigest empty{};
+      return run_ ? run_->policy_digest : empty;
+    }
 
    private:
     friend class EventRecorder;

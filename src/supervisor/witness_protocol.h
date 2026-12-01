@@ -121,4 +121,8 @@ class GenesisSeed final {
 [[nodiscard]] Result<JournalHeader> DecodeHeader(std::span<const std::uint8_t>) noexcept;
 // Payload digest is domain-separated, identical to the journal payload hash.
 [[nodiscard]] Result<Digest> PayloadHash(const StrictCommit&) noexcept;
+// Maximum encoded record for this immutable request, including retry field.
+[[nodiscard]] Result<std::size_t> MaxEncodedRecordBytes(const StrictRequest&) noexcept;
+[[nodiscard]] Result<Digest> GenesisRoot(const policy::PolicySnapshot&,
+    const EpochBinding&,std::uint64_t genesis_ns) noexcept;
 }  // namespace rateguard::supervisor::witness_v1

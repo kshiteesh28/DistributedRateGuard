@@ -750,4 +750,16 @@ bool JournalWriter::draining() const noexcept {
   return !state_ || state_->draining.load(std::memory_order_acquire);
 }
 
+JournalWriterLimits JournalWriter::limits() const noexcept {
+  return state_ ? state_->limits : JournalWriterLimits{0,0};
+}
+
+bool JournalWriter::pristine() const noexcept try {
+  if(!state_)return false;
+  std::lock_guard lock(state_->mutex);
+  if(state_->draining.load(std::memory_order_acquire)||
+     !state_->pending_tenants.empty()||!state_->queue.empty())return false;
+  return state_->next_index==1&&state_->bytes_written==kFileHeaderBytes;
+} catch(...) { return false; }
+
 }  // namespace rateguard::supervisor::witness_v1
