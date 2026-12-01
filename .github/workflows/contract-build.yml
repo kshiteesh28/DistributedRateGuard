@@ -107,8 +107,8 @@ jobs:
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
           cmake -S . -B build-witness-sanitized -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DRATEGUARD_FETCH_GRPC=OFF -DRATEGUARD_REQUIRE_PRODUCT_CONTRACTS=ON -DRATEGUARD_SANITIZE_WITNESS=ON
-          cmake --build build-witness-sanitized --target rateguard_journal_writer_tests rateguard_witness_state_tests rateguard_witness_independent_tests rateguard_witness_state_independent_tests --parallel 2
-          ctest --test-dir build-witness-sanitized --output-on-failure --no-tests=error -R '^rateguard\.witness_(journal|state|independent|state_independent)$'
+          cmake --build build-witness-sanitized --target rateguard_journal_writer_tests rateguard_witness_state_tests rateguard_witness_independent_tests rateguard_witness_state_independent_tests rateguard_authority_engine_tests rateguard_strict_witness_independent_tests rateguard_witness_ipc_independent_tests rateguard_witness_ipc_linux_independent_tests --parallel 2
+          ctest --test-dir build-witness-sanitized --output-on-failure --no-tests=error -R '^rateguard\.(witness_(journal|state|independent|state_independent|ipc_independent|ipc_linux_independent)|authority_engine|strict_witness_independent)$'
 
       - name: Check bounded Docker transport and control under sanitizers
         env:
@@ -250,3 +250,4 @@ jobs:
             build-security-sanitized/Testing/Temporary/LastTest.log
           if-no-files-found: error
           retention-days: 30
+
