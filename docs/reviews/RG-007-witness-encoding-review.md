@@ -1,5 +1,7 @@
 # RG-007 witness transition encoding review
 
+**Strict v1 resolution:** Initialization time,178-byte header and canonical journal path/recovery diagnostics are now selected in [witness-journal-v1](../contracts/witness-journal-v1.md) and implemented/verified at scoped component level in [RG-007-A](../evidence/RG-007-A.md). The proposal below is historical; its170-byte header and strict open-decision notes are superseded. Credit schemas and full service integration remain future work.
+
 **Status:** Proposed next-increment design review, not an accepted runtime contract. No witness implementation, tests, journal, or durability capability is established by this note.
 
 **Date:** 2026-11-29 UTC · **Reviewed inputs:** LLD 12 from feature commit39523f7 and existing canonical policy v1; PRD 8/SRD 5 remain binding. Senior developer proposal with Master and Junior review corrections.
