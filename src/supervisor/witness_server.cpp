@@ -84,7 +84,7 @@ struct Creds { pid_t pid{-1};uid_t uid{};gid_t gid{}; };
      start.value>std::numeric_limits<std::uint64_t>::max()-kMaxCallNanos)return false;
   const platform::MonoNanos receive_deadline{start.value+kMaxCallNanos};
   if(!PollUntil(fd,POLLIN,clock,receive_deadline,cancelled))return false;
-  std::array<std::uint8_t,kMaxControlBytes> control{};
+  alignas(cmsghdr) std::array<std::uint8_t,kMaxControlBytes> control{};
   iovec iov{bytes.data(),bytes.size()};msghdr msg{};msg.msg_iov=&iov;msg.msg_iovlen=1;msg.msg_control=control.data();msg.msg_controllen=control.size();
   const auto got=::recvmsg(fd,&msg,MSG_CMSG_CLOEXEC);
   if(got<=0)return false;
@@ -311,7 +311,11 @@ WitnessServerError WitnessServer::Start() noexcept {
               }
               auto reservation=s->machine->Validate(q,image);
               const auto* proof=std::get_if<Reservation>(&reservation);
-              if(!proof){add_failure(std::get<witness_v1::Error>(reservation),v1::contract::Commitment::NotCommitted);break;}
+              if(!proof){
+                const auto error=s->machine->draining()?witness_v1::Error::Draining:
+                    std::get<witness_v1::Error>(reservation);
+                add_failure(error,v1::contract::Commitment::NotCommitted);break;
+              }
               rollback_reservation=*proof;
               auto fp=witness_v1::RequestFingerprint(q);const auto* fingerprint=std::get_if<witness_v1::Digest>(&fp);
               if(!fingerprint){(void)s->machine->AbortBeforeCommit(*proof);add_failure(witness_v1::Error::CryptoFailure,v1::contract::Commitment::NotCommitted);break;}

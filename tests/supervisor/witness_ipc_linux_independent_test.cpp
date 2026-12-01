@@ -130,9 +130,9 @@ class ChildReaper final {
   ChildReaper& operator=(const ChildReaper&) = delete;
   ~ChildReaper() {
     const char stop = '0';
-    if (first_ > 0 && first_go_ >= 0) (void)::write(first_go_, &stop, 1);
-    if (first_ > 0 && first_client_go_ >= 0) (void)::write(first_client_go_, &stop, 1);
-    if (second_ > 0 && second_go_ >= 0) (void)::write(second_go_, &stop, 1);
+    if (first_ > 0 && first_go_ >= 0) (void)WriteExact(first_go_, &stop, 1);
+    if (first_ > 0 && first_client_go_ >= 0) (void)WriteExact(first_client_go_, &stop, 1);
+    if (second_ > 0 && second_go_ >= 0) (void)WriteExact(second_go_, &stop, 1);
     Reap(first_);
     Reap(second_);
     for (int fd : {first_go_, first_client_go_, second_go_})
@@ -182,7 +182,7 @@ std::optional<plat::LinuxPidNamespaceIdentity> CurrentPidNamespace() {
 bool SendFd(int socket, int fd) {
   char byte = 'F';
   iovec io{&byte, 1};
-  std::array<char, CMSG_SPACE(sizeof(int))> control{};
+  alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(int))> control{};
   msghdr msg{}; msg.msg_iov = &io; msg.msg_iovlen = 1;
   msg.msg_control = control.data(); msg.msg_controllen = control.size();
   cmsghdr* c = CMSG_FIRSTHDR(&msg);
@@ -195,7 +195,7 @@ bool SendFd(int socket, int fd) {
 int ReceiveFd(int socket) {
   char byte{};
   iovec io{&byte, 1};
-  std::array<char, CMSG_SPACE(sizeof(int))> control{};
+  alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(int))> control{};
   msghdr msg{}; msg.msg_iov = &io; msg.msg_iovlen = 1;
   msg.msg_control = control.data(); msg.msg_controllen = control.size();
   if (::recvmsg(socket, &msg, 0) != 1 || byte != 'F' || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)))

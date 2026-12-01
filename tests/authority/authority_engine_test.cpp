@@ -76,6 +76,14 @@ class DirectWitness final : public IStateWitness {
   WitnessResult<WitnessPermit> Validate(const w::StrictRequest& request,
       const w::BucketImage& image, platform::MonoNanos,
       const std::atomic_bool&) noexcept override {
+    {
+      std::lock_guard lock(mutex_);
+      ++validate_calls_;
+      if (fail_next_validate_draining_) {
+        fail_next_validate_draining_ = false;
+        return WitnessFailure{w::Error::Draining, contract::Commitment::NotCommitted};
+      }
+    }
     auto result = machine_.Validate(request, image);
     if (const auto* error = std::get_if<w::Error>(&result))
       return WitnessFailure{*error, contract::Commitment::NotCommitted};
@@ -104,6 +112,7 @@ class DirectWitness final : public IStateWitness {
     std::optional<w::Reservation> reservation;
     {
       std::lock_guard lock(mutex_);
+      ++commit_calls_;
       auto it = permits_.find(permit.token);
       if (it == permits_.end())
         return WitnessFailure{w::Error::InvalidRequest, contract::Commitment::NotCommitted};
@@ -150,6 +159,7 @@ class DirectWitness final : public IStateWitness {
     std::optional<w::Reservation> reservation;
     {
       std::lock_guard lock(mutex_);
+      ++abort_calls_;
       const auto it = permits_.find(permit.token);
       if (it == permits_.end()) return std::monostate{};
       reservation = it->second;
@@ -167,6 +177,22 @@ class DirectWitness final : public IStateWitness {
     std::lock_guard lock(mutex_);
     lose_next_ack_ = true;
   }
+  void FailNextValidateWithDraining() noexcept {
+    std::lock_guard lock(mutex_);
+    fail_next_validate_draining_ = true;
+  }
+  [[nodiscard]] int validate_calls() const noexcept {
+    std::lock_guard lock(mutex_);
+    return validate_calls_;
+  }
+  [[nodiscard]] int abort_calls() const noexcept {
+    std::lock_guard lock(mutex_);
+    return abort_calls_;
+  }
+  [[nodiscard]] int commit_calls() const noexcept {
+    std::lock_guard lock(mutex_);
+    return commit_calls_;
+  }
   void SynchronizeNextTwoValidates() {
     std::lock_guard lock(mutex_);
     validate_barrier_ = std::make_shared<std::barrier<>>(2);
@@ -174,10 +200,14 @@ class DirectWitness final : public IStateWitness {
 
  private:
   w::WitnessStateMachine& machine_;
-  std::mutex mutex_;
+  mutable std::mutex mutex_;
   std::map<std::uint64_t, w::Reservation> permits_;
   std::uint64_t next_token_{1};
   bool lose_next_ack_{false};
+  bool fail_next_validate_draining_{false};
+  int validate_calls_{0};
+  int abort_calls_{0};
+  int commit_calls_{0};
   std::shared_ptr<std::barrier<>> validate_barrier_;
 };
 
@@ -415,6 +445,23 @@ void TestInvalidSelectorIsNotCommitted() {
   CHECK(!fixture.engine->draining());
 }
 
+void TestWitnessDrainingRejectionDoesNotRetryOrCommit() {
+  Fixture fixture;
+  if (!fixture.engine) return;
+  fixture.witness_port->FailNextValidateWithDraining();
+  std::atomic_bool cancelled{false};
+  auto result = fixture.engine->CheckTrusted(Request("tenant-a", "read", 13),
+                                              platform::MonoNanos{10'000'000}, cancelled);
+  CHECK(std::holds_alternative<ServiceError>(result));
+  if (auto* error = std::get_if<ServiceError>(&result))
+    CHECK(error->commitment == contract::Commitment::NotCommitted);
+  CHECK(fixture.witness_port->validate_calls() == 1);
+  CHECK(fixture.witness_port->abort_calls() == 0);
+  CHECK(fixture.witness_port->commit_calls() == 0);
+  CHECK(fixture.engine->draining());
+  CHECK(fixture.gate->phase() == EpochPhase::Draining);
+}
+
 void TestLostDurableAckReconcilesWithoutResuming() {
   Fixture fixture;
   if (!fixture.engine) return;
@@ -519,6 +566,7 @@ void TestCommitDeadlineAfterPreparationAbortsBeforeDebit() {
 int main() {
   TestStrictAllowLimitedRefillAndEvents();
   TestInvalidSelectorIsNotCommitted();
+  TestWitnessDrainingRejectionDoesNotRetryOrCommit();
   TestLostDurableAckReconcilesWithoutResuming();
   TestUnresolvedCommitSealsHistoryIncomplete();
   TestEventCapacityFailsClosedBeforeDebit();

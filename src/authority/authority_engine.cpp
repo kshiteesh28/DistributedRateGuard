@@ -210,7 +210,7 @@ bool IsKnownValidateRejection(witness::Error e) noexcept {
   return e == E::InvalidRequest || e == E::WrongEpochOrPolicy ||
       e == E::UnsupportedMode || e == E::ResourceLimit || e == E::StateMismatch ||
       e == E::StaleVersion || e == E::SkippedVersion || e == E::FingerprintConflict ||
-      e == E::Busy || e == E::VersionExhausted;
+      e == E::Busy || e == E::VersionExhausted || e == E::Draining;
 }
 
 ServiceError MapWitnessFailure(const WitnessFailure& failure,

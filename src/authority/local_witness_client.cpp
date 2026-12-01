@@ -60,7 +60,7 @@ bool ClockSample(platform::IClock& c,platform::MonoNanos& out)noexcept{
 }
 [[maybe_unused]] bool Receive(int fd,std::array<std::uint8_t,kMaxPacketBytes>& data,std::size_t& size,Creds& cred)noexcept{
 #if defined(__linux__)
-  std::array<std::uint8_t,kMaxControlBytes> control{};iovec io{data.data(),data.size()};msghdr msg{};msg.msg_iov=&io;msg.msg_iovlen=1;msg.msg_control=control.data();msg.msg_controllen=control.size();
+  alignas(cmsghdr) std::array<std::uint8_t,kMaxControlBytes> control{};iovec io{data.data(),data.size()};msghdr msg{};msg.msg_iov=&io;msg.msg_iovlen=1;msg.msg_control=control.data();msg.msg_controllen=control.size();
   const auto n=::recvmsg(fd,&msg,MSG_CMSG_CLOEXEC);if(n<=0)return false;
   const bool truncated=(msg.msg_flags&(MSG_TRUNC|MSG_CTRUNC))!=0;bool found=false,bad=false;
   for(cmsghdr*c=CMSG_FIRSTHDR(&msg);c;c=CMSG_NXTHDR(&msg,c)){
