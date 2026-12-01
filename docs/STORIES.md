@@ -1,6 +1,6 @@
 # Implementation stories
 
-**Updated:** 2026-11-29 · **Status:** Foundation/security/history/lifecycle components are integrated on `feature/distributed-rateguard`; full runtime story acceptance remains pending. PR25 inventory diagnostics passed exact-source component qualification; full lifecycle acceptance remains open. PR #13 is the final promotion to `main`. Earlier per-increment PR notes below record historical states.
+**Updated:** 2026-12-01 · **Status:** Foundation/security/history/lifecycle components are integrated on `feature/distributed-rateguard`; full runtime story acceptance remains pending. PR27 supplies strict internal core/local IPC component work; external services, full lifecycle and release acceptance remain open. PR #13 is the final promotion to `main`. Earlier per-increment PR notes below record historical states.
 
 Machine-readable handoff: [context blocks](context-blocks.json). Follow dependency IDs rather than numeric order. Release labels indicate the deliverable; independent oracle work precedes dependent correctness checks even when delivered with release B.
 
@@ -16,7 +16,7 @@ Proposed files: `proto/rateguard/v1/admission.proto`, `proto/rateguard/v1/author
 
 Classes: AdmissionService, AuthorityService.
 
-Sources: [PRD 8](PRD.md), [SRD 5](SRD.md), [HLD 5](HLD.md), [LLD 14](LLD.md#17-class-design-and-construction-contracts). Requirements: PRD-005, PRD-021, FR-005, FR-020.
+Sources: [PRD 8](PRD.md), [SRD 5](SRD.md), [HLD 5](HLD.md), [LLD 15](LLD.md#17-class-design-and-construction-contracts). Requirements: PRD-005, PRD-021, FR-005, FR-020.
 
 Acceptance criteria: component PASS; see [RG-001 evidence](evidence/RG-001.md). Product/service integration remains assigned to later stories.
 
@@ -36,7 +36,7 @@ Proposed files: `src/policy/policy_snapshot.h`, `src/policy/policy_loader.h`, `s
 
 Classes: PolicySnapshot, PolicyLoader, CanonicalPolicyCodec, BucketMath.
 
-Sources: [PRD 8](PRD.md), [SRD 5](SRD.md), [HLD 5](HLD.md), [LLD 14](LLD.md#17-class-design-and-construction-contracts). Requirements: PRD-001, PRD-002, PRD-003, FR-001, FR-002, FR-003.
+Sources: [PRD 8](PRD.md), [SRD 5](SRD.md), [HLD 5](HLD.md), [LLD 15](LLD.md#17-class-design-and-construction-contracts). Requirements: PRD-001, PRD-002, PRD-003, FR-001, FR-002, FR-003.
 
 Acceptance criteria: component PASS after corrected [run 43353832066](https://github.com/kshiteesh28/DistributedRateGuard/actions/runs/43353832066) and independent Tester review. See [RG-002 evidence](evidence/RG-002.md) and [scrum log](SCRUM-WORK-LOG.md). Runtime quota/identity/clock integration remains separately gated.
 
@@ -56,7 +56,7 @@ Proposed files: `src/platform/clock.h`, `src/platform/clock_linux.h`.
 
 Classes: IClock, LinuxMonotonicClock.
 
-Sources: [PRD 8](PRD.md), [SRD 5](SRD.md), [HLD 5](HLD.md), [LLD 14](LLD.md#17-class-design-and-construction-contracts). Requirements: PRD-002, PRD-024, FR-001, FR-017.
+Sources: [PRD 8](PRD.md), [SRD 5](SRD.md), [HLD 5](HLD.md), [LLD 15](LLD.md#17-class-design-and-construction-contracts). Requirements: PRD-002, PRD-024, FR-001, FR-017.
 
 Component evidence: [RG-003](https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/RG-003-clock-provenance/docs/evidence/RG-003.md), head `2d55c6e032ae75947f045ac76ffa383b2b1dd9d8`, run 43355987772, independent acceptance. Full story is not Done.
 
@@ -85,7 +85,7 @@ Implemented component paths on review branches: `include/rateguard/security/{pee
 
 Classes: PeerAuthenticator, AuthorizationResolver, ClientCallGuard, PinnedPeerRpcClient.
 
-Sources: [PRD 8](PRD.md), [SRD 5](SRD.md), [HLD 5](HLD.md), [LLD 14](LLD.md#17-class-design-and-construction-contracts). Requirements: PRD-008, PRD-024, FR-003.
+Sources: [PRD 8](PRD.md), [SRD 5](SRD.md), [HLD 5](HLD.md), [LLD 15](LLD.md#17-class-design-and-construction-contracts). Requirements: PRD-008, PRD-024, FR-003.
 
 Compatibility input **RG-004-A** is independently accepted in [PR #9](https://github.com/kshiteesh28/DistributedRateGuard/pull/9), head `f5b3e975225c869e4a9638af57ab9f7c8a06e546`, [run 43980308204](https://github.com/kshiteesh28/DistributedRateGuard/actions/runs/43980308204). Exact URI/leaf pin verification, real TLS rejection controls, compiled bypass detection and trusted UTC primitive passed. Docker observations matched under restricted permissions; [the record](evidence/RG-004-A/docker-time-43980308204.json) is capability evidence only. This initial compatibility slice alone does not provide registry, authorization or connection-expiry guards; B1/B2/B3 supply the scoped inputs below. Manifest binding and epoch/service integration remain open. All full-story acceptance criteria below remain unverified.
 
@@ -113,7 +113,7 @@ Component files include `src/events/` and `tools/history/`. See [RG-005 evidence
 
 Classes: EventRecorder, HistoryExporter.
 
-Sources: [PRD 8](PRD.md), [SRD 5](SRD.md), [HLD 5](HLD.md), [LLD 14](LLD.md#17-class-design-and-construction-contracts). Requirements: PRD-009, PRD-015, FR-009, FR-010.
+Sources: [PRD 8](PRD.md), [SRD 5](SRD.md), [HLD 5](HLD.md), [LLD 15](LLD.md#17-class-design-and-construction-contracts). Requirements: PRD-009, PRD-015, FR-009, FR-010.
 
 Component verification passed in Linux run 45126587562. Full acceptance remains pending service/supervisor wiring and the RG-011A provenance gate.
 
@@ -157,11 +157,11 @@ Independent expected-state recomputation, exact transaction IDs and pre-reserved
 
 Proposed files: `src/authority/witness_port.h`, `src/supervisor/witness_state.h`, `src/supervisor/journal_writer.h`, `src/authority/local_witness_client.h`, `src/supervisor/witness_server.h`.
 
-Classes: IStateWitness, WitnessStateMachine, JournalWriter, LocalStateWitnessClient, WitnessServer.
+Classes: IStateWitness, WitnessStateMachine, JournalWriter, LocalWitnessClient, WitnessServer.
 
-Sources: [PRD 8](PRD.md), [SRD 5](SRD.md), [HLD 5](HLD.md), [LLD 14](LLD.md#17-class-design-and-construction-contracts). Requirements: PRD-007, PRD-015, PRD-024, FR-008, FR-010.
+Sources: [PRD 8](PRD.md), [SRD 5](SRD.md), [HLD 5](HLD.md), [LLD 15](LLD.md#17-class-design-and-construction-contracts). Requirements: PRD-007, PRD-015, PRD-024, FR-008, FR-010.
 
-Component evidence: [PR26](https://github.com/kshiteesh28/DistributedRateGuard/pull/26), [run 46562581500](evidence/RG-007-A.md), [selected contract](contracts/witness-journal-v1.md), [LLD 14 §24](LLD.md#24-strict-witness-and-durable-journal--revision-14). Source includes witness_protocol, witness_state and journal_writer header/implementation pairs, bounded recovery-reader integration and independent tests. Exact immutable retries, real sync-before-ack and future-time rejection are verified at component scope. Authenticated WitnessServer/IStateWitness/local-client, actual authority/epoch-gate integration and process-death topology remain pending.
+Component evidence: [PR26](https://github.com/kshiteesh28/DistributedRateGuard/pull/26), [run 46562581500](evidence/RG-007-A.md), [selected contract](contracts/witness-journal-v1.md), [LLD 14 §24](LLD.md#24-strict-witness-and-durable-journal--revision-14). Source includes witness_protocol, witness_state and journal_writer header/implementation pairs, bounded recovery-reader integration and independent tests. Exact immutable retries, real sync-before-ack and future-time rejection are verified at component scope. PR27 adds IStateWitness, authenticated Linux WitnessServer/LocalWitnessClient and the internal AuthorityEngine with real gate/events dependencies. Qualification: [RG008-A](evidence/RG-008-A.md); design: [LLD15 §25](LLD.md#25-strict-authority-core-and-local-witness-ipc--revision-15). Full external services, process-death topology and runtime lifecycle joins remain pending.
 
 Acceptance criteria (component support tested; full integration not complete):
 
@@ -185,7 +185,7 @@ Proposed/future files: `tools/replay/replay_model.h`, `tools/replay/main.cpp`. C
 
 Classes: StrictSequenceOracle; future ReplayModel, ReplayCLI.
 
-Sources: [PRD 8](PRD.md), [SRD 5](SRD.md), [HLD 5](HLD.md), [LLD 14](LLD.md#17-class-design-and-construction-contracts). Requirements: PRD-006, FR-011, FR-012; RG-011A also supplies the strict-oracle prerequisite for FR-002/003 verification.
+Sources: [PRD 8](PRD.md), [SRD 5](SRD.md), [HLD 5](HLD.md), [LLD 15](LLD.md#17-class-design-and-construction-contracts). Requirements: PRD-006, FR-011, FR-012; RG-011A also supplies the strict-oracle prerequisite for FR-002/003 verification.
 
 Acceptance criteria (the current slice has pending exact-source CI; full story remains not accepted):
 
@@ -195,19 +195,21 @@ Acceptance criteria (the current slice has pending exact-source CI; full story r
 
 ## RG-008
 
-**Implement strict authority and admission service** · Release A · Planned
+**Implement strict authority and admission service** · Release A · Internal strict core present; external service and full acceptance pending
 
 Dependencies: RG-001, RG-003, RG-004, RG-005, RG-007, RG-011. The RG-011 edge is a readiness dependency for the named RG-011-A1 pure-model/golden-fixture input only; it does not mean the full RG-011B replay story must be complete before RG-008 development. Full RG-008 acceptance separately requires RG-011-A2 runtime comparison and provenance joins; absent or incomplete evidence remains UNKNOWN.
 
 Per-tenant reservation spans witness work without mutex held over RPC/I/O. Commit under lock, respond after durable witness ack. Invalid/expired precommit calls never debit. Use LLD sections 16 and 17 for exact sequencing and class ownership; evidence must be independent of production decision logic.
 
-Proposed files: `src/authority/tenant_ledger.h`, `src/authority/tenant_reservation.h`, `src/authority/authority_engine.h`, `src/authority/authority_service.h`, `src/admission/admission_service.h`, `src/admission/grpc_authority_client.h`.
+Component source: `src/authority/authority_engine.h/.cpp`, `src/authority/witness_port.h`, `src/authority/local_witness_client.h/.cpp`, `src/supervisor/witness_server.h/.cpp` and `witness_wire.h/.cpp`. The per-tenant ledger and busy reservation are private engine responsibilities, not separate public files. Future files: `src/authority/authority_service.h`, `src/admission/admission_service.h`, `src/admission/grpc_authority_client.h`.
 
-Classes: TenantLedger, TenantReservation, AuthorityEngine, AuthorityService, AdmissionService, GrpcAuthorityClient.
+[PR27](https://github.com/kshiteesh28/DistributedRateGuard/pull/27) supports deadline/response-loss, immutable genesis/policy binding, precommit resources and fail-closed drain through actual component interfaces. [Evidence](evidence/RG-008-A.md) states its qualification boundary. No million-attempt, concurrent runtime oracle/provenance or full release result is claimed.
 
-Sources: [PRD 8](PRD.md), [SRD 5](SRD.md), [HLD 5](HLD.md), [LLD 14](LLD.md#17-class-design-and-construction-contracts). Requirements: PRD-001, PRD-002, PRD-003, PRD-005, FR-002, FR-005, FR-006.
+Classes: AuthorityEngine and LocalWitnessClient; future AuthorityService, AdmissionService and GrpcAuthorityClient.
 
-Acceptance criteria (not run):
+Sources: [PRD 8](PRD.md), [SRD 5](SRD.md), [HLD 5](HLD.md), [LLD 15](LLD.md#17-class-design-and-construction-contracts). Requirements: PRD-001, PRD-002, PRD-003, PRD-005, FR-002, FR-005, FR-006.
+
+Acceptance criteria (full runtime evidence pending; component support is listed above):
 
 - **RG-008-AC01** — One and three replicas match independent serial/concurrent model and preserve quota bounds across at least one million attempts. Evidence: AT-01, AT-02, AT-03.
 - **RG-008-AC02** — Deadline/lost-response races preserve Possible commitment, no refunds and explicit outcomes. Evidence: AT-06, AT-07.
@@ -225,7 +227,7 @@ Proposed files: `adapter/forward_attempt.h`, `adapter/sample_adapter.h`.
 
 Classes: ForwardAttempt, SampleAdapter.
 
-Sources: [PRD 8](PRD.md), [SRD 5](SRD.md), [HLD 5](HLD.md), [LLD 14](LLD.md#17-class-design-and-construction-contracts). Requirements: PRD-004, PRD-005, FR-004, FR-006.
+Sources: [PRD 8](PRD.md), [SRD 5](SRD.md), [HLD 5](HLD.md), [LLD 15](LLD.md#17-class-design-and-construction-contracts). Requirements: PRD-004, PRD-005, FR-004, FR-006.
 
 Acceptance criteria (not run):
 
@@ -245,7 +247,7 @@ Proposed files: `src/credits/tenant_credits.h`, `src/credits/credit_manager.h`, 
 
 Classes: ReplicaTenantCredits, CreditManager, IAuthorityClient.
 
-Sources: [PRD 8](PRD.md), [SRD 5](SRD.md), [HLD 5](HLD.md), [LLD 14](LLD.md#17-class-design-and-construction-contracts). Requirements: PRD-016, PRD-017, PRD-018, PRD-019, FR-014, FR-015, FR-016, FR-017, FR-018.
+Sources: [PRD 8](PRD.md), [SRD 5](SRD.md), [HLD 5](HLD.md), [LLD 15](LLD.md#17-class-design-and-construction-contracts). Requirements: PRD-016, PRD-017, PRD-018, PRD-019, FR-014, FR-015, FR-016, FR-017, FR-018.
 
 Acceptance criteria (not run):
 
@@ -265,7 +267,7 @@ Proposed files: `tools/loadgen/trace_generator.h`, `tools/loadgen/runner.h`, `to
 
 Classes: TraceGenerator, BenchmarkRunner.
 
-Sources: [PRD 8](PRD.md), [SRD 5](SRD.md), [HLD 5](HLD.md), [LLD 14](LLD.md#17-class-design-and-construction-contracts). Requirements: PRD-010, PRD-011, PRD-012, PRD-020, PRD-022, PRD-026, FR-013, FR-019, FR-023, NFR-002, NFR-003, NFR-004, NFR-005, NFR-006, NFR-007, NFR-009.
+Sources: [PRD 8](PRD.md), [SRD 5](SRD.md), [HLD 5](HLD.md), [LLD 15](LLD.md#17-class-design-and-construction-contracts). Requirements: PRD-010, PRD-011, PRD-012, PRD-020, PRD-022, PRD-026, FR-013, FR-019, FR-023, NFR-002, NFR-003, NFR-004, NFR-005, NFR-006, NFR-007, NFR-009.
 
 Acceptance criteria (not run):
 
@@ -285,7 +287,7 @@ Proposed files: `model/runner`, `model/RateGuard.tla`, `tools/history_checker/ch
 
 Classes: HistoryChecker, ModelHarness.
 
-Sources: [PRD 8](PRD.md), [SRD 5](SRD.md), [HLD 5](HLD.md), [LLD 14](LLD.md#17-class-design-and-construction-contracts). Requirements: PRD-018, PRD-021, PRD-023, FR-017, FR-020, FR-021.
+Sources: [PRD 8](PRD.md), [SRD 5](SRD.md), [HLD 5](HLD.md), [LLD 15](LLD.md#17-class-design-and-construction-contracts). Requirements: PRD-018, PRD-021, PRD-023, FR-017, FR-020, FR-021.
 
 Acceptance criteria (not run):
 
@@ -305,7 +307,7 @@ Proposed files: `docs/releases/manifest.json`, `docs/releases/requirements-evide
 
 Classes: release artifacts and runner integration.
 
-Sources: [PRD 8](PRD.md), [SRD 5](SRD.md), [HLD 5](HLD.md), [LLD 14](LLD.md#17-class-design-and-construction-contracts). Requirements: PRD-010, PRD-011, PRD-012, PRD-021, PRD-023, FR-013, FR-020, FR-021, NFR-001, NFR-006.
+Sources: [PRD 8](PRD.md), [SRD 5](SRD.md), [HLD 5](HLD.md), [LLD 15](LLD.md#17-class-design-and-construction-contracts). Requirements: PRD-010, PRD-011, PRD-012, PRD-021, PRD-023, FR-013, FR-020, FR-021, NFR-001, NFR-006.
 
 Acceptance criteria (not run):
 

@@ -1,10 +1,10 @@
 # DistributedRateGuard — Low-Level Design
 
-**Revision:** 14 · **Date:** 2026-12-01 UTC · **Status:** Proposed design; strict witness/journal source present on PR26; exact-source Linux component qualification passed; full runtime/service and release gates remain open
+**Revision:** 15 · **Date:** 2026-12-01 UTC · **Status:** Proposed design with component source; PR26 strict witness/journal verified and PR27 strict core/local IPC source present; exact-source qualification recorded in RG008-A; full runtime/service and release gates remain open
 **Current source branch:** `feature/distributed-rateguard`; layout contract on `feature/RG-006-epoch-artifact-layout`
 **Binding sources:** [PRD revision 8](PRD.md), [SRD revision 5](SRD.md)
 **Architecture input:** [proposed HLD revision 5](HLD.md), delivered with this LLD.
-**Revision input:** LLD revision 13 from `feature/distributed-rateguard` at `c5449de054bce1a34402eb47408db0cd984b7e3c`.
+**Revision input:** LLD revision 14 from `feature/distributed-rateguard` at `a99b4ba7e1ffed68ebb6c48abdfe7e5b58cb48cd`.
 **Component input:** PR24 corrected source `b26d4fa4aa8e6e6a9126d83e1299217431594a5a`, branch `feature/RG-011A-strict-sequence-oracle`; selected contract [revision 2](contracts/strict-sequence-oracle-v1.md). [Exact-source component verification](evidence/RG-011-A.md) passed on run 46169772434.
 **Component input:** Docker inspect/stop and process-probe source on review branch `feature/RG-006-docker-process-control`; source `dbc1f8fbb3d5d4fc9bc4c59286e2a05e82ee021b`; [scoped component qualification](evidence/RG-006-H.md) passed on run 46103748414.
 **Selected contract input:** `docs/contracts/epoch-artifact-layout-v1.md` from `feature/RG-006-epoch-artifact-layout` (blob `9e262317fd7ea029b48723805bf7b063d1bb78c5`).
@@ -485,7 +485,7 @@ Signatures are contract sketches; strong domain types and cancellation/deadline 
 | TenantReservation / src/authority/tenant_reservation.h | Move-only reservation token, original version/snapshot, phase | ValidateSnapshot, CommitCandidate, CompleteAck, Fail; only this token can change the reserved tenant |
 | BucketMath / src/authority/bucket_math.h | Stateless production arithmetic | Refill, Decide, RetryDelay; checked 128-bit D3 arithmetic, never accesses clock or global state |
 | IStateWitness / src/authority/witness_port.h | Abstract authority boundary | Validate, Commit, QueryAck; exact identity/fingerprint/version per §16.1 |
-| LocalStateWitnessClient / src/authority/local_witness_client.h | Unix-socket client bound to supervisor identity; implements IStateWitness | Validate, Commit, QueryAck; authenticates expected server and keeps exact transaction fingerprint |
+| LocalWitnessClient / src/authority/local_witness_client.h | Unix-socket client bound to supervisor identity; implements IStateWitness | Validate, Commit, QueryAck; authenticates expected server and keeps exact transaction fingerprint |
 | WitnessServer / src/supervisor/witness_server.h | Supervisor-owned local socket; refs peer identity, WitnessStateMachine and JournalWriter | Dispatch validated authority requests; reject unrelated process identity before touching witness state |
 | `IRecoveryProcessController` / `src/supervisor/docker_process_controller.h` | Internal bounded recovery-control port; borrowed clock outlives calls | `Inspect(exact pending/observed target, deadline, cancel)` and `RequestStop(target, operation ID, deadline, cancel)`; unknown/mismatched evidence never counts as exit; no start, activation, retry, or successor authorization |
 | DockerProcessController / `src/supervisor/docker_process_controller.h/.cpp` (component code present; scoped native qualification passed, run 46103748414) | Owns bounded Unix transport and process probe; explicit API version and fixed socket/proc configuration | Implements `IRecoveryProcessController`; exact-ID/eight-label Inspect and one SIGTERM stop request; ACK is not exit evidence; no automatic stop retry |
@@ -595,8 +595,8 @@ classDiagram
   AuthorityEngine *-- TenantLedger
   TenantLedger --> TenantReservation
   AuthorityEngine --> IStateWitness
-  IStateWitness <|.. LocalStateWitnessClient
-  LocalStateWitnessClient --> WitnessServer
+  IStateWitness <|.. LocalWitnessClient
+  LocalWitnessClient --> WitnessServer
   WitnessServer --> WitnessStateMachine
   IAuthorityClient <|.. GrpcAuthorityClient
   DockerProcessController ..|> IRecoveryProcessController
@@ -627,7 +627,7 @@ Class-level seams: `EpochGate` retains its legacy `IProcessController` seam; the
 
 ### 17.4 Per-process composition
 
-The proposed SupervisorRuntime composition is RuntimeOwner, BootstrapStore, BootstrapRecoveryReader, ManifestStore, EpochGate, DockerProcessController through `IRecoveryProcessController`, a future ContainerLauncher, EpochSupervisor, WitnessServer, WitnessStateMachine and JournalWriter. RuntimeOwner, InitialEpochClaim, BootstrapInventory, BootstrapStore, BootstrapRecoveryReader, DockerProcessController and the native recorded-process probe have component source present; PR23 scoped native qualification passed on run 46103748414. `IProcessController` remains the separate legacy interface declared in `epoch_gate.h`; DockerProcessController does not implement it. No current composition joins launch calls, activates participants, proves all processes stopped, or authorizes successor epochs. Full recovery orchestration, launcher, activation and successor-epoch recovery remain pending. AuthorityRuntime owns TenantLedgers, AuthorityEngine/AuthorityService and LocalStateWitnessClient; it never shares a pointer to supervisor witness memory. ReplicaRuntime owns AdmissionService, CreditManager and GrpcAuthorityClient. AdapterRuntime owns SampleAdapter and its gRPC admission client. Evaluation tools own independent ReplayModel/HistoryChecker. ServiceRuntime is a per-process construction pattern, not one address space for all components. All cross-process transitions use the explicit authenticated ports.
+The proposed SupervisorRuntime composition is RuntimeOwner, BootstrapStore, BootstrapRecoveryReader, ManifestStore, EpochGate, DockerProcessController through `IRecoveryProcessController`, a future ContainerLauncher, EpochSupervisor, WitnessServer, WitnessStateMachine and JournalWriter. RuntimeOwner, InitialEpochClaim, BootstrapInventory, BootstrapStore, BootstrapRecoveryReader, DockerProcessController and the native recorded-process probe have component source present; PR23 scoped native qualification passed on run 46103748414. `IProcessController` remains the separate legacy interface declared in `epoch_gate.h`; DockerProcessController does not implement it. No current composition joins launch calls, activates participants, proves all processes stopped, or authorizes successor epochs. Full recovery orchestration, launcher, activation and successor-epoch recovery remain pending. AuthorityRuntime owns TenantLedgers, AuthorityEngine/AuthorityService and LocalWitnessClient; it never shares a pointer to supervisor witness memory. ReplicaRuntime owns AdmissionService, CreditManager and GrpcAuthorityClient. AdapterRuntime owns SampleAdapter and its gRPC admission client. Evaluation tools own independent ReplayModel/HistoryChecker. ServiceRuntime is a per-process construction pattern, not one address space for all components. All cross-process transitions use the explicit authenticated ports.
 
 Witness Validate pre-reserves a bounded journal queue slot and maximum record byte budget before returning permission to prepare a transition; no automatic eviction/lease expiry can remove it while the authority may commit. It is released only on explicit precommit abort, committed acknowledgment, or fenced epoch shutdown. This prevents postcommit capacity rejection from becoming an unrecorded ordinary overload. Duplicate Validate with identical transaction identity returns its existing reservation. Only crashes/I/O/integrity failures can invalidate a postcommit reservation, and those follow DRAINING/uncertainty rules.
 
@@ -861,3 +861,50 @@ Exact transaction/fingerprint/payload replay returns the retained live result wi
 Requirements supported include PRD-002/007/009/024/025, FR-002/003/007/008/009/017/022 and applicable AT-02/03/08/09/10/21; full-story evidence remains assigned to its runtime owners. Credits, grant-record schemas and credit assurance remain Release C work. The existing LLD witness ordering/deadline/state-integrity rules still apply; HLD/service implementation must not turn storage receipts or structural diagnostics into serving permission.
 
 **Observed component evidence:** [Run 46562581500](evidence/RG-007-A.md) at source `a6ad33b7a8371fd80529326c18f70c30dd53e461` passed 84 CTest groups in each clean build,37 Python tests,12 matching generated files and58 selected sanitizer groups, including four witness groups. The compiled unsafe candidate bypass was detected. Earlier run 46561868412 failed before CTest on a missing test-only link and is excluded. These are component results, not release metrics.
+
+## 25. Strict authority core and local witness IPC — revision 15
+
+**Selected component design and source:** [PR27](https://github.com/kshiteesh28/DistributedRateGuard/pull/27), [internal IPC contract](contracts/authority-witness-ipc-v1.md), [verification](evidence/RG-008-A.md). PRD8/SRD5 remain binding. This section supplies concrete interfaces for the strict internal core and supersedes earlier placeholder class names for this slice. External service, process activation/fencing and release acceptance remain separate.
+
+### 25.1 Concrete classes, ownership and construction
+
+| Class and concrete source | Owner and lifetime | Contract |
+|---|---|---|
+| `AuthorityEngine` / `src/authority/authority_engine.{h,cpp}` | One authority process; preloaded immutable policy and one private tenant state/mutex per configured tenant | `Create` imports the supervisor's persisted JournalHeader, verified clock identity, real EpochGate, nonzero supervisor drain-operation ID, mandatory IStateWitness and Authority-owned event producer. Epoch/policy/owner mismatches reject construction. It never activates a gate. |
+| `IStateWitness` / `src/authority/witness_port.h` | Borrowed by engine; must outlive it | `Validate`, `Commit`, `QueryAck`, `Abort` are typed noexcept ports. A durable receipt proves its bound transaction, not ALLOW or forwarding permission. |
+| `LocalWitnessClient` / `src/authority/local_witness_client.{h,cpp}` | Authority-owned; shared clock/probe outlive client | Implements port over one bounded Unix connection per call. Supervisor-provisioned socket path, epoch binding and expected server UID/process identity are immutable. No automatic Commit retry. |
+| `WitnessServer` / `src/supervisor/witness_server.{h,cpp}` | Supervisor-owned; owns four joined workers, one acceptor, bounded descriptors and permit cache; RuntimeOwner, clock and process probe outlive it | Owns a shared real WitnessStateMachine in the supervisor process. `Create/Start/Stop` never activate or fence an epoch. Start is one-shot; uncertain shutdown cannot authorize reset. |
+| `witness_ipc_v1` / `src/supervisor/witness_wire.{h,cpp}` | Stateless codec | Version1, network-order fixed32-byte header, bounded16KiB packet, correlation ID, absolute common-clock deadline and typed Validate/Commit/QueryAck/Abort payloads. Unknown/malformed/oversized messages reject. |
+| `EventRecorder::ProducerHandle` / `src/events/event_recorder.h` | Move-owned by engine | Read-only epoch/digest/owner binding; reserve before logical commit, publish actual commit outcome, seal explicitly after draining and zero active calls. |
+
+`TenantLedger` and `TenantReservation` remain conceptual responsibilities for this slice, implemented as private engine state and a per-tenant busy reservation rather than separate public classes/files. `CheckTrusted(TrustedRequest, absolute_deadline, cancelled)` accepts only internal authenticated-facade selectors and a nonzero attempt ID. The future facade must bind identity to allowed tenant/operation; the core API is not an authentication boundary. Caller cost/mode/time cannot select allowance.
+
+### 25.2 Strict transition and failure protocol
+
+1. Validate selectors against the preloaded policy; reject invalid, expired, cancelled or draining calls before quota mutation. Reserve one tenant, acquire the epoch CommitLease and reserve event capacity. Unknown selectors never create state.
+2. Build exact next-version request and prior image/hash. Witness Validate independently compares policy, state and epoch, and reserves the worst-case encoded record bytes and pending occupancy before authority commit. Exact pending retries reuse the same proof/token; changed requests reject. Immutable slots are never evicted or expired.
+3. After Validate, prepare candidate storage before mutation. Under the tenant mutex, sample verified CLOCK_MONOTONIC, compute fixed-point strict math, and prepare the immutable hash-bound transition. Recheck clock/deadline/cancellation/gate eligibility before publishing primitive state. The selected sample is the operation's serialized logical transition point; later eligibility checks cannot retimestamp the immutable transaction.
+4. Publish the reserved commit event and issue exact Commit outside tenant mutex. Return an application decision only after a receipt matches binding/tenant/version/fingerprint/payload/index and the clock/deadline remains valid. Same-tenant successors remain blocked throughout.
+5. A transport failure may hide a durable commit. Retain exact immutable commit, latch fail-closed before releasing the lease, and begin drain only after releasing tenant mutex/lease. QueryAck may resolve accounting but cannot return ALLOW, resume serving, refund, or create a successor.
+6. Lost Validate response is different: no authority quota commit exists, but remote resources may be held. One bounded identical Validate can recover its token and Abort it before mutation. Unresolved reservation ownership drains rather than silently abandoning capacity. No implicit transport loop is introduced.
+7. Supervisor-only `SealEvents` requires a non-Active gate. It bars new checks and returns Busy until active calls finish; unresolved commits seal incomplete. A finalized producer cannot reopen. Absence of a live response is not absence of a debit.
+
+The single supervisor lifecycle owner serializes Create/Start/Stop and SealEvents calls; concurrent request/reconciliation calls use the engine active-call accounting. Multiple concurrent lifecycle finalizers are outside this internal ownership contract. No tenant mutex is held over IPC or journal I/O. The per-tenant busy reservation serializes a hot tenant while distinct tenants can proceed. Atomic fields alone provide neither durability nor cross-process authority uniqueness; the supervisor's still-separate process inventory/fencing integration must enforce those properties.
+
+### 25.3 Authentication, deployment prerequisites and bounded resources
+
+The canonical endpoint is `epoch-<id>/witness.sock`, owned/private0600 beneath the existing private0700 epoch directory. Existing sockets are never unlinked to acquire ownership; cleanup checks the owned inode through the validated directory descriptor. Recovery scans accept only this canonical socket's safe metadata and stable identity; they do not connect, unlink, infer listener liveness, prove process exit or authorize reuse.
+
+Both connection SO_PEERCRED and every packet's SCM_CREDENTIALS must match expected UID/PID. A real recorded-process probe additionally checks PID start ticks and bound boot/time provenance; the peer cannot self-register identity from its packet. Unknown ancillary data rejects; delivered SCM_RIGHTS descriptors are closed before rejection. An inherited/passed socket does not let a second PID borrow the registered authority identity.
+
+This design requires qualified common observer/host PID visibility in addition to the shared Linux time namespace. Future Docker placement must qualify host PID namespace visibility and UID mapping, with no weaker UID-only fallback when /proc evidence is unavailable. Hosted fork fixtures qualify that synthetic component placement only. They do not qualify a deployed Docker service topology or privileged-host threat boundary.
+
+Each client call uses `min(caller_deadline, checked_now + 20ms)`; the packet carries that effective absolute common-clock deadline. Four workers and at most64 queued connections bound server work; readiness polling is bounded and cancellation-aware. Pending permits are at most1,024, with at most one retained completed result per configured tenant (maximum10,000); IDs never wrap. Pending reservations consume worst-case bytes under the existing2GiB journal cap, including the178-byte header; actual acknowledged smaller records release the unused reservation. Reaching a cap never creates a quota debit without reserved witness capacity.
+
+### 25.4 Verification boundary and remaining ownership
+
+Developer and independent tests use real state/journal/gate/event components. The test-only direct witness adapter is not a production substitute for IPC. Linux integration separately exercises the real client/server, actual clock/proc probe, two child PIDs, socket-FD handoff rejection, wrong start/PID-namespace evidence, exact duplicate reservation/commit and durable QueryAck with one debit. Local Darwin/CommonCrypto checks are recorded separately from Linux/OpenSSL CI.
+
+Supporting requirements: PRD-001/002/003/005/007/009/015/024/025, FR-002/003/005/006/007/008/009/010/017/022 and applicable AT-02/03/06/07/08/09/10/11/15/21. These component tests support those obligations; full runtime joins and numerical release gates are not discharged. Remaining owners are RG008 authenticated gRPC authority/admission, RG009 adapter forwarding, RG006 activation/fencing, RG011-A2 provenance/oracle joins, ReleaseB replay/evaluation and ReleaseC credits/model checking. No benchmark, million-attempt safety result or production deployment follows from this slice.
+
+**Observed component evidence:** [Run 46706958647](evidence/RG-008-A.md) at source `40072f6616e8924e088583202531f74efdb6ad07` passed88 CTest groups in each clean build,37 Python tests,12 generated-file matches and62 sanitizer groups. Native IPC ran in normal/reproduction/sanitizer lanes; full runtime and release acceptance remain pending.

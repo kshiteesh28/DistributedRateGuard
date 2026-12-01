@@ -1,0 +1,166 @@
+{
+  "schema_version": 1,
+  "component": "RG-008-A",
+  "scope": "Internal strict authority core and authenticated local witness IPC",
+  "status": "component_verified_independent_acceptance_passed",
+  "tested_source": "40072f6616e8924e088583202531f74efdb6ad07",
+  "tested_base": "a99b4ba7e1ffed68ebb6c48abdfe7e5b58cb48cd",
+  "run": 46706958647,
+  "job": 142855774087,
+  "pull_request": 27,
+  "full_story_done": false,
+  "excluded_runs": [
+    {
+      "run": 46703759987,
+      "source": "22a9ac1c0264a191f194d7cdf38b18167776fcb5",
+      "job": 142844117212,
+      "reason": "Native fixture ChildReaper ignored three glibc write results under -Werror; failed before CTest, excluded."
+    },
+    {
+      "run": 46704702196,
+      "source": "01742ff24e0af6563b4c146ef33d97836fed92dc",
+      "job": 142847500525,
+      "reason": "Both 88-group clean builds passed; sanitizer compilation failed on GCC bounds diagnostic for one-byte abort response vector initializer, excluded from full acceptance."
+    }
+  ],
+  "source_hash_check": {
+    "source": "40072f6616e8924e088583202531f74efdb6ad07",
+    "checked": 27,
+    "mismatches": []
+  },
+  "local_checks": {
+    "platform": "Darwin",
+    "crypto": "unpublished local CommonCrypto SHA256 adapter, not native OpenSSL",
+    "strict_and_sanitizers": [
+      "authority developer suite",
+      "authority independent suite",
+      "wire independent suite",
+      "reservation independent suite"
+    ],
+    "asan_leak_detection": false,
+    "native_socket_check": "not run locally; sandbox bind EPERM; Linux CI required",
+    "note": "Local checks are pre-CI component evidence; final exact-source Linux run is the authoritative integration qualification."
+  },
+  "unimplemented": [
+    "authenticated external authority/admission gRPC facade",
+    "backend forwarding",
+    "composed process activation/fencing",
+    "full runtime provenance/oracle join",
+    "million-attempt and numerical release gates",
+    "credits and Release C independent state model"
+  ],
+  "tested_merge": "c95794812bb933b54602db1779735949b240a162",
+  "superseded_runs": [
+    {
+      "run": 46706753664,
+      "source": "8a607893c01ddcfe9487f36706e0a4898612f046",
+      "reason": "Superseded by focused native Abort test before acceptance; not accepted."
+    }
+  ],
+  "scrum_scope_review": {
+    "role": "independent Scrum Master",
+    "source": "40072f6616e8924e088583202531f74efdb6ad07",
+    "review": "PR27 covers internal core and authenticated witness IPC only; full RG007, RG008, RG009 and Release A remain incomplete.",
+    "next": [
+      "RG004 identity/policy-bound external AuthorityService and AdmissionService",
+      "RG009 adapter timely-ALLOW forwarding",
+      "RG006 positive lifecycle/fencing",
+      "RG005 + RG003-D + RG011-A2 runtime event/commit provenance"
+    ],
+    "acceptance": "exact-source full CI still pending",
+    "review_stage": "Pre-final-CI scope audit; final QA disposition is recorded separately."
+  },
+  "expected": {
+    "ctest_groups_per_clean_build": 88,
+    "clean_builds": 2,
+    "python_tests": 37,
+    "generated_files": 12,
+    "sanitizer_groups": 62,
+    "strict_core_witness_sanitizer_groups": 8
+  },
+  "observed": {
+    "ctest_groups_per_clean_build": 88,
+    "clean_builds": 2,
+    "python_tests": 37,
+    "matching_generated_files": 12,
+    "sanitizer_groups": 62,
+    "sanitizer_distribution": [
+      8,
+      13,
+      3,
+      8,
+      3,
+      2,
+      2,
+      3,
+      8,
+      12
+    ],
+    "strict_core_witness_sanitizer_groups": 8,
+    "compiled_witness_unsafe_control": "detected by expected-failure CTest in both clean builds"
+  },
+  "artifact": {
+    "id": 15522765350,
+    "name": "rg001-build-manifest-46706958647-1",
+    "size_in_bytes": 25950,
+    "url": "https://api.github.com/repos/kshiteesh28/DistributedRateGuard/actions/artifacts/15522765350",
+    "archive_download_url": "https://api.github.com/repos/kshiteesh28/DistributedRateGuard/actions/artifacts/15522765350/zip",
+    "expired": false,
+    "created_at": "2026-12-01T18:01:28Z",
+    "expires_at": "2026-12-31T18:01:27Z",
+    "updated_at": "2026-12-01T18:01:28Z",
+    "digest": "sha256:08512e018a4d24e1731d03c814cfe884f79c7b1c94d1e80e0366d46adacaf067",
+    "workflow_run": {
+      "id": 46706958647,
+      "repository_id": 1444811775,
+      "head_repository_id": 1444811775,
+      "head_branch": "feature/RG-008-strict-authority-witness-ipc",
+      "head_sha": "40072f6616e8924e088583202531f74efdb6ad07"
+    }
+  },
+  "native_checks": {
+    "scope": "Synthetic native Linux fork profile only; no full Docker topology/activation qualification",
+    "assertions": [
+      "SO_PEERCRED and per-message SCM_CREDENTIALS agree with registered UID/PID",
+      "actual Linux clock and recorded-process start/namespace probe",
+      "FD passed to second PID cannot reserve or mutate witness state",
+      "wrong server start ticks and observer PID namespace fail before dispatch",
+      "same pending Validate returns exact token",
+      "Abort reply releases pending reservation without debit",
+      "fresh uncommitted attempt receives new token",
+      "duplicate Commit returns one durable receipt without another debit",
+      "QueryAck matches receipt; parent image version1 and zero balance"
+    ]
+  },
+  "workflow_complete": true,
+  "source_topology": {
+    "tested_merge": "c95794812bb933b54602db1779735949b240a162",
+    "parents": [
+      "a99b4ba7e1ffed68ebb6c48abdfe7e5b58cb48cd",
+      "40072f6616e8924e088583202531f74efdb6ad07"
+    ],
+    "tree": "7dbb70f532c510ff7de298a0903c170a7baadbd6"
+  },
+  "documentation_checks": {
+    "relative_links": 151,
+    "fenced_blocks": 10,
+    "stories": 14,
+    "dependency_edges": 37,
+    "unique_acceptance_ids": 42,
+    "source_revisions": {
+      "PRD": 8,
+      "SRD": 5,
+      "HLD": 5,
+      "LLD": 15
+    },
+    "errors": []
+  },
+  "independent_qa": {
+    "role": "Tester",
+    "disposition": "Accepted for scoped component integration",
+    "source": "40072f6616e8924e088583202531f74efdb6ad07",
+    "run": 46706958647,
+    "native_fixture": "passed normal/reproduction/sanitizer; no skip",
+    "limitations": "No full service/forwarding/lifecycle/recovery/fencing/runtime safety or performance gate acceptance"
+  }
+}

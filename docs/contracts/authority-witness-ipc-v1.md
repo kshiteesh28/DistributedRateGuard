@@ -1,6 +1,6 @@
 # Strict authority and witness IPC v1
 
-**Selected:** 2026-12-01 UTC · PRD8/SRD5 and LLD14 remain binding. This is implementation scope, not an achieved runtime or benchmark claim.
+**Selected:** 2026-12-01 UTC · PRD8/SRD5 remain binding; LLD15 records selected implementation design. This is implementation scope, not an achieved runtime or benchmark claim.
 
 The authority uses the supervisor-owned Unix witness port from LLD A-02. Authority and supervisor retain separate process memory; a real Linux transport binds each endpoint to configured UID, registered PID/start ticks, boot/time provenance and the qualified observer PID namespace. Both require visibility in that same qualified host PID namespace; future Docker authority composition uses --pid=host and explicit UID mapping. This is an additional explicit operating prerequisite, not an inferred fact about default Docker isolation. Unknown or mismatched provenance fails closed. Native fork fixtures qualify only their observed synthetic profile.
 
@@ -11,3 +11,7 @@ IStateWitness exposes Validate, Commit, QueryAck and explicit precommit Abort. V
 AuthorityEngine.CheckTrusted is an internal strict core, with tenant/operation/attempt selectors supplied by a future authenticated facade; it accepts no cost, mode or time override. It verifies supervisor-provided genesis/policy/clock data, uses the real epoch gate and authority event producer, derives policy cost, reserves resources before commit, samples CLOCK_MONOTONIC at its serialized logical transition, and uses production BucketMath. It holds no tenant mutex across witness IPC. Only a matching timely receipt can produce a successful decision. Postcommit failure never refunds or rewinds; unresolved Validate transport loss is reconciled exactly or causes fail-closed drain. A supervisor-provisioned stable nonzero drain-operation ID is separate from caller data.
 
 The Linux server/client, independent multi-process tests and authority-core tests must verify these rules before component acceptance. Authenticated gRPC admission, complete process launch/recovery/fencing, adapter forwarding, runtime history joins, numerical release gates and credits remain separately tracked work.
+
+Concrete implemented interfaces are recorded in [LLD15 §25](../LLD.md#25-strict-authority-core-and-local-witness-ipc--revision-15). Each IPC call uses the earlier of the caller deadline and checked Now+20ms. Correlation IDs are non-wrapping; the server has four workers, at most64 queued connections, at most1,024 pending permits and at most one completed result per configured tenant (maximum10,000). Shutdown joins owned threads and reports uncertainty if cancellation/deadline/clock checks prevent a timely positive result. It never detaches work or grants fencing authority.
+
+**Component qualification:** [RG008-A](../evidence/RG-008-A.md), source `40072f6616e8924e088583202531f74efdb6ad07`, Linux run46706958647 passed both clean builds and all sanitizer lanes. This does not qualify full deployment or release gates.
