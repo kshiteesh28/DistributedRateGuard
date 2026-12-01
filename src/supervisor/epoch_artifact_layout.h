@@ -3,8 +3,9 @@
 // Pure v1 names and codecs for artifacts inside one supervisor runtime root:
 // epoch-<id>/intent.json, optionally epoch-<id>/manifest-store/{owner.lock,
 // manifest.json}. `intent.tmp` and `manifest.tmp` are transient artifacts and
-// indicate an uncertain/incomplete recovery scan. No witness or journal names
-// are recognized in v1. This header performs no filesystem access and grants
+// indicate an uncertain/incomplete recovery scan. Optional witness-journal.v1
+// is a bounded diagnostic file; every other journal name remains unknown.
+// This header performs no filesystem access and grants
 // no ownership/fencing authority.
 
 #include "supervisor/epoch_gate.h"
@@ -26,6 +27,7 @@ inline constexpr char kManifestStoreDirectoryName[] = "manifest-store";
 inline constexpr char kManifestStoreLockFileName[] = "owner.lock";
 inline constexpr char kManifestFileName[] = "manifest.json";
 inline constexpr char kManifestTemporaryFileName[] = "manifest.tmp";
+inline constexpr char kWitnessJournalFileName[] = "witness-journal.v1";
 
 enum class LayoutError : std::uint8_t {
   ZeroEpochId,

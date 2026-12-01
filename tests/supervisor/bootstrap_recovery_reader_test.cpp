@@ -728,9 +728,84 @@ void TestEpochDirectoryLimitRetainsEarlierInventory() {
   CHECK(HasIssue(*snapshot, RecoveryIssueCode::TooManyEpochDirectories));
 }
 
+std::vector<std::uint8_t> JournalFixture(const BootstrapPlan& plan, bool records=true) {
+  namespace w = witness_v1;
+  w::EpochBinding binding{plan.domain_id,plan.epoch_id,plan.authority_incarnation,plan.policy_digest};
+  w::Digest root{};root.fill(0x44);
+  auto header=w::EncodeHeader({binding,100,root});
+  CHECK(std::holds_alternative<std::vector<std::uint8_t>>(header));
+  auto bytes=std::get<std::vector<std::uint8_t>>(std::move(header));
+  if(records) {
+    w::StrictCommit c;
+    c.request.binding=binding;c.request.tenant_id="tenant-a";c.request.operation_id="read";
+    c.request.attempt_id.fill(7);c.request.version=1;c.request.cost_units=1;
+    c.before={"tenant-a",0,2'000'000'000ULL,100};
+    c.after={"tenant-a",1,1'000'000'000ULL,100};c.commit_ns=100;c.outcome=w::Outcome::Allow;
+    c.request.previous_state_hash=std::get<w::Digest>(w::StateHash(binding,c.before));
+    c.new_state_hash=std::get<w::Digest>(w::StateHash(binding,c.after));
+    const auto record=w::EncodeRecord(c,1,{});
+    CHECK(std::holds_alternative<w::EncodedRecord>(record));
+    const auto& encoded=std::get<w::EncodedRecord>(record).bytes;
+    bytes.insert(bytes.end(),encoded.begin(),encoded.end());
+  }
+  return bytes;
+}
+
+void WriteJournal(const std::string& path,const std::vector<std::uint8_t>& bytes) {
+  std::ofstream out(path,std::ios::binary|std::ios::trunc);
+  out.write(reinterpret_cast<const char*>(bytes.data()),static_cast<std::streamsize>(bytes.size()));
+  CHECK(out.good());out.close();CHECK(::chmod(path.c_str(),0600)==0);
+}
+
+void TestWitnessJournalDiagnosticAndCorruptFiles() {
+  for(const auto* kind:{"valid","header_only","corrupt","torn","binding","mode","oversize","symlink"}) {
+    TempRoot temp;const auto plan=MakePlan();CreateHistory(temp.root,plan);
+    auto input_plan=plan;
+    if(std::string_view(kind)=="binding")input_plan.authority_incarnation.fill(0x99);
+    auto bytes=JournalFixture(input_plan,std::string_view(kind)!="header_only");
+    const auto path=temp.root+"/"+EpochName(plan.epoch_id)+"/witness-journal.v1";
+    if(std::string_view(kind)=="corrupt")bytes.back()^=1;
+    if(std::string_view(kind)=="torn")bytes.pop_back();
+    WriteJournal(path,bytes);
+    if(std::string_view(kind)=="mode")CHECK(::chmod(path.c_str(),0640)==0);
+    if(std::string_view(kind)=="oversize")CHECK(::truncate(path.c_str(),static_cast<off_t>(kMaxRecoveryAggregateBytes+1))==0);
+    if(std::string_view(kind)=="symlink") { const auto target=temp.parent+"/journal";CHECK(::rename(path.c_str(),target.c_str())==0);CHECK(::symlink(target.c_str(),path.c_str())==0); }
+    auto owner=OpenRecoveryOwner(temp,plan);
+    const auto result=BootstrapRecoveryReader::Read(*owner);
+    CHECK(std::holds_alternative<std::shared_ptr<const BootstrapRecoverySnapshot>>(result));
+    const auto snapshot=std::get<std::shared_ptr<const BootstrapRecoverySnapshot>>(result);
+    CHECK(snapshot->epochs.size()==1&&snapshot->epochs[0].inventory);
+    CHECK(snapshot->epochs[0].witness_journal.has_value());
+    const auto& journal=*snapshot->epochs[0].witness_journal;
+    const bool valid=std::string_view(kind)=="valid"||std::string_view(kind)=="header_only";
+    CHECK(snapshot->scan_complete==valid);
+    CHECK(journal.encoding_chain_complete==valid);
+    CHECK(!journal.transition_semantics_verified);
+    if(valid)CHECK(journal.record_count==(std::string_view(kind)=="valid"?1U:0U));
+    if(std::string_view(kind)=="oversize")CHECK(HasIssue(*snapshot,RecoveryIssueCode::WitnessJournalTooLarge));
+    if(std::string_view(kind)=="binding")CHECK(HasIssue(*snapshot,RecoveryIssueCode::WitnessJournalBindingMismatch));
+  }
+}
+
+void TestWitnessJournalReadFaultsRemainIncomplete() {
+  for(const auto point:{RecoveryReaderIoPoint::OpenWitnessJournal,RecoveryReaderIoPoint::ReadWitnessJournal,
+                         RecoveryReaderIoPoint::RevalidateWitnessJournal}) {
+    TempRoot temp;const auto plan=MakePlan();CreateHistory(temp.root,plan);
+    WriteJournal(temp.root+"/"+EpochName(plan.epoch_id)+"/witness-journal.v1",JournalFixture(plan));
+    auto owner=OpenRecoveryOwner(temp,plan);FailOnce fault(point);
+    const auto result=BootstrapRecoveryReader::Read(*owner,&fault);
+    CHECK(std::holds_alternative<std::shared_ptr<const BootstrapRecoverySnapshot>>(result));
+    const auto snapshot=std::get<std::shared_ptr<const BootstrapRecoverySnapshot>>(result);
+    CHECK(fault.consumed&&!snapshot->scan_complete);
+    CHECK(snapshot->epochs[0].witness_journal&&!snapshot->epochs[0].witness_journal->encoding_chain_complete);
+  }
+}
+
 }  // namespace
 
 int main() {
+  TestWitnessJournalDiagnosticAndCorruptFiles();
+  TestWitnessJournalReadFaultsRemainIncomplete();
   TestRecoveryScanRetainsPendingRosterAndCanRepeat();
   TestUnexpectedSiblingDoesNotHideKnownIntent();
   TestUnknownRootEntryDoesNotHideKnownIntent();
