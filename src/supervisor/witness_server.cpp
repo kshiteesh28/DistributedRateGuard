@@ -389,7 +389,9 @@ add_failure(witness_v1::Error::TimedOut,v1::contract::Commitment::NotCommitted);
             if(!reservation)break;
             auto aborted=s->machine->AbortBeforeCommit(*reservation);if(std::holds_alternative<std::monostate>(aborted)){
               std::lock_guard lock(s->mutex);auto it=s->permits.find(token);if(it!=s->permits.end()){s->tenant_tokens.erase(it->second.permit.request.tenant_id);s->permits.erase(it);if(s->pending_count>0)--s->pending_count;
-}response_payload={0};
+}
+              response_payload.clear();
+              response_payload.push_back(0);
             }else add_failure(std::get<witness_v1::Error>(aborted),v1::contract::Commitment::NotCommitted);break;
           }
         }

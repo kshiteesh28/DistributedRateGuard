@@ -791,3 +791,9 @@ Historical entries below are reconstructed from retained handoffs and GitHub evi
 - **Senior Dev:** Permanent exhausted witness budget is distinguished from temporary reserved occupancy: if failed Validate observes the state machine already DRAINING, the IPC result is Draining/NotCommitted. Temporary capacity rejection retains its original ResourceLimit semantics.
 - **Junior Dev:** Known Draining rejection is terminal, without redundant Validate retry or invented commitment uncertainty. Added a focused real-state fixture: exactly one Validate, no Abort/Commit/debit, immediate engine and gate drain and NotCommitted. Strict build/run passed locally.
 - **Master:** Added explicit cmsghdr alignment to ancillary buffers in both production endpoints and native fixture. Batched these finite source corrections for one new exact-source Linux run. Original release/service boundaries and all CI warnings/sanitizers remain unchanged.
+
+
+### LOG-095 — Clean-build passes and early sanitizer feedback (2026-12-01 UTC)
+
+- **Master:** Run46704702196 at01742ff passed37 Python tests, all88 CTest groups in both clean builds and12 generated-file matches, including actual native process/socket handoff and duplicate-durable-commit checks. It then failed sanitizer compilation at a one-byte vector initializer assignment in Abort response construction. This incomplete run is not full component acceptance.
+- **Correction:** Replaced initializer-list assignment with explicit clear/push_back for the same one-byte response; no bounds warning or sanitizer was disabled. Moved the unchanged strict witness/core sanitizer lane immediately after configure, before the two full builds, to surface native/sanitizer failures sooner while retaining every existing gate. A new exact-source run is required; successful earlier-source checks do not substitute for it.
