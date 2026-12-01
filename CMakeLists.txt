@@ -870,3 +870,58 @@ add_docker_control_test(rateguard_docker_inventory_independent_tests
   tests/supervisor/docker_inventory_independent_test.cpp docker_inventory_independent)
 target_link_libraries(rateguard_docker_inventory_independent_tests PRIVATE
   rateguard_docker_process_controller nlohmann_json::nlohmann_json)
+
+
+# RG-007 strict witness protocol, independent state validation and real journal.
+option(RATEGUARD_SANITIZE_WITNESS "Instrument strict witness components with ASan/UBSan" OFF)
+add_library(rateguard_witness_protocol src/supervisor/witness_protocol.cpp)
+target_include_directories(rateguard_witness_protocol PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(rateguard_witness_protocol PUBLIC rateguard_policy)
+target_compile_options(rateguard_witness_protocol PRIVATE -Wall -Wextra -Werror -pedantic)
+add_library(rateguard_witness_journal src/supervisor/journal_writer.cpp)
+target_link_libraries(rateguard_witness_journal PUBLIC
+  rateguard_witness_protocol rateguard_runtime_owner Threads::Threads)
+target_compile_options(rateguard_witness_journal PRIVATE -Wall -Wextra -Werror -pedantic)
+add_library(rateguard_witness_state src/supervisor/witness_state.cpp)
+target_link_libraries(rateguard_witness_state PUBLIC rateguard_witness_journal)
+target_compile_options(rateguard_witness_state PRIVATE -Wall -Wextra -Werror -pedantic)
+target_link_libraries(rateguard_bootstrap_recovery_reader PUBLIC rateguard_witness_protocol)
+if(RATEGUARD_SANITIZE_WITNESS OR RATEGUARD_SANITIZE_BOOTSTRAP)
+  target_compile_options(rateguard_witness_protocol PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
+  target_link_options(rateguard_witness_protocol PUBLIC -fsanitize=address,undefined)
+endif()
+if(RATEGUARD_SANITIZE_WITNESS)
+  foreach(rg_witness_target rateguard_witness_journal rateguard_witness_state)
+    target_compile_options(${rg_witness_target} PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(${rg_witness_target} PUBLIC -fsanitize=address,undefined)
+  endforeach()
+endif()
+function(add_witness_test target source name)
+  add_executable(${target} ${source})
+  target_link_libraries(${target} PRIVATE rateguard_witness_state nlohmann_json::nlohmann_json)
+  target_compile_options(${target} PRIVATE -Wall -Wextra -Werror -pedantic)
+  add_test(NAME rateguard.${name} COMMAND ${target})
+  set_tests_properties(rateguard.${name} PROPERTIES TIMEOUT 90)
+endfunction()
+add_witness_test(rateguard_journal_writer_tests tests/supervisor/journal_writer_test.cpp witness_journal)
+add_witness_test(rateguard_witness_state_tests tests/supervisor/witness_state_test.cpp witness_state)
+add_witness_test(rateguard_witness_independent_tests tests/supervisor/witness_independent_test.cpp witness_independent)
+add_witness_test(rateguard_witness_state_independent_tests tests/supervisor/witness_state_independent_test.cpp witness_state_independent)
+
+set(RATEGUARD_WITNESS_MUTANT "${CMAKE_CURRENT_BINARY_DIR}/generated-test-mutants/witness_unchecked.cpp")
+add_custom_command(OUTPUT "${RATEGUARD_WITNESS_MUTANT}"
+  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_witness_mutant.py"
+    --source "${CMAKE_CURRENT_SOURCE_DIR}/src/supervisor/witness_state.cpp"
+    --output "${RATEGUARD_WITNESS_MUTANT}"
+  DEPENDS src/supervisor/witness_state.cpp tools/generate_witness_mutant.py
+  VERBATIM)
+add_library(rateguard_witness_unchecked_mutant STATIC "${RATEGUARD_WITNESS_MUTANT}")
+target_link_libraries(rateguard_witness_unchecked_mutant PUBLIC rateguard_witness_journal)
+target_compile_options(rateguard_witness_unchecked_mutant PRIVATE -Wall -Wextra -Werror -pedantic)
+add_executable(rateguard_witness_unchecked_control tests/supervisor/witness_state_independent_test.cpp)
+target_link_libraries(rateguard_witness_unchecked_control PRIVATE
+  rateguard_witness_unchecked_mutant nlohmann_json::nlohmann_json)
+target_compile_options(rateguard_witness_unchecked_control PRIVATE -Wall -Wextra -Werror -pedantic)
+add_test(NAME rateguard.witness_unchecked_candidate_control COMMAND rateguard_witness_unchecked_control)
+set_tests_properties(rateguard.witness_unchecked_candidate_control PROPERTIES WILL_FAIL TRUE TIMEOUT 90)

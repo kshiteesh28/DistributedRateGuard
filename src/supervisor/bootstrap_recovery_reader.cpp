@@ -24,6 +24,8 @@ using platform::file::UniqueFd;
 constexpr char kLockName[] = "owner.lock";
 constexpr char kAnchorName[] = "runtime-anchor.json";
 using namespace epoch_layout_v1;
+static_assert(std::string_view(witness_v1::kJournalFileName) ==
+              std::string_view(epoch_layout_v1::kWitnessJournalFileName));
 
 bool Fail(IRecoveryReaderIo* io, RecoveryReaderIoPoint point) noexcept {
   return io != nullptr && io->FailAt(point);
