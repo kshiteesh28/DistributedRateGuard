@@ -142,7 +142,7 @@
     "tree": "7dbb70f532c510ff7de298a0903c170a7baadbd6"
   },
   "documentation_checks": {
-    "relative_links": 151,
+    "relative_links": 182,
     "fenced_blocks": 10,
     "stories": 14,
     "dependency_edges": 37,
@@ -153,7 +153,8 @@
       "HLD": 5,
       "LLD": 15
     },
-    "errors": []
+    "errors": [],
+    "github_readbacks": 10
   },
   "independent_qa": {
     "role": "Tester",
@@ -162,5 +163,7 @@
     "run": 46706958647,
     "native_fixture": "passed normal/reproduction/sanitizer; no skip",
     "limitations": "No full service/forwarding/lifecycle/recovery/fencing/runtime safety or performance gate acceptance"
-  }
+  },
+  "pull_request_status": "merged_to_feature",
+  "merge_commit": "1c014b6725a8f34577da91c050e2fb2db10afa12"
 }
