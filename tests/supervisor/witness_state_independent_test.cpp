@@ -254,6 +254,7 @@ void TestDurableAllowExactReplayAndLimitedAdvance() {
   // LIMITED, and its retry estimate must round the remaining deficit up.
   auto one_ns_limited = MakeCommit(f, before3, "read", 1, 101, Outcome::Limited,
                                    2, 499'999'999ULL, 3);
+  f.clock.SetNow(101);
   auto ack3 = f.machine->Commit(std::get<Reservation>(proof3), one_ns_limited,
                                 MonoNanos{3'000'000'000});
   CHECK(std::holds_alternative<DurableAck>(ack3));
@@ -270,6 +271,7 @@ void TestDurableAllowExactReplayAndLimitedAdvance() {
   // subunits this reaches exactly one whole cost unit.
   auto allow4 = MakeCommit(f, before4, "read", 1, 500'000'100, Outcome::Allow,
                            0, std::nullopt, 4);
+  f.clock.SetNow(500'000'100);
   auto ack4 = f.machine->Commit(std::get<Reservation>(proof4), allow4,
                                 MonoNanos{4'000'000'000});
   CHECK(std::holds_alternative<DurableAck>(ack4));
@@ -283,13 +285,40 @@ void TestDurableAllowExactReplayAndLimitedAdvance() {
   if (!std::holds_alternative<Reservation>(proof5)) return;
   // The huge elapsed interval must saturate at capacity without overflowing
   // a uint64 product before the cost-2 debit.
-  auto max_time = MakeCommit(f, before5, "write", 2, UINT64_MAX, Outcome::Allow,
+  constexpr std::uint64_t near_max = UINT64_MAX - 1;
+  auto max_time = MakeCommit(f, before5, "write", 2, near_max, Outcome::Allow,
                              0, std::nullopt, 5);
+  f.clock.SetNow(near_max);
   auto ack5 = f.machine->Commit(std::get<Reservation>(proof5), max_time,
                                 MonoNanos{UINT64_MAX});
   CHECK(std::holds_alternative<DurableAck>(ack5));
   CHECK(Current(f) == max_time.after);
   CHECK(!f.machine->draining());
+}
+
+void TestFutureCommitTimestampIsRejectedWithoutAppend() {
+  Fixture f;
+  CHECK(f.ready);
+  if (!f.ready) return;
+  const auto before = Current(f);
+  StrictRequest request{f.seed->binding(), Mode::Strict, "tenant-a", 1, Fill<16>(0x37),
+      "read", 1, std::get<Digest>(StateHash(f.seed->binding(), before))};
+  auto proof = f.machine->Validate(request, before);
+  CHECK(std::holds_alternative<Reservation>(proof));
+  if (!std::holds_alternative<Reservation>(proof)) return;
+
+  // The candidate's arithmetic and hash are internally consistent, but its
+  // timestamp is later than the clock sample used by the journal writer.
+  auto candidate = MakeCommit(f, before, "read", 1, 101, Outcome::Allow,
+                              1'000'000'000ULL, std::nullopt, 0x37);
+  auto result = f.machine->Commit(std::get<Reservation>(proof), candidate,
+                                  MonoNanos{1'000'000'000});
+  CHECK(std::holds_alternative<Error>(result));
+  if (const auto* error = std::get_if<Error>(&result)) CHECK(*error == Error::StateMismatch);
+  CHECK(f.machine->draining());
+  CHECK(Current(f) == before);
+  CHECK(FileSize(f.journal_path()) == kFileHeaderBytes);
+  CHECK(f.machine->QueryAck(candidate).state != AckQueryState::Durable);
 }
 
 class OneShotFault final : public IJournalIo {
@@ -489,6 +518,7 @@ void TestGenesisAndWriterClockIdentityFailures() {
 
 int main() {
   TestDurableAllowExactReplayAndLimitedAdvance();
+  TestFutureCommitTimestampIsRejectedWithoutAppend();
   TestJournalUncertainCommitNeverPublishesExpectedImage();
   TestJournalByteLimitFailsClosedWithoutWritingRecord();
   TestRejectedCandidatesAndReservationIsolation();

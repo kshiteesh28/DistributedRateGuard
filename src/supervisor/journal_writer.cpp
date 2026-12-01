@@ -361,6 +361,9 @@ void WorkerLoop(std::shared_ptr<detail::JournalWriterState> state) noexcept {
         platform::MonoNanos now{};
         if (!ClockNow(*state->clock, now)) {
           failure = Error::ClockUnavailable;
+        } else if (pending->commit.commit_ns < state->header.genesis_ns ||
+                   pending->commit.commit_ns > now.value) {
+          failure = Error::StateMismatch;
         } else if (now.value >= pending->deadline.value) {
           failure = Error::DurabilityUncertain;
         } else if (!RevalidatePaths(*state->owner, state->root_fd.get(), state->epoch_fd.get(),
@@ -487,7 +490,10 @@ void WorkerLoop(std::shared_ptr<detail::JournalWriterState> state) noexcept {
                       it->second->journal_index() == proposed.journal_index()) it->second.reset();
                 }
                 const bool final_ok = paths_ok && ClockMatches(*state->clock, state->clock_identity) &&
-                    ClockNow(*state->clock, final_now) && final_now.value < pending->deadline.value &&
+                    ClockNow(*state->clock, final_now) &&
+                    final_now.value >= pending->commit.commit_ns &&
+                    final_now.value >= state->header.genesis_ns &&
+                    final_now.value < pending->deadline.value &&
                     RevalidatePaths(*state->owner, state->root_fd.get(), state->epoch_fd.get(),
                                     state->epoch_name, state->journal_fd.get(), state->journal_name,
                                     state->header.binding.domain_id, state->root_identity, state->epoch_identity,
@@ -651,6 +657,10 @@ Result<DurableAck> JournalWriter::AppendAndFlush(
   if (!ClockNow(*state_->clock, now)) {
     state_->draining.store(true, std::memory_order_release);
     return Error::ClockUnavailable;
+  }
+  if (commit.commit_ns < state_->header.genesis_ns || commit.commit_ns > now.value) {
+    state_->draining.store(true, std::memory_order_release);
+    return Error::StateMismatch;
   }
   if (deadline.value <= now.value) {
     state_->draining.store(true, std::memory_order_release);

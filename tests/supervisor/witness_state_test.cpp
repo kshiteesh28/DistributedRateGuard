@@ -35,7 +35,8 @@ std::array<std::uint8_t, N> Fill(std::uint8_t x) {
 
 class FixedClock final : public IClock {
  public:
-  ClockResult<MonoNanos> Now() override { return MonoNanos{100}; }
+  ClockResult<MonoNanos> Now() override { return MonoNanos{now_.load(std::memory_order_relaxed)}; }
+  void SetNow(std::uint64_t value) noexcept { now_.store(value, std::memory_order_relaxed); }
   ClockResult<ClockIdentity> Provenance() override {
     ClockIdentity value{};
     value.boot_uuid = Fill<16>(1);
@@ -45,6 +46,8 @@ class FixedClock final : public IClock {
     return value;
   }
   bool Healthy() const override { return true; }
+ private:
+  std::atomic<std::uint64_t> now_{100};
 };
 
 std::string PolicyJson(std::size_t tenant_count = 2, std::string_view mode = "strict") {
@@ -143,6 +146,7 @@ StrictCommit Candidate(Fixture& f, const BucketImage& before, std::string_view o
                        std::uint64_t cost, std::uint64_t now, Outcome outcome,
                        std::uint64_t balance, std::optional<std::uint64_t> retry,
                        const Id16& attempt_id = Fill<16>(9)) {
+  f.clock.SetNow(now);
   StrictCommit commit;
   commit.request.binding = f.seed->binding();
   commit.request.mode = rateguard::policy::Mode::Strict;
@@ -231,7 +235,7 @@ void TestLimitedRetryAndIndependentRefill() {
   CHECK(std::holds_alternative<Reservation>(r3));
   auto refilled = Candidate(f, refilled_before, "read", 1, 1'000'000'100ULL,
                             Outcome::Allow, 1'000'000'000ULL, std::nullopt, Fill<16>(3));
-  auto a3 = f.machine->Commit(std::get<Reservation>(r3), refilled, MonoNanos{2'000'000});
+  auto a3 = f.machine->Commit(std::get<Reservation>(r3), refilled, MonoNanos{2'000'000'000ULL});
   CHECK(std::holds_alternative<DurableAck>(a3));
   CHECK(Image(f).version == 3 && Image(f).balance_subunits == 1'000'000'000ULL);
 }
