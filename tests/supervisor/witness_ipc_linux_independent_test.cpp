@@ -309,45 +309,63 @@ void ChildAuthority(int go_fd, int ready_fd, int client_go_fd, int result_fd,
   if (!permit2 || permit1->token != permit2->token || permit1->fingerprint != permit2->fingerprint) {
     const char e='E'; (void)WriteExact(result_fd,&e,1); _exit(47);
   }
+  auto abort_deadline = deadline();
+  if (!abort_deadline) { const char e='E'; (void)WriteExact(result_fd,&e,1); _exit(48); }
+  auto aborted = (*client)->Abort(*permit1, *abort_deadline, cancel);
+  if (!std::holds_alternative<std::monostate>(aborted)) {
+    const char e='E'; (void)WriteExact(result_fd,&e,1); _exit(49);
+  }
+  // A successful Abort response must release the reservation so a different
+  // attempt at the same uncommitted tenant version can acquire a fresh token.
+  w::StrictRequest committed_request = legitimate;
+  committed_request.attempt_id = Fill<16>(0xc3);
+  auto replacement_deadline = deadline();
+  if (!replacement_deadline) { const char e='E'; (void)WriteExact(result_fd,&e,1); _exit(50); }
+  auto replacement = (*client)->Validate(committed_request, before,
+                                         *replacement_deadline, cancel);
+  auto* replacement_permit = std::get_if<auth::WitnessPermit>(&replacement);
+  if (!replacement_permit || replacement_permit->token == permit1->token) {
+    const char e='E'; (void)WriteExact(result_fd,&e,1); _exit(51);
+  }
   auto commit_now = (*clock_ptr)->Now();
   auto* commit_time = std::get_if<plat::MonoNanos>(&commit_now);
   if (!commit_time || commit_time->value < before.last_refill_ns) {
-    const char e='E'; (void)WriteExact(result_fd,&e,1); _exit(48);
+    const char e='E'; (void)WriteExact(result_fd,&e,1); _exit(52);
   }
   w::StrictCommit commit;
-  commit.request = legitimate;
+  commit.request = committed_request;
   commit.commit_ns = commit_time->value;
   commit.before = before;
   commit.after = w::BucketImage{"tenant-a", 1, 0, commit.commit_ns};
   commit.outcome = w::Outcome::Allow;
   const auto next_hash = w::StateHash(binding, commit.after);
   const auto* next_hash_value = std::get_if<w::Digest>(&next_hash);
-  if (!next_hash_value) { const char e='E'; (void)WriteExact(result_fd,&e,1); _exit(49); }
+  if (!next_hash_value) { const char e='E'; (void)WriteExact(result_fd,&e,1); _exit(53); }
   commit.new_state_hash = *next_hash_value;
   auto commit_deadline = deadline();
-  if (!commit_deadline) { const char e='E'; (void)WriteExact(result_fd,&e,1); _exit(50); }
-  auto committed = (*client)->Commit(*permit1, commit, *commit_deadline, cancel);
+  if (!commit_deadline) { const char e='E'; (void)WriteExact(result_fd,&e,1); _exit(54); }
+  auto committed = (*client)->Commit(*replacement_permit, commit, *commit_deadline, cancel);
   auto* receipt1 = std::get_if<auth::WitnessReceipt>(&committed);
   if (!receipt1 || receipt1->journal_index != 1) {
-    const char e='E'; (void)WriteExact(result_fd,&e,1); _exit(51);
+    const char e='E'; (void)WriteExact(result_fd,&e,1); _exit(55);
   }
   auto duplicate_deadline = deadline();
-  if (!duplicate_deadline) { const char e='E'; (void)WriteExact(result_fd,&e,1); _exit(52); }
-  auto duplicate_commit = (*client)->Commit(*permit1, commit, *duplicate_deadline, cancel);
+  if (!duplicate_deadline) { const char e='E'; (void)WriteExact(result_fd,&e,1); _exit(56); }
+  auto duplicate_commit = (*client)->Commit(*replacement_permit, commit, *duplicate_deadline, cancel);
   auto* receipt2 = std::get_if<auth::WitnessReceipt>(&duplicate_commit);
   if (!receipt2 || receipt2->journal_index != receipt1->journal_index ||
       receipt2->record_hash != receipt1->record_hash ||
       receipt2->payload_hash != receipt1->payload_hash) {
-    const char e='E'; (void)WriteExact(result_fd,&e,1); _exit(53);
+    const char e='E'; (void)WriteExact(result_fd,&e,1); _exit(57);
   }
   auto query_deadline = deadline();
-  if (!query_deadline) { const char e='E'; (void)WriteExact(result_fd,&e,1); _exit(54); }
+  if (!query_deadline) { const char e='E'; (void)WriteExact(result_fd,&e,1); _exit(58); }
   auto query = (*client)->QueryAck(commit, *query_deadline, cancel);
   auto* query_value = std::get_if<auth::WitnessQuery>(&query);
   if (!query_value || query_value->state != auth::WitnessQueryState::Durable ||
       !query_value->receipt || query_value->receipt->record_hash != receipt1->record_hash ||
       query_value->receipt->journal_index != receipt1->journal_index) {
-    const char e='E'; (void)WriteExact(result_fd,&e,1); _exit(55);
+    const char e='E'; (void)WriteExact(result_fd,&e,1); _exit(59);
   }
   const char success='S'; (void)WriteExact(result_fd,&success,1);
   _exit(0);
