@@ -40,6 +40,16 @@ struct StrictDecision final {
 using AuthorityResult = std::variant<StrictDecision, ServiceError>;
 using ReconcileResult = std::variant<WitnessQuery, ServiceError>;
 
+// A synchronous last-moment fence for the RPC facade. Internal callers may
+// omit it; an external authenticated RPC must recheck cancellation and the
+// current certificate/policy authorization after witness Validate and at the
+// precommit boundary. It performs no quota mutation.
+class ICommitEligibility {
+ public:
+  virtual ~ICommitEligibility() = default;
+  [[nodiscard]] virtual std::optional<ServiceError> Check() noexcept = 0;
+};
+
 enum class EventSealResult : std::uint8_t {
   Complete,
   ActiveEpoch,
@@ -75,7 +85,8 @@ class AuthorityEngine final {
   // after a matching witness receipt and a post-ack deadline/clock check.
   [[nodiscard]] AuthorityResult CheckTrusted(
       const TrustedRequest& request, platform::MonoNanos absolute_deadline,
-      const std::atomic_bool& cancelled) noexcept;
+      const std::atomic_bool& cancelled,
+      ICommitEligibility* eligibility = nullptr) noexcept;
 
   // Reconciles only the exact retained uncertain commit for this tenant.
   // It never makes the engine serving again and never returns ALLOW.
@@ -89,6 +100,12 @@ class AuthorityEngine final {
   [[nodiscard]] EventSealResult SealEvents() noexcept;
 
   [[nodiscard]] bool draining() const noexcept;
+
+  // Read-only composition check for the RPC facade. It binds the engine's
+  // already verified strict journal header to the exact immutable registry.
+  [[nodiscard]] bool MatchesBinding(const policy::Id16& epoch_id,
+                                    const policy::Id16& authority_incarnation,
+                                    const policy::Digest32& policy_digest) const noexcept;
 
  private:
   explicit AuthorityEngine(std::shared_ptr<detail::AuthorityEngineState> state) noexcept

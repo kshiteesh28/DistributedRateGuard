@@ -309,7 +309,8 @@ std::variant<std::unique_ptr<AuthorityEngine>, ServiceError> AuthorityEngine::Cr
 
 AuthorityResult AuthorityEngine::CheckTrusted(
     const TrustedRequest& trusted_request, platform::MonoNanos absolute_deadline,
-    const std::atomic_bool& cancelled) noexcept {
+    const std::atomic_bool& cancelled,
+    ICommitEligibility* eligibility) noexcept {
   auto state = state_;
   if (!state) return InternalError(Commitment::NotCommitted);
   ActiveCall active_call(state);
@@ -482,6 +483,23 @@ AuthorityResult AuthorityEngine::CheckTrusted(
     return InternalError(Commitment::NotCommitted);
   }
 
+  if (eligibility != nullptr) {
+    const auto eligibility_error = eligibility->Check();
+    if (eligibility_error) {
+      const auto aborted = state->witness->Abort(permit, absolute_deadline, cancelled);
+      const bool event_ok = PublishPrecommitFailure(*state, std::move(event_reservation),
+          trusted_request.attempt_id, first_clock->now, operation->cost_units,
+          events::Outcome::Unavailable);
+      release_busy();
+      lease.reset();
+      if (!event_ok || std::holds_alternative<WitnessFailure>(aborted)) {
+        BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure);
+        return DependencyError(Commitment::Possible);
+      }
+      return *eligibility_error;
+    }
+  }
+
   auto commit_ptr = std::shared_ptr<witness::StrictCommit>();
   try {
     commit_ptr = std::make_shared<witness::StrictCommit>();
@@ -594,23 +612,30 @@ AuthorityResult AuthorityEngine::CheckTrusted(
                 has_precommit_error = true;
                 precommit_error = DependencyError(Commitment::NotCommitted);
               } else {
-                const auto final_clock = ReadTrustedClock(*state->clock, state->expected_clock);
-                if (!final_clock || final_clock->now < state->header.genesis_ns) {
+                const auto final_eligibility = eligibility != nullptr
+                    ? eligibility->Check() : std::optional<ServiceError>{};
+                if (final_eligibility) {
                   has_precommit_error = true;
-                  precommit_error = DependencyError(Commitment::NotCommitted);
-                } else if (final_clock->now >= absolute_deadline.value) {
-                  has_precommit_error = true;
-                  precommit_error = DeadlineError(Commitment::NotCommitted);
+                  precommit_error = *final_eligibility;
                 } else {
-                  // The tenant ID storage is immutable after preload. Only
-                  // primitive bucket fields change at the commit point. The
-                  // selected commit_ns remains the earlier transition sample.
-                  tenant.image.version = commit.after.version;
-                  tenant.image.balance_subunits = commit.after.balance_subunits;
-                  tenant.image.last_refill_ns = commit.after.last_refill_ns;
-                  tenant.state_hash = commit.new_state_hash;
-                  tenant.uncertain_commit = commit_ptr;
-                  committed = true;
+                  const auto final_clock = ReadTrustedClock(*state->clock, state->expected_clock);
+                  if (!final_clock || final_clock->now < state->header.genesis_ns) {
+                    has_precommit_error = true;
+                    precommit_error = DependencyError(Commitment::NotCommitted);
+                  } else if (final_clock->now >= absolute_deadline.value) {
+                    has_precommit_error = true;
+                    precommit_error = DeadlineError(Commitment::NotCommitted);
+                  } else {
+                    // The tenant ID storage is immutable after preload. Only
+                    // primitive bucket fields change at the commit point. The
+                    // selected commit_ns remains the earlier transition sample.
+                    tenant.image.version = commit.after.version;
+                    tenant.image.balance_subunits = commit.after.balance_subunits;
+                    tenant.image.last_refill_ns = commit.after.last_refill_ns;
+                    tenant.state_hash = commit.new_state_hash;
+                    tenant.uncertain_commit = commit_ptr;
+                    committed = true;
+                  }
                 }
               }
             }
@@ -755,6 +780,15 @@ ReconcileResult AuthorityEngine::Reconcile(
 
 bool AuthorityEngine::draining() const noexcept {
   return !state_ || state_->draining.load(std::memory_order_acquire);
+}
+
+bool AuthorityEngine::MatchesBinding(const policy::Id16& epoch_id,
+                                     const policy::Id16& authority_incarnation,
+                                     const policy::Digest32& policy_digest) const noexcept {
+  const auto state = state_;
+  return state && state->header.binding.epoch_id == epoch_id &&
+      state->header.binding.authority_incarnation == authority_incarnation &&
+      state->header.binding.policy_digest == policy_digest;
 }
 
 EventSealResult AuthorityEngine::SealEvents() noexcept {
