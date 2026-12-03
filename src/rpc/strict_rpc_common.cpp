@@ -145,6 +145,8 @@ bool BindDecisionEnvelope(
       std::any_of(request.attempt_id().begin(), request.attempt_id().end(),
           [](char value) { return static_cast<unsigned char>(value) != 0; });
   if (request.ByteSizeLong() > static_cast<std::size_t>(kMaxRpcMessageBytes) ||
+      !contract::IsValidIdentifier(request.tenant_id()) ||
+      !contract::IsValidIdentifier(request.operation_id()) ||
       !nonzero_attempt || request.epoch_id().size() != 16 ||
       request.policy_digest().size() != 32 ||
       request.epoch_id().compare(0, request.epoch_id().size(),
