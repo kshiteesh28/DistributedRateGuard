@@ -343,8 +343,8 @@ struct RpcFixture final {
   pol::Digest32 digest{};
   sec::WallTime wall_now{};
   WallClock wall_clock;
-  rateguard::platform::ClockIdentity clock_identity;
   MonoClock mono_clock;
+  rateguard::platform::ClockIdentity clock_identity;
   RunningController process_controller;
   std::unique_ptr<rateguard::supervisor::RuntimeOwner> runtime_owner;
   std::unique_ptr<rateguard::supervisor::BootstrapStore> bootstrap_store;
