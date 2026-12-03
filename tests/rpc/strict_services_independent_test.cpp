@@ -857,9 +857,36 @@ void TestActualReplicaMtlSCallsAuthorityEngine(const std::string& policy_path) {
         request, std::chrono::system_clock::now() + std::chrono::seconds(5));
     const auto* invoked = std::get_if<sec::Invoked<rg::AdmissionDecision>>(&result);
     CHECK(invoked != nullptr);
-    CHECK(invoked != nullptr && invoked->has_transport_status() &&
-          invoked->transport_status()->ok() &&
-          invoked->raw_response().outcome() == rg::DECISION_OUTCOME_ALLOW);
+    const bool allow_ok = invoked != nullptr && invoked->has_transport_status() &&
+        invoked->transport_status()->ok() &&
+        invoked->raw_response().outcome() == rg::DECISION_OUTCOME_ALLOW;
+    if (!allow_ok) {
+      int transport_code = -1;
+      int outcome_code = -1;
+      std::uint64_t retry_ns = std::numeric_limits<std::uint64_t>::max();
+      if (invoked != nullptr) {
+        if (invoked->has_transport_status())
+          transport_code = static_cast<int>(invoked->transport_status()->error_code());
+        outcome_code = static_cast<int>(invoked->raw_response().outcome());
+        if (invoked->raw_response().has_retry_delay_ns())
+          retry_ns = invoked->raw_response().retry_delay_ns();
+      }
+      const auto image_result = fixture.witness_state->ExpectedImage("zeta");
+      std::uint64_t state_version = std::numeric_limits<std::uint64_t>::max();
+      std::uint64_t state_balance = std::numeric_limits<std::uint64_t>::max();
+      if (const auto* image = std::get_if<w::BucketImage>(&image_result)) {
+        state_version = image->version;
+        state_balance = image->balance_subunits;
+      }
+      std::cerr << "STRICT_ALLOW_DIAG iteration=" << i
+                << " transport_code=" << transport_code
+                << " outcome=" << outcome_code
+                << " retry_ns=" << retry_ns
+                << " draining=" << fixture.engine->draining()
+                << " state_version=" << state_version
+                << " state_balance_subunits=" << state_balance << '\n';
+    }
+    CHECK(allow_ok);
     request.set_attempt_id(std::string(16, static_cast<char>(0xA6U + i)));
   }
   request.set_attempt_id(std::string(16, static_cast<char>(0xB1)));
