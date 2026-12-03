@@ -64,7 +64,16 @@ jobs:
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
           cmake -S . -B build-witness-sanitized -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DRATEGUARD_FETCH_GRPC=OFF -DRATEGUARD_REQUIRE_PRODUCT_CONTRACTS=ON -DRATEGUARD_SANITIZE_WITNESS=ON -DRATEGUARD_SANITIZE_RPC=ON -DRATEGUARD_SANITIZE_SECURITY=ON
-          cmake --build build-witness-sanitized --target rateguard_strict_services_independent_tests --parallel 2
+          python3 - <<'PY'
+          import concurrent.futures, os, subprocess
+          jobs = max(1, min(2, (os.cpu_count() or 2) // 2))
+          with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+              futures = [pool.submit(subprocess.run, ["cmake", "--build", directory, "--target", "rateguard_strict_services_independent_tests", "--parallel", str(jobs)], check=True)
+                         for directory in ("build", "build-witness-sanitized")]
+              for future in futures:
+                  future.result()
+          PY
+          ctest --test-dir build --output-on-failure --no-tests=error --output-log build/strict-rpc-early.log -R '^rateguard\.strict_services_independent$'
           ctest --test-dir build-witness-sanitized --output-on-failure --no-tests=error --output-log build-witness-sanitized/strict-rpc-tests.log -R '^rateguard\.strict_services_independent$'
           cmake --build build-witness-sanitized --target rateguard_journal_writer_tests rateguard_witness_state_tests rateguard_witness_independent_tests rateguard_witness_state_independent_tests rateguard_authority_engine_tests rateguard_strict_witness_independent_tests rateguard_witness_ipc_independent_tests rateguard_witness_ipc_linux_independent_tests --parallel 2
           ctest --test-dir build-witness-sanitized --output-on-failure --no-tests=error --output-log build-witness-sanitized/witness-tests.log -R '^rateguard\.(witness_(journal|state|independent|state_independent|ipc_independent|ipc_linux_independent)|authority_engine|strict_witness_independent)$'
@@ -245,6 +254,7 @@ jobs:
             build/docker-time-preflight.json
             build/docker-controller-preflight.json
             build/b3-session-qualification.json
+            build/strict-rpc-early.log
             build/Testing/Temporary/LastTest.log
             build-clean/Testing/Temporary/LastTest.log
             build-witness-sanitized/strict-rpc-tests.log
