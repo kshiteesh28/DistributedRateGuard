@@ -136,6 +136,12 @@ class PinnedPeerRpcClient final {
   ValidateBeforeForward(
       const Invoked<rateguard::v1::AdmissionDecision>& invocation) const noexcept;
 
+  // Revalidates the exact client/root/server certificate proof after either
+  // adapter or authority RPC invocation. This is not an ALLOW or commit proof.
+  [[nodiscard]] std::variant<ClientCallGuardPassed, ClientCallGuardFailure>
+  ValidateAfterCall(
+      const Invoked<rateguard::v1::AdmissionDecision>& invocation) const noexcept;
+
  private:
   struct Impl;
   explicit PinnedPeerRpcClient(std::unique_ptr<Impl> impl) noexcept;
@@ -146,3 +152,4 @@ class PinnedPeerRpcClient final {
 };
 
 }  // namespace rateguard::security
+

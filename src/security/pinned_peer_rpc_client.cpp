@@ -418,4 +418,16 @@ PinnedPeerRpcClient::ValidateBeforeForward(
   return impl_->guard.ValidateBeforeForward(invocation.payload_->proof);
 }
 
+
+std::variant<ClientCallGuardPassed, ClientCallGuardFailure>
+PinnedPeerRpcClient::ValidateAfterCall(
+    const Invoked<rateguard::v1::AdmissionDecision>& invocation) const noexcept {
+  if (!impl_) {
+    return ClientCallGuardFailure{ClientGuardFailureReason::ForeignPreparedCall,
+                                  ClientGuardDisposition::CredentialInvalid};
+  }
+  return impl_->guard.ValidateBeforeForward(invocation.payload_->proof);
+}
+
 }  // namespace rateguard::security
+
