@@ -963,3 +963,31 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_libraries(rateguard_witness_ipc_linux_independent_tests PRIVATE rateguard_clock)
 endif()
 
+# RG-008-B: real authenticated strict gRPC facades, reusing the pinned stack.
+option(RATEGUARD_SANITIZE_RPC "Instrument strict gRPC service/client integration" OFF)
+add_library(rateguard_strict_rpc
+  src/rpc/strict_rpc_common.cpp
+  src/authority/authority_service.cpp
+  src/admission/grpc_authority_client.cpp
+  src/admission/admission_service.cpp)
+target_link_libraries(rateguard_strict_rpc PUBLIC rateguard_authority_engine
+  rateguard_authorization rateguard_pinned_peer_rpc_client rateguard_epoch_gate)
+target_compile_options(rateguard_strict_rpc PRIVATE -Wall -Wextra -Werror -pedantic)
+if(RATEGUARD_SANITIZE_RPC)
+  target_compile_options(rateguard_strict_rpc PUBLIC
+    -fsanitize=address,undefined -fno-omit-frame-pointer)
+  target_link_options(rateguard_strict_rpc PUBLIC -fsanitize=address,undefined)
+endif()
+add_executable(rateguard_strict_services_independent_tests
+  tests/rpc/strict_services_independent_test.cpp tests/security/ephemeral_pki.cpp)
+target_include_directories(rateguard_strict_services_independent_tests PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/security")
+target_link_libraries(rateguard_strict_services_independent_tests PRIVATE
+  rateguard_strict_rpc rateguard_witness_state rateguard_bootstrap_store)
+target_compile_options(rateguard_strict_services_independent_tests PRIVATE
+  -Wall -Wextra -Werror -pedantic)
+add_test(NAME rateguard.strict_services_independent
+  COMMAND rateguard_strict_services_independent_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/policy_v1.json")
+set_tests_properties(rateguard.strict_services_independent PROPERTIES TIMEOUT 90)
+

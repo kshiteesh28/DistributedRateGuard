@@ -58,17 +58,29 @@ jobs:
           -DRATEGUARD_FETCH_GRPC=OFF
           -DRATEGUARD_REQUIRE_PRODUCT_CONTRACTS=ON
 
-      - name: Check strict witness and journal under sanitizers
+      - name: Check strict RPC, witness and journal under sanitizers
         env:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
-          cmake -S . -B build-witness-sanitized -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DRATEGUARD_FETCH_GRPC=OFF -DRATEGUARD_REQUIRE_PRODUCT_CONTRACTS=ON -DRATEGUARD_SANITIZE_WITNESS=ON
+          cmake -S . -B build-witness-sanitized -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DRATEGUARD_FETCH_GRPC=OFF -DRATEGUARD_REQUIRE_PRODUCT_CONTRACTS=ON -DRATEGUARD_SANITIZE_WITNESS=ON -DRATEGUARD_SANITIZE_RPC=ON -DRATEGUARD_SANITIZE_SECURITY=ON
+          cmake --build build-witness-sanitized --target rateguard_strict_services_independent_tests --parallel 2
+          ctest --test-dir build-witness-sanitized --output-on-failure --no-tests=error --output-log build-witness-sanitized/strict-rpc-tests.log -R '^rateguard\.strict_services_independent$'
           cmake --build build-witness-sanitized --target rateguard_journal_writer_tests rateguard_witness_state_tests rateguard_witness_independent_tests rateguard_witness_state_independent_tests rateguard_authority_engine_tests rateguard_strict_witness_independent_tests rateguard_witness_ipc_independent_tests rateguard_witness_ipc_linux_independent_tests --parallel 2
-          ctest --test-dir build-witness-sanitized --output-on-failure --no-tests=error -R '^rateguard\.(witness_(journal|state|independent|state_independent|ipc_independent|ipc_linux_independent)|authority_engine|strict_witness_independent)$'
+          ctest --test-dir build-witness-sanitized --output-on-failure --no-tests=error --output-log build-witness-sanitized/witness-tests.log -R '^rateguard\.(witness_(journal|state|independent|state_independent|ipc_independent|ipc_linux_independent)|authority_engine|strict_witness_independent)$'
 
-      - name: Build code-generation smoke and available product contracts
-        run: cmake --build build --parallel 2
+      - name: Build two independent clean directories concurrently
+        run: |
+          cmake -S . -B build-clean -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DRATEGUARD_FETCH_GRPC=OFF -DRATEGUARD_REQUIRE_PRODUCT_CONTRACTS=ON
+          python3 - <<'PY'
+          import concurrent.futures, os, subprocess
+          jobs = max(1, min(2, (os.cpu_count() or 2) // 2))
+          with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+              futures = [pool.submit(subprocess.run, ["cmake", "--build", directory, "--parallel", str(jobs)], check=True)
+                         for directory in ("build", "build-clean")]
+              for future in futures:
+                  future.result()
+          PY
 
       - name: Observe constrained Docker time capabilities (not service deployment)
         run: |
@@ -95,8 +107,6 @@ jobs:
 
       - name: Reproduce contracts from a second clean build directory
         run: |
-          cmake -S . -B build-clean -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DRATEGUARD_FETCH_GRPC=OFF -DRATEGUARD_REQUIRE_PRODUCT_CONTRACTS=ON
-          cmake --build build-clean --parallel 2
           ctest --test-dir build-clean --output-on-failure
           python3 - <<'PY'
           import hashlib, pathlib
@@ -187,9 +197,8 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
-          cmake -S . -B build-security-sanitized -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DRATEGUARD_FETCH_GRPC=OFF -DRATEGUARD_REQUIRE_PRODUCT_CONTRACTS=ON -DRATEGUARD_SANITIZE_SECURITY=ON
-          cmake --build build-security-sanitized --parallel 2 --target rateguard_tls_compatibility_tests rateguard_trusted_wall_clock_tests rateguard_trusted_wall_clock_independent_tests rateguard_certificate_registry_tests rateguard_certificate_registry_profile_tests rateguard_certificate_registry_independent_tests rateguard_peer_authenticator_tests rateguard_authorization_tests rateguard_peer_authorization_rpc_tests rateguard_client_call_guard_tests rateguard_pinned_client_contract_tests rateguard_pinned_client_rpc_tests
-          ctest --test-dir build-security-sanitized --output-on-failure -R '^rateguard[.](mtls_compatibility|trusted_wall_clock|trusted_wall_clock_independent|certificate_registry|certificate_registry_profile|certificate_registry_independent|peer_authenticator|authorization|peer_authorization_rpc|client_call_guard|pinned_client_contract|pinned_client_rpc)$'
+          cmake --build build-witness-sanitized --parallel 2 --target rateguard_tls_compatibility_tests rateguard_trusted_wall_clock_tests rateguard_trusted_wall_clock_independent_tests rateguard_certificate_registry_tests rateguard_certificate_registry_profile_tests rateguard_certificate_registry_independent_tests rateguard_peer_authenticator_tests rateguard_authorization_tests rateguard_peer_authorization_rpc_tests rateguard_client_call_guard_tests rateguard_pinned_client_contract_tests rateguard_pinned_client_rpc_tests
+          ctest --test-dir build-witness-sanitized --output-on-failure --no-tests=error --output-log build-witness-sanitized/security-tests.log -R '^rateguard[.](mtls_compatibility|trusted_wall_clock|trusted_wall_clock_independent|certificate_registry|certificate_registry_profile|certificate_registry_independent|peer_authenticator|authorization|peer_authorization_rpc|client_call_guard|pinned_client_contract|pinned_client_rpc)$'
 
       - name: Observe pinned SDK TLS session qualification (production cache disabled)
         run: |
@@ -238,7 +247,9 @@ jobs:
             build/b3-session-qualification.json
             build/Testing/Temporary/LastTest.log
             build-clean/Testing/Temporary/LastTest.log
-            build-witness-sanitized/Testing/Temporary/LastTest.log
+            build-witness-sanitized/strict-rpc-tests.log
+            build-witness-sanitized/witness-tests.log
+            build-witness-sanitized/security-tests.log
             build-docker-transport-sanitized/Testing/Temporary/LastTest.log
             build-strict-oracle-sanitized/Testing/Temporary/LastTest.log
             build-bootstrap-sanitized/Testing/Temporary/LastTest.log
@@ -247,7 +258,6 @@ jobs:
             build-supervisor-sanitized/Testing/Temporary/LastTest.log
             build-history-sanitized/Testing/Temporary/LastTest.log
             build-clock-sanitized/Testing/Temporary/LastTest.log
-            build-security-sanitized/Testing/Temporary/LastTest.log
           if-no-files-found: error
           retention-days: 30
 
