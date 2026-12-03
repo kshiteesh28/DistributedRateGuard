@@ -240,11 +240,11 @@ class DirectWitness final : public rateguard::authority::IStateWitness {
     else query.state = rateguard::authority::WitnessQueryState::Unknown;
     if (result.ack) {
       const auto& ack = *result.ack;
-      const auto& identity = ack->identity();
+      const auto& identity = ack.identity();
       query.receipt.emplace(rateguard::authority::WitnessReceipt{
           identity.binding, identity.tenant_id, identity.version,
           identity.request_fingerprint, identity.payload_hash,
-          ack->journal_index(), ack->record_hash()});
+          ack.journal_index(), ack.record_hash()});
     }
     return query;
   }
@@ -290,7 +290,7 @@ class DirectWitness final : public rateguard::authority::IStateWitness {
   }
  private:
   w::WitnessStateMachine& state_;
-  std::mutex mutex_;
+  mutable std::mutex mutex_;
   std::map<std::uint64_t, w::Reservation> reservations_;
   std::uint64_t next_token_{1};
   std::function<void()> after_validate_;
@@ -352,8 +352,8 @@ struct RpcFixture final {
   std::unique_ptr<w::WitnessStateMachine> witness_state;
   std::unique_ptr<DirectWitness> witness_port;
   std::unique_ptr<rateguard::events::EventRecorder> recorder;
-  rateguard::events::EventRecorder::ProducerHandle authority_producer;
-  rateguard::events::EventRecorder::ProducerHandle replica_producer;
+  std::optional<rateguard::events::EventRecorder::ProducerHandle> authority_producer;
+  std::optional<rateguard::events::EventRecorder::ProducerHandle> replica_producer;
   std::shared_ptr<rateguard::supervisor::EpochGate> gate;
   std::unique_ptr<rateguard::authority::AuthorityEngine> engine;
   rateguard::supervisor::OperationId drain_id{Fill<16>(0x55)};
@@ -543,13 +543,13 @@ struct RpcFixture final {
             authority_producer_result) ||
         !std::holds_alternative<rateguard::events::EventRecorder::ProducerHandle>(
             replica_producer_result)) return;
-    authority_producer = std::get<rateguard::events::EventRecorder::ProducerHandle>(
-        std::move(authority_producer_result));
-    replica_producer = std::get<rateguard::events::EventRecorder::ProducerHandle>(
-        std::move(replica_producer_result));
+    authority_producer.emplace(std::get<rateguard::events::EventRecorder::ProducerHandle>(
+        std::move(authority_producer_result)));
+    replica_producer.emplace(std::get<rateguard::events::EventRecorder::ProducerHandle>(
+        std::move(replica_producer_result)));
     auto engine_result = rateguard::authority::AuthorityEngine::Create(
         policy, seed->header(), clock_identity, mono_clock, *witness_port,
-        *gate, drain_id, std::move(authority_producer));
+        *gate, drain_id, std::move(*authority_producer));
     CHECK(std::holds_alternative<std::unique_ptr<rateguard::authority::AuthorityEngine>>(
         engine_result));
     if (!std::holds_alternative<std::unique_ptr<rateguard::authority::AuthorityEngine>>(
@@ -568,6 +568,11 @@ struct RpcFixture final {
     if (!parent.empty()) std::filesystem::remove_all(parent);
   }
 };
+
+rg::CheckAdmissionRequest StrictRequest(const RpcFixture& fixture,
+                                         std::string tenant = "zeta",
+                                         std::string operation = "list",
+                                         unsigned char attempt_byte = 0xA5);
 
 grpc::Status RawAuthorityCallAs(RpcFixture& fixture, int port,
                                 const sec::test::EphemeralIdentity& client_identity,
@@ -661,7 +666,7 @@ struct AdmissionNode final {
         rateguard::admission::GrpcAuthorityClient>(client_result)));
     auto service_result = rateguard::admission::AdmissionService::Create(
         fixture.registry, fixture.wall_clock, *authority_client,
-        fixture.mono_clock, *fixture.gate, std::move(fixture.replica_producer));
+        fixture.mono_clock, *fixture.gate, std::move(*fixture.replica_producer));
     const auto* service_value = std::get_if<
         std::unique_ptr<rateguard::admission::AdmissionService>>(&service_result);
     CHECK(service_value != nullptr);
@@ -809,9 +814,9 @@ void TestAdapterAdmissionEndToEnd(const std::string& policy_path) {
 }
 
 rg::CheckAdmissionRequest StrictRequest(const RpcFixture& fixture,
-                                         std::string tenant = "zeta",
-                                         std::string operation = "list",
-                                         unsigned char attempt_byte = 0xA5) {
+                                         std::string tenant,
+                                         std::string operation,
+                                         unsigned char attempt_byte) {
   rg::CheckAdmissionRequest request;
   request.set_tenant_id(std::move(tenant));
   request.set_operation_id(std::move(operation));
