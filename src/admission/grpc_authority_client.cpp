@@ -245,6 +245,15 @@ AuthorityClientResult GrpcAuthorityClient::Check(
   }
 }
 
+std::variant<security::ClientCallGuardPassed, security::ClientCallGuardFailure>
+GrpcAuthorityClient::PrepareConnection(
+    std::chrono::system_clock::time_point deadline) const noexcept {
+  if (!impl_) return security::ClientCallGuardFailure{
+      security::ClientGuardFailureReason::DependencyFailure,
+      security::ClientGuardDisposition::ApplicationUnavailable};
+  return impl_->client.PrepareConnection(deadline);
+}
+
 const std::shared_ptr<const security::CertificateRegistry>&
 GrpcAuthorityClient::registry() const noexcept {
   static const std::shared_ptr<const security::CertificateRegistry> empty;

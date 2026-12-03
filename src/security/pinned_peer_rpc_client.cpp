@@ -312,6 +312,27 @@ PinnedPeerRpcClient::Create(PinnedPeerClientConfig config,
   }
 }
 
+std::variant<ClientCallGuardPassed, ClientCallGuardFailure>
+PinnedPeerRpcClient::PrepareConnection(
+    std::chrono::system_clock::time_point deadline) const noexcept {
+  const auto unavailable = [] {
+    return ClientCallGuardFailure{ClientGuardFailureReason::DependencyFailure,
+                                  ClientGuardDisposition::ApplicationUnavailable};
+  };
+  try {
+    if (!impl_ || deadline == std::chrono::system_clock::time_point::max() ||
+        deadline <= std::chrono::system_clock::now()) return unavailable();
+    auto before = impl_->guard.ValidateBeforeCall();
+    const auto* proof = std::get_if<PreparedClientCall>(&before);
+    if (proof == nullptr) return std::get<ClientCallGuardFailure>(before);
+    if (!impl_->channel->WaitForConnected(deadline)) return unavailable();
+    if (std::chrono::system_clock::now() >= deadline) return unavailable();
+    return impl_->guard.ValidateBeforeForward(*proof);
+  } catch (...) {
+    return unavailable();
+  }
+}
+
 template <class Response, class RpcCall>
 PinnedClientCallResult<Response> PinnedPeerRpcClient::InvokeOnce(
     std::chrono::system_clock::time_point deadline, RpcCall&& rpc_call) noexcept {

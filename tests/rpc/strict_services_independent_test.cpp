@@ -664,6 +664,9 @@ struct AdmissionNode final {
     if (client_value == nullptr) return;
     authority_client.emplace(std::move(std::get<
         rateguard::admission::GrpcAuthorityClient>(client_result)));
+    const auto connected = authority_client->PrepareConnection(
+        std::chrono::system_clock::now() + std::chrono::seconds(5));
+    CHECK(std::holds_alternative<sec::ClientCallGuardPassed>(connected));
     auto service_result = rateguard::admission::AdmissionService::Create(
         fixture.registry, fixture.wall_clock, *authority_client,
         fixture.mono_clock, *fixture.gate, std::move(*fixture.replica_producer));
@@ -713,6 +716,8 @@ void TestAdapterAdmissionEndToEnd(const std::string& policy_path) {
   auto* adapter = std::get_if<sec::PinnedPeerRpcClient>(&adapter_result);
   CHECK(adapter != nullptr);
   if (adapter == nullptr) return;
+  CHECK(std::holds_alternative<sec::ClientCallGuardPassed>(adapter->PrepareConnection(
+      std::chrono::system_clock::now() + std::chrono::seconds(5))));
 
   auto request = StrictRequest(fixture);
   for (unsigned i = 0; i < 3; ++i) {
@@ -850,6 +855,10 @@ void TestActualReplicaMtlSCallsAuthorityEngine(const std::string& policy_path) {
   auto* client = std::get_if<sec::PinnedPeerRpcClient>(&client_storage);
   CHECK(client != nullptr);
   if (client == nullptr) return;
+  CHECK(std::holds_alternative<sec::ClientCallGuardPassed>(client->PrepareConnection(
+      std::chrono::system_clock::now() + std::chrono::seconds(5))));
+  CHECK(fixture.witness_port->validate_calls() == 0 &&
+        fixture.witness_port->commit_calls() == 0);
 
   auto request = StrictRequest(fixture);
   for (unsigned i = 0; i < 3; ++i) {
@@ -990,6 +999,10 @@ void TestPeerExpiryAfterWitnessValidateAbortsBeforeDebit(const std::string& poli
   auto* client = std::get_if<sec::PinnedPeerRpcClient>(&client_storage);
   CHECK(client != nullptr);
   if (client == nullptr) return;
+  CHECK(std::holds_alternative<sec::ClientCallGuardPassed>(client->PrepareConnection(
+      std::chrono::system_clock::now() + std::chrono::seconds(5))));
+  CHECK(fixture.witness_port->validate_calls() == 0 &&
+        fixture.witness_port->commit_calls() == 0);
 
   const auto* replica_record = fixture.registry->Find(fixture.replica->registered.uri);
   CHECK(replica_record != nullptr);
@@ -1023,6 +1036,10 @@ void TestCommitDeadlineAfterWitnessValidateAborts(const std::string& policy_path
   auto* client = std::get_if<sec::PinnedPeerRpcClient>(&client_storage);
   CHECK(client != nullptr);
   if (client == nullptr) return;
+  CHECK(std::holds_alternative<sec::ClientCallGuardPassed>(client->PrepareConnection(
+      std::chrono::system_clock::now() + std::chrono::seconds(5))));
+  CHECK(fixture.witness_port->validate_calls() == 0 &&
+        fixture.witness_port->commit_calls() == 0);
   fixture.witness_port->SetAfterValidate([&fixture] {
     fixture.mono_clock.now.store(std::numeric_limits<std::uint64_t>::max(),
                                  std::memory_order_release);

@@ -39,6 +39,10 @@ class GrpcAuthorityClient final : public IAuthorityClient {
       std::chrono::system_clock::time_point transport_deadline,
       const std::atomic_bool& cancelled) noexcept override;
 
+  // Transport preparation only; it never requests or spends quota.
+  [[nodiscard]] std::variant<security::ClientCallGuardPassed, security::ClientCallGuardFailure>
+  PrepareConnection(std::chrono::system_clock::time_point deadline) const noexcept;
+
   [[nodiscard]] const std::shared_ptr<const security::CertificateRegistry>& registry() const noexcept override;
   [[nodiscard]] const std::string& local_uri() const noexcept override;
   [[nodiscard]] const std::string& authority_uri() const noexcept override;
