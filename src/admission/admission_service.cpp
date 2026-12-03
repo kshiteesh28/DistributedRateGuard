@@ -384,7 +384,8 @@ grpc::Status AdmissionService::CheckAdmission(
 
   events::Outcome event_outcome = EventOutcome(result);
   grpc::Status final_status = grpc::Status::OK;
-  std::optional<std::uint64_t> retry_delay;
+  std::uint64_t retry_delay_value = 0;
+  bool retry_delay_present = false;
   rateguard::v1::DecisionOutcome wire_outcome = rateguard::v1::DECISION_OUTCOME_UNAVAILABLE;
 
   if (const auto* service_error = std::get_if<ServiceError>(&result)) {
@@ -403,7 +404,10 @@ grpc::Status AdmissionService::CheckAdmission(
       event_outcome = events::Outcome::Error;
     } else {
       wire_outcome = static_cast<rateguard::v1::DecisionOutcome>(decision.outcome());
-      retry_delay = decision.retry_delay_ns();
+      if (decision.retry_delay_ns()) {
+        retry_delay_value = *decision.retry_delay_ns();
+        retry_delay_present = true;
+      }
     }
   }
 
@@ -418,7 +422,7 @@ grpc::Status AdmissionService::CheckAdmission(
       event_outcome = events::Outcome::Error;
     } else if (impl_->gate.phase() != supervisor::EpochPhase::Active) {
       wire_outcome = rateguard::v1::DECISION_OUTCOME_UNAVAILABLE;
-      retry_delay.reset();
+      retry_delay_present = false;
       event_outcome = events::Outcome::Unavailable;
     } else {
       const auto latest_auth = context->auth_context();
@@ -432,7 +436,7 @@ grpc::Status AdmissionService::CheckAdmission(
           const auto app = rpc::ApplicationDecisionOutcome(error);
           if (app) {
             wire_outcome = *app;
-            retry_delay.reset();
+            retry_delay_present = false;
             event_outcome = *app == rateguard::v1::DECISION_OUTCOME_OVERLOADED
                 ? events::Outcome::Overloaded : events::Outcome::Unavailable;
           } else {
@@ -449,7 +453,7 @@ grpc::Status AdmissionService::CheckAdmission(
             const auto app = rpc::ApplicationDecisionOutcome(error);
             if (app) {
               wire_outcome = *app;
-              retry_delay.reset();
+              retry_delay_present = false;
               event_outcome = *app == rateguard::v1::DECISION_OUTCOME_OVERLOADED
                   ? events::Outcome::Overloaded : events::Outcome::Unavailable;
             } else {
@@ -471,13 +475,13 @@ grpc::Status AdmissionService::CheckAdmission(
     impl_->event_history_incomplete.store(true, std::memory_order_release);
     if (final_status.ok()) {
       wire_outcome = rateguard::v1::DECISION_OUTCOME_UNAVAILABLE;
-      retry_delay.reset();
+      retry_delay_present = false;
     }
   }
   if (!final_status.ok()) return final_status;
   response->set_outcome(wire_outcome);
-  if (retry_delay && wire_outcome == rateguard::v1::DECISION_OUTCOME_LIMITED)
-    response->set_retry_delay_ns(*retry_delay);
+  if (retry_delay_present && wire_outcome == rateguard::v1::DECISION_OUTCOME_LIMITED)
+    response->set_retry_delay_ns(retry_delay_value);
   else
     response->clear_retry_delay_ns();
   return grpc::Status::OK;
