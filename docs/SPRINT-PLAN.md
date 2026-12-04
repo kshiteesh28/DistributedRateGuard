@@ -1,10 +1,14 @@
 # Agile Sprint Plan — DistributedRateGuard
 
-**Date:** 2026-12-01  
+**Date:** 2026-12-04  
 **Status:** RG-001 component verified; Sprint 0 deployment gate open. RG-002 component verified; RG-003-A and RG-004-A/B1/B2/B3 implementation inputs verified; full integration pending. Product Owner authorized development and testing on 2026-11-12.  
-**Source contracts:** PRD 8 / SRD 5 from `main`; HLD 5 / LLD 15 startup, artifact-layout, diagnostic-recovery, bounded transport/control and strict-oracle clarification and current implementation tracking on `feature/distributed-rateguard`; LLD 13 §23 records verified inventory-diagnostic scope. See [PRD](PRD.md), [SRD](SRD.md), [HLD](HLD.md), [LLD](LLD.md), [stories](STORIES.md), and [JSON context blocks](context-blocks.json). Final promotion to `main` remains PR #13.
+**Source contracts:** PRD 8 / SRD 5 from `main`; HLD 5 / LLD 16 startup, artifact-layout, diagnostic-recovery, bounded transport/control and strict-oracle clarification and current implementation tracking on `feature/distributed-rateguard`; LLD 13 §23 records verified inventory-diagnostic scope. See [PRD](PRD.md), [SRD](SRD.md), [HLD](HLD.md), [LLD](LLD.md), [stories](STORIES.md), and [JSON context blocks](context-blocks.json). Final promotion to `main` remains PR #13.
 
-## Current delivery checkpoint — 2026-12-01
+## Current delivery checkpoint — 2026-12-04 UTC
+
+PR28 supplies actual authenticated authority/admission RPC integration. [Exact-source evidence](evidence/RG-008-B.md), [contract](contracts/strict-rpc-v1.md) and [per-agent log](SCRUM-WORK-LOG.md) record qualification and remaining scope. The team preserved all existing tests while checking new normal/sanitized targets early, compiling clean directories concurrently and reusing instrumented security objects. The requested70% reduction was not verified or claimed; failed fixture/build/cold-start rounds remain disclosed.
+
+## Historical delivery checkpoint — 2026-12-01
 
 PR27 adds the strict internal AuthorityEngine and authenticated supervisor-owned Linux witness IPC, including precommit journal reservations, real gate/event dependencies, lost-response handling and native process-identity tests. [Evidence and remaining scope](evidence/RG-008-A.md), [class design](LLD.md#25-strict-authority-core-and-local-witness-ipc--revision-15), and [per-agent work](SCRUM-WORK-LOG.md) record the exact-source qualification status. The full RG007/RG008 stories remain open until external authenticated services, process lifecycle composition and runtime evidence joins pass. Minute estimates below remain planning estimates, not measured agent execution times or release results.
 
@@ -101,7 +105,7 @@ RG-002 policy/arithmetic is implemented on a stacked branch in [PR #6](https://g
 
 The [per-agent scrum work log](SCRUM-WORK-LOG.md) records handoffs, findings, failures, corrections and exact evidence. Earlier agent-minute estimates remain estimates; actual historical effort was not recorded. No release completion or main merge is claimed.
 
-**Latest strict witness increment:** [PR26](https://github.com/kshiteesh28/DistributedRateGuard/pull/26) passed [run 46562581500](evidence/RG-007-A.md):84 CTest groups twice,37 Python tests,12 matching generated files,58 sanitizer groups and one detected compiled unsafe control. The selected [witness/journal v1 contract](contracts/witness-journal-v1.md) resolves initialization-time and journal-path decisions. Four real-code test suites cover protocol, writer, state and independent integration; recovery diagnostics keep their existing64MiB budget. Full RG007, authenticated transport, authority/admission/adapter integration and release gates remain open. Main promotion is still PR13.
+**Historical strict witness increment:** [PR26](https://github.com/kshiteesh28/DistributedRateGuard/pull/26) passed [run 46562581500](evidence/RG-007-A.md):84 CTest groups twice,37 Python tests,12 matching generated files,58 sanitizer groups and one detected compiled unsafe control. The selected [witness/journal v1 contract](contracts/witness-journal-v1.md) resolves initialization-time and journal-path decisions. Four real-code test suites cover protocol, writer, state and independent integration; recovery diagnostics keep their existing64MiB budget. Full RG007, authenticated transport, authority/admission/adapter integration and release gates remain open. Main promotion is still PR13.
 
 ## Named dependency contracts
 

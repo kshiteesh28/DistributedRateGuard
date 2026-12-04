@@ -445,6 +445,47 @@ void TestInvalidSelectorIsNotCommitted() {
   CHECK(!fixture.engine->draining());
 }
 
+class RevokeAfterValidation final : public ICommitEligibility {
+ public:
+  explicit RevokeAfterValidation(DirectWitness& witness) : witness_(witness) {}
+  std::optional<ServiceError> Check() noexcept override {
+    ++calls;
+    if (witness_.validate_calls() != 0)
+      return ServiceError{contract::ErrorCategory::Authentication,
+                          contract::ErrorCode::Unauthenticated,
+                          contract::RetryDisposition::Never,
+                          contract::Commitment::NotCommitted};
+    return std::nullopt;
+  }
+  int calls{};
+ private:
+  DirectWitness& witness_;
+};
+
+void TestEligibilityRevokedAfterWitnessValidationNeverDebits() {
+  Fixture fixture;
+  if (!fixture.engine) return;
+  RevokeAfterValidation eligibility(*fixture.witness_port);
+  std::atomic_bool cancelled{false};
+  auto result = fixture.engine->CheckTrusted(Request("tenant-a", "read", 15),
+      platform::MonoNanos{10'000'000}, cancelled, &eligibility);
+  CHECK(std::holds_alternative<ServiceError>(result));
+  if (const auto* error = std::get_if<ServiceError>(&result)) {
+    CHECK(error->code == contract::ErrorCode::Unauthenticated);
+    CHECK(error->commitment == contract::Commitment::NotCommitted);
+  }
+  CHECK(eligibility.calls >= 1);
+  CHECK(fixture.witness_port->validate_calls() == 1);
+  CHECK(fixture.witness_port->abort_calls() == 1);
+  CHECK(fixture.witness_port->commit_calls() == 0);
+  const auto image = fixture.witness_state->ExpectedImage("tenant-a");
+  CHECK(std::holds_alternative<w::BucketImage>(image));
+  if (const auto* value = std::get_if<w::BucketImage>(&image)) {
+    CHECK(value->version == 0);
+    CHECK(value->balance_subunits == 2'000'000'000ULL);
+  }
+}
+
 void TestWitnessDrainingRejectionDoesNotRetryOrCommit() {
   Fixture fixture;
   if (!fixture.engine) return;
@@ -567,6 +608,7 @@ int main() {
   TestStrictAllowLimitedRefillAndEvents();
   TestInvalidSelectorIsNotCommitted();
   TestWitnessDrainingRejectionDoesNotRetryOrCommit();
+  TestEligibilityRevokedAfterWitnessValidationNeverDebits();
   TestLostDurableAckReconcilesWithoutResuming();
   TestUnresolvedCommitSealsHistoryIncomplete();
   TestEventCapacityFailsClosedBeforeDebit();

@@ -117,6 +117,12 @@ class PinnedPeerRpcClient final {
          std::shared_ptr<const CertificateRegistry> registry,
          ITrustedWallClock& trusted_clock) noexcept;
 
+  // Explicit non-charging transport setup. Uses the unchanged URI/pin verifier
+  // and rechecks credentials after connection; it is not epoch readiness or
+  // admission permission. No application RPC or retry is issued.
+  [[nodiscard]] std::variant<ClientCallGuardPassed, ClientCallGuardFailure>
+  PrepareConnection(std::chrono::system_clock::time_point deadline) const noexcept;
+
   [[nodiscard]] PinnedClientCallResult<rateguard::v1::AdmissionDecision>
   CheckAdmission(const rateguard::v1::CheckAdmissionRequest& request,
                  std::chrono::system_clock::time_point deadline) noexcept;
@@ -136,6 +142,12 @@ class PinnedPeerRpcClient final {
   ValidateBeforeForward(
       const Invoked<rateguard::v1::AdmissionDecision>& invocation) const noexcept;
 
+  // Revalidates the exact client/root/server certificate proof after either
+  // adapter or authority RPC invocation. This is not an ALLOW or commit proof.
+  [[nodiscard]] std::variant<ClientCallGuardPassed, ClientCallGuardFailure>
+  ValidateAfterCall(
+      const Invoked<rateguard::v1::AdmissionDecision>& invocation) const noexcept;
+
  private:
   struct Impl;
   explicit PinnedPeerRpcClient(std::unique_ptr<Impl> impl) noexcept;
@@ -146,3 +158,4 @@ class PinnedPeerRpcClient final {
 };
 
 }  // namespace rateguard::security
+

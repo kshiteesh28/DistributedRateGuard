@@ -1,0 +1,90 @@
+{
+  "schema_version": 1,
+  "component": "RG-008-B",
+  "status": "component_verified_independent_acceptance_passed",
+  "pull_request": 28,
+  "branch": "feature/RG-008-authenticated-strict-rpc",
+  "tested_source": "234fff8a344d60b20cf792eee7b7929696fe04e2",
+  "tested_base": "460646d4edc531b1b76e18223c8dc7fdce193eb8",
+  "tested_merge": "08b88cfd1d4a64cf8e12c35b549e4477ee0b5c86",
+  "tested_merge_parents": [
+    "460646d4edc531b1b76e18223c8dc7fdce193eb8",
+    "234fff8a344d60b20cf792eee7b7929696fe04e2"
+  ],
+  "run": 47128305393,
+  "job": 144330711692,
+  "artifact": {
+    "id": 15733754650,
+    "digest": "sha256:f11795cbd74aa26662b92bd09a00683bc7e1c7a4a36f463bdddff1641eb62376",
+    "name": "rg001-build-manifest-47128305393-1"
+  },
+  "observed": {
+    "normal_ctest_groups_each": 89,
+    "clean_builds": 2,
+    "early_normal_rpc_groups": 1,
+    "python_tests": 37,
+    "matching_generated_files": 12,
+    "sanitizer_groups": 63,
+    "sanitizer_distribution": [
+      1,
+      8,
+      13,
+      3,
+      8,
+      3,
+      2,
+      2,
+      3,
+      8,
+      12
+    ]
+  },
+  "source_hash_check": {
+    "source": "234fff8a344d60b20cf792eee7b7929696fe04e2",
+    "checked": 17,
+    "mismatches": []
+  },
+  "independent_qa": {
+    "disposition": "Component integration accepted",
+    "scope": "Tester independently confirmed completed successful workflow metadata; Master decoded full logs/counts and checked source/artifact provenance."
+  },
+  "excluded_runs": [
+    {
+      "run": 47123292066,
+      "source": "13f29e616dc6ba3cca1b223e8c58067dce5f67ae",
+      "reason": "Independent fixture compile errors: ACK access, move-only producer lifetime, declaration order, const mutex."
+    },
+    {
+      "run": 47124114317,
+      "source": "1a9f1607cafb0b8f2d8e0baee3291f4ebf964b57",
+      "reason": "UBSan detected fixture clock provenance read before MonoClock construction."
+    },
+    {
+      "run": 47124849216,
+      "source": "3a370c32a79e6cc698da91614bdbc80697e7d8fb",
+      "reason": "Cold first quota reply failed its ALLOW assertion; added failure-only numeric diagnostics."
+    },
+    {
+      "run": 47125923476,
+      "source": "5e17dd5f6b78586d605abe7751b32764c647afe7",
+      "reason": "RPC sanitizers passed; ordinary builds stopped on GCC optional retry maybe-uninitialized diagnostic."
+    },
+    {
+      "run": 47127231002,
+      "source": "ff26c0784c7391fdd11bcd0291d677ca342d1adb",
+      "reason": "Diagnostics confirmed cold first call DEADLINE_EXCEEDED(4) after a valid debit; introduced explicit guarded, non-charging connection preparation."
+    }
+  ],
+  "efficiency": {
+    "requested_reduction_percent": 70,
+    "achievement": "not_verified_or_claimed",
+    "changes": [
+      "one focused scope and disjoint files",
+      "targeted normal/sanitizer RPC builds first",
+      "two independent clean directories compile concurrently",
+      "reuse instrumented security objects; preserve separate test logs",
+      "no existing test selectors, warnings or leak checks removed"
+    ]
+  },
+  "scope": "Actual authenticated RPC service/client components with real quota engine/state/journal; no backend forwarding, composed process fencing, full runtime provenance, numerical release acceptance or credits."
+}
