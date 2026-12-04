@@ -86,5 +86,22 @@
       "no existing test selectors, warnings or leak checks removed"
     ]
   },
-  "scope": "Actual authenticated RPC service/client components with real quota engine/state/journal; no backend forwarding, composed process fencing, full runtime provenance, numerical release acceptance or credits."
+  "scope": "Actual authenticated RPC service/client components with real quota engine/state/journal; no backend forwarding, composed process fencing, full runtime provenance, numerical release acceptance or credits.",
+  "merge_commit": "ea02a204e8666d712699ef28f76881d5b4d2e214",
+  "pull_request_status": "merged_to_feature",
+  "documentation_checks": {
+    "relative_links": 187,
+    "fenced_blocks": 9,
+    "stories": 14,
+    "dependency_edges": 37,
+    "acceptance_ids": 42,
+    "source_revisions": {
+      "PRD": 8,
+      "SRD": 5,
+      "HLD": 5,
+      "LLD": 16
+    },
+    "errors": [],
+    "readbacks": 9
+  }
 }

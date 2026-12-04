@@ -16,9 +16,9 @@
     "local_checkout_note": "Observed path contains documentation only; no .git metadata, source tree, or build output was present.",
     "implementation_branch": "feature/distributed-rateguard",
     "implementation_base_branch": "main",
-    "latest_component_base": "a99b4ba7e1ffed68ebb6c48abdfe7e5b58cb48cd",
-    "latest_component_source": "40072f6616e8924e088583202531f74efdb6ad07",
-    "latest_component_review_branch": "feature/RG-008-strict-authority-witness-ipc"
+    "latest_component_base": "460646d4edc531b1b76e18223c8dc7fdce193eb8",
+    "latest_component_source": "234fff8a344d60b20cf792eee7b7929696fe04e2",
+    "latest_component_review_branch": "feature/RG-008-authenticated-strict-rpc"
   },
   "document_revisions": {
     "PRD": 8,
@@ -31,7 +31,7 @@
     "implementation": "authenticated_strict_rpc_components_verified_runtime_acceptance_pending",
     "benchmarks": "not_run",
     "model_checking": "not_run",
-    "note": "PR28 source 234fff8a344d60b20cf792eee7b7929696fe04e2 passed run47128305393; actual mTLS service/client components only. Full adapter, process lifecycle/provenance and numerical release acceptance remain open; main/PR13 unmerged."
+    "note": "PR28 merged as ea02a204e8666d712699ef28f76881d5b4d2e214 after exact-source run47128305393 and scoped independent acceptance. Code matches tested source234fff8a344d60b20cf792eee7b7929696fe04e2; later differences are documentation only. Adapter, full runtime and release acceptance remain pending; main/PR13 unmerged."
   },
   "constraints": [
     "Single Docker Linux VM/shared verified CLOCK_MONOTONIC provenance.",
@@ -753,7 +753,24 @@
           "no existing test selectors, warnings or leak checks removed"
         ]
       },
-      "scope": "Actual authenticated RPC service/client components with real quota engine/state/journal; no backend forwarding, composed process fencing, full runtime provenance, numerical release acceptance or credits."
+      "scope": "Actual authenticated RPC service/client components with real quota engine/state/journal; no backend forwarding, composed process fencing, full runtime provenance, numerical release acceptance or credits.",
+      "merge_commit": "ea02a204e8666d712699ef28f76881d5b4d2e214",
+      "pull_request_status": "merged_to_feature",
+      "documentation_checks": {
+        "relative_links": 187,
+        "fenced_blocks": 9,
+        "stories": 14,
+        "dependency_edges": 37,
+        "acceptance_ids": 42,
+        "source_revisions": {
+          "PRD": 8,
+          "SRD": 5,
+          "HLD": 5,
+          "LLD": 16
+        },
+        "errors": [],
+        "readbacks": 9
+      }
     }
   },
   "next_actions": [
@@ -2836,5 +2853,5 @@
     "historical_actual_effort": "unknown_not_recorded",
     "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/SCRUM-WORK-LOG.md"
   },
-  "generated_at_utc": "2026-12-04T01:15:49Z"
+  "generated_at_utc": "2026-12-04T01:19:05Z"
 }
