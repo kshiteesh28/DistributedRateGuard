@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "generated_date": "2026-12-01",
+  "generated_date": "2026-12-04",
   "recheck_mutable_state": true,
   "objective": "Implement DistributedRateGuard releases A/B/C from the reviewed contracts, with independent acceptance evidence for every story.",
   "repository": {
@@ -24,14 +24,14 @@
     "PRD": 8,
     "SRD": 5,
     "HLD": 5,
-    "LLD": 15
+    "LLD": 16
   },
   "state": {
-    "documents": "reviewed_specifications_revision_8_5_5_15",
-    "implementation": "strict_core_and_authenticated_witness_ipc_component_verified_full_runtime_pending",
+    "documents": "reviewed_specifications_revision_8_5_5_16",
+    "implementation": "authenticated_strict_rpc_components_verified_runtime_acceptance_pending",
     "benchmarks": "not_run",
     "model_checking": "not_run",
-    "note": "PR27 merged as 1c014b6725a8f34577da91c050e2fb2db10afa12 after exact-source Linux run46706958647 and independent Tester acceptance. All code matches tested source40072f6616e8924e088583202531f74efdb6ad07; subsequent changes are documentation only. Full runtime/release gates remain open; main/PR13 unmerged."
+    "note": "PR28 source 234fff8a344d60b20cf792eee7b7929696fe04e2 passed run47128305393; actual mTLS service/client components only. Full adapter, process lifecycle/provenance and numerical release acceptance remain open; main/PR13 unmerged."
   },
   "constraints": [
     "Single Docker Linux VM/shared verified CLOCK_MONOTONIC provenance.",
@@ -664,14 +664,103 @@
       },
       "pull_request_status": "merged_to_feature",
       "merge_commit": "1c014b6725a8f34577da91c050e2fb2db10afa12"
+    },
+    "latest_rg008b": {
+      "schema_version": 1,
+      "component": "RG-008-B",
+      "status": "component_verified_independent_acceptance_passed",
+      "pull_request": 28,
+      "branch": "feature/RG-008-authenticated-strict-rpc",
+      "tested_source": "234fff8a344d60b20cf792eee7b7929696fe04e2",
+      "tested_base": "460646d4edc531b1b76e18223c8dc7fdce193eb8",
+      "tested_merge": "08b88cfd1d4a64cf8e12c35b549e4477ee0b5c86",
+      "tested_merge_parents": [
+        "460646d4edc531b1b76e18223c8dc7fdce193eb8",
+        "234fff8a344d60b20cf792eee7b7929696fe04e2"
+      ],
+      "run": 47128305393,
+      "job": 144330711692,
+      "artifact": {
+        "id": 15733754650,
+        "digest": "sha256:f11795cbd74aa26662b92bd09a00683bc7e1c7a4a36f463bdddff1641eb62376",
+        "name": "rg001-build-manifest-47128305393-1"
+      },
+      "observed": {
+        "normal_ctest_groups_each": 89,
+        "clean_builds": 2,
+        "early_normal_rpc_groups": 1,
+        "python_tests": 37,
+        "matching_generated_files": 12,
+        "sanitizer_groups": 63,
+        "sanitizer_distribution": [
+          1,
+          8,
+          13,
+          3,
+          8,
+          3,
+          2,
+          2,
+          3,
+          8,
+          12
+        ]
+      },
+      "source_hash_check": {
+        "source": "234fff8a344d60b20cf792eee7b7929696fe04e2",
+        "checked": 17,
+        "mismatches": []
+      },
+      "independent_qa": {
+        "disposition": "Component integration accepted",
+        "scope": "Tester independently confirmed completed successful workflow metadata; Master decoded full logs/counts and checked source/artifact provenance."
+      },
+      "excluded_runs": [
+        {
+          "run": 47123292066,
+          "source": "13f29e616dc6ba3cca1b223e8c58067dce5f67ae",
+          "reason": "Independent fixture compile errors: ACK access, move-only producer lifetime, declaration order, const mutex."
+        },
+        {
+          "run": 47124114317,
+          "source": "1a9f1607cafb0b8f2d8e0baee3291f4ebf964b57",
+          "reason": "UBSan detected fixture clock provenance read before MonoClock construction."
+        },
+        {
+          "run": 47124849216,
+          "source": "3a370c32a79e6cc698da91614bdbc80697e7d8fb",
+          "reason": "Cold first quota reply failed its ALLOW assertion; added failure-only numeric diagnostics."
+        },
+        {
+          "run": 47125923476,
+          "source": "5e17dd5f6b78586d605abe7751b32764c647afe7",
+          "reason": "RPC sanitizers passed; ordinary builds stopped on GCC optional retry maybe-uninitialized diagnostic."
+        },
+        {
+          "run": 47127231002,
+          "source": "ff26c0784c7391fdd11bcd0291d677ca342d1adb",
+          "reason": "Diagnostics confirmed cold first call DEADLINE_EXCEEDED(4) after a valid debit; introduced explicit guarded, non-charging connection preparation."
+        }
+      ],
+      "efficiency": {
+        "requested_reduction_percent": 70,
+        "achievement": "not_verified_or_claimed",
+        "changes": [
+          "one focused scope and disjoint files",
+          "targeted normal/sanitizer RPC builds first",
+          "two independent clean directories compile concurrently",
+          "reuse instrumented security objects; preserve separate test logs",
+          "no existing test selectors, warnings or leak checks removed"
+        ]
+      },
+      "scope": "Actual authenticated RPC service/client components with real quota engine/state/journal; no backend forwarding, composed process fencing, full runtime provenance, numerical release acceptance or credits."
     }
   },
   "next_actions": [
-    "Wire AuthorityEngine/LocalWitnessClient through authenticated gRPC authority/admission services, preserving policy-derived cost, explicit outcomes, caller deadlines and uncertain commitment.",
-    "Implement adapter forwarding after timely ALLOW and join actual offered/commit/respond/forward histories to the independent RG011-A2 oracle/provenance gate.",
-    "Compose RG006 durable startup/activation/process-fencing and shutdown with real server/core lifetime ownership; no diagnostic or socket cleanup grants reset authority.",
-    "Complete Release A one-million-attempt correctness and timed terminal/capacity gates before Release B evaluation; Release C credits/model assurance follow in order.",
-    "Maintain per-agent logs and keep only final PR13 from feature to main pending; main merge requires Product Owner instruction."
+    "Implement the trusted adapter forwarding gate using the qualified RG008-B RPC input; require timely validated ALLOW and an active epoch.",
+    "Compose Docker startup/activation/positive fencing and complete runtime event/commit provenance with the independent oracle.",
+    "Run Release A million-attempt safety, seeded defects and all numerical service/capacity gates before Release B evaluation and Release C credits/assurance.",
+    "Keep per-agent logs and leave final PR13-to-main unmerged until explicit authorization."
   ],
   "authorization": {
     "documentation_and_merge": "Explicitly authorized by user in this task.",
@@ -742,7 +831,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 15,
+          "revision": 16,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -849,7 +938,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 15,
+          "revision": 16,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -944,7 +1033,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 15,
+          "revision": 16,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -1142,7 +1231,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 15,
+          "revision": 16,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -1397,7 +1486,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 15,
+          "revision": 16,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -1623,7 +1712,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 15,
+          "revision": 16,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -1827,7 +1916,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 15,
+          "revision": 16,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -1972,7 +2061,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 15,
+          "revision": 16,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -2043,7 +2132,7 @@
       "story_url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/STORIES.md#rg-008",
       "link_type": "repository_story",
       "release": "A",
-      "status": "strict_internal_core_component_verified_external_service_pending",
+      "status": "authenticated_service_components_verified_full_runtime_pending",
       "depends_on": [
         "RG-001",
         "RG-003",
@@ -2070,18 +2159,42 @@
         },
         {
           "path": "src/authority/authority_service.h",
-          "status": "proposed_not_present"
+          "status": "implemented_component_verified"
         },
         {
           "path": "src/admission/admission_service.h",
-          "status": "proposed_not_present"
+          "status": "implemented_component_verified"
         },
         {
           "path": "src/admission/grpc_authority_client.h",
-          "status": "proposed_not_present"
+          "status": "implemented_component_verified"
         },
         {
           "path": "src/authority/authority_engine.cpp",
+          "status": "implemented_component_verified"
+        },
+        {
+          "path": "src/authority/authority_service.cpp",
+          "status": "implemented_component_verified"
+        },
+        {
+          "path": "src/admission/admission_service.cpp",
+          "status": "implemented_component_verified"
+        },
+        {
+          "path": "src/admission/authority_client.h",
+          "status": "implemented_component_verified"
+        },
+        {
+          "path": "src/admission/grpc_authority_client.cpp",
+          "status": "implemented_component_verified"
+        },
+        {
+          "path": "src/rpc/strict_rpc_common.h",
+          "status": "implemented_component_verified"
+        },
+        {
+          "path": "src/rpc/strict_rpc_common.cpp",
           "status": "implemented_component_verified"
         }
       ],
@@ -2094,7 +2207,8 @@
       "code_design_notes": [
         "Per-tenant reservation spans witness work without mutex held over RPC/I/O. Commit under lock, respond after durable witness ack. Invalid/expired precommit calls never debit.",
         "Use LLD sections 16 and 17 for exact sequencing and class ownership; evidence must be independent of production decision logic.",
-        "Concrete per-tenant ledger/reservation responsibilities live privately in authority_engine.cpp; separate public TenantLedger/TenantReservation files are no longer planned for this slice. CheckTrusted is an internal trusted-selector API, not authentication."
+        "Concrete per-tenant ledger/reservation responsibilities live privately in authority_engine.cpp; separate public TenantLedger/TenantReservation files are no longer planned for this slice. CheckTrusted is an internal trusted-selector API, not authentication.",
+        "PR28 adds live RPC eligibility fences, opaque validated authority replies, bounded Replica Responded history and explicit non-charging pinned connection preparation. See strict-rpc-v1."
       ],
       "files_to_refer": [
         {
@@ -2114,7 +2228,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 15,
+          "revision": 16,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -2148,7 +2262,7 @@
           "status": "not_run"
         }
       ],
-      "first_action": "Consume PR27 internal strict core after exact-source Linux qualification, implement authenticated gRPC AuthorityService/AdmissionService and process lifecycle composition, then runtime provenance/independent oracle and release gates. Do not mark million-attempt or Release A acceptance complete.",
+      "first_action": "Consume the qualified RPC input for adapter work; retain full deployment/fencing, runtime oracle/provenance and numerical acceptance gates.",
       "input_dependency_contracts": [
         {
           "contract": "RG-003-A",
@@ -2238,7 +2352,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 15,
+          "revision": 16,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -2270,7 +2384,17 @@
           "status": "not_run"
         }
       ],
-      "first_action": "Read the linked source contracts and confirm prerequisite stories have evidence before editing proposed files."
+      "first_action": "Implement trusted adapter forwarding with the qualified RPC component; do not wait for full RG008 story closure or waive its integrated acceptance gates.",
+      "input_dependency_contracts": [
+        {
+          "contract": "RG-008-B",
+          "status": "component_verified",
+          "source": "234fff8a344d60b20cf792eee7b7929696fe04e2",
+          "run": 47128305393,
+          "evidence": "docs/evidence/RG-008-B.md",
+          "scope": "Development input only; full RG008/ReleaseA acceptance is not waived."
+        }
+      ]
     },
     {
       "id": "RG-010",
@@ -2340,7 +2464,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 15,
+          "revision": 16,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -2447,7 +2571,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 15,
+          "revision": 16,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -2546,7 +2670,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 15,
+          "revision": 16,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -2644,7 +2768,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 15,
+          "revision": 16,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -2712,5 +2836,5 @@
     "historical_actual_effort": "unknown_not_recorded",
     "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/SCRUM-WORK-LOG.md"
   },
-  "generated_at_utc": "2026-12-01T18:08:01Z"
+  "generated_at_utc": "2026-12-04T01:15:49Z"
 }

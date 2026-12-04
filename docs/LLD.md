@@ -1,10 +1,10 @@
 # DistributedRateGuard — Low-Level Design
 
-**Revision:** 15 · **Date:** 2026-12-01 UTC · **Status:** Proposed design with component source; PR26 strict witness/journal verified and PR27 strict core/local IPC source present; exact-source qualification recorded in RG008-A; full runtime/service and release gates remain open
+**Revision:** 16 · **Date:** 2026-12-04 UTC · **Status:** Proposed design with component source; PR26 strict witness/journal verified and PR27 strict core/local IPC source present; exact-source qualification recorded in RG008-A; full runtime/service and release gates remain open
 **Current source branch:** `feature/distributed-rateguard`; layout contract on `feature/RG-006-epoch-artifact-layout`
 **Binding sources:** [PRD revision 8](PRD.md), [SRD revision 5](SRD.md)
 **Architecture input:** [proposed HLD revision 5](HLD.md), delivered with this LLD.
-**Revision input:** LLD revision 14 from `feature/distributed-rateguard` at `a99b4ba7e1ffed68ebb6c48abdfe7e5b58cb48cd`.
+**Revision input:** LLD revision 15 from feature/distributed-rateguard at 460646d4edc531b1b76e18223c8dc7fdce193eb8.
 **Component input:** PR24 corrected source `b26d4fa4aa8e6e6a9126d83e1299217431594a5a`, branch `feature/RG-011A-strict-sequence-oracle`; selected contract [revision 2](contracts/strict-sequence-oracle-v1.md). [Exact-source component verification](evidence/RG-011-A.md) passed on run 46169772434.
 **Component input:** Docker inspect/stop and process-probe source on review branch `feature/RG-006-docker-process-control`; source `dbc1f8fbb3d5d4fc9bc4c59286e2a05e82ee021b`; [scoped component qualification](evidence/RG-006-H.md) passed on run 46103748414.
 **Selected contract input:** `docs/contracts/epoch-artifact-layout-v1.md` from `feature/RG-006-epoch-artifact-layout` (blob `9e262317fd7ea029b48723805bf7b063d1bb78c5`).
@@ -908,3 +908,21 @@ Developer and independent tests use real state/journal/gate/event components. Th
 Supporting requirements: PRD-001/002/003/005/007/009/015/024/025, FR-002/003/005/006/007/008/009/010/017/022 and applicable AT-02/03/06/07/08/09/10/11/15/21. These component tests support those obligations; full runtime joins and numerical release gates are not discharged. Remaining owners are RG008 authenticated gRPC authority/admission, RG009 adapter forwarding, RG006 activation/fencing, RG011-A2 provenance/oracle joins, ReleaseB replay/evaluation and ReleaseC credits/model checking. No benchmark, million-attempt safety result or production deployment follows from this slice.
 
 **Observed component evidence:** [Run 46706958647](evidence/RG-008-A.md) at source `40072f6616e8924e088583202531f74efdb6ad07` passed88 CTest groups in each clean build,37 Python tests,12 generated-file matches and62 sanitizer groups. Native IPC ran in normal/reproduction/sanitizer lanes; full runtime and release acceptance remain pending.
+
+## 26. Authenticated strict RPC integration — revision 16
+
+[PR28](https://github.com/kshiteesh28/DistributedRateGuard/pull/28) provides the concrete service/client composition described in [strict RPC v1](contracts/strict-rpc-v1.md), with [exact-source evidence](evidence/RG-008-B.md). PRD8/SRD5 and HLD5 are unchanged.
+
+| Class and source | Ownership and contract |
+|---|---|
+| AuthorityService · src/authority/authority_service.{h,cpp} | Borrows the real engine and clocks; owns immutable auth/resolver bindings. Factory checks epoch/incarnation/digest. StrictCheck accepts registered, authorized replicas; AcquireCredit never allocates credit. |
+| ICommitEligibility · src/authority/authority_engine.h | External RPCs must provide a live fence after witness validation and before primitive mutation. Internal arithmetic fixtures may omit it. Rejected eligibility aborts without debit. |
+| IAuthorityClient / GrpcAuthorityClient · src/admission/authority_client.h and grpc_authority_client.{h,cpp} | Concrete client owns the pinned transport and exact registry/slot/incarnation binding. A validated decision is opaque, tied to the original operation, and never an adapter forwarding permit. |
+| AdmissionService · src/admission/admission_service.{h,cpp} | Borrows client/clock/gate; owns the bound Replica response producer. Reserves history before dispatch, holds an epoch lease, rechecks the adapter/deadline/gate and publishes Responded before returning a usable result. |
+| strict_rpc_common · src/rpc/strict_rpc_common.{h,cpp} | Integer finite-deadline conversion, trusted envelopes, explicit outcome/status mapping and required server transport limits. |
+
+Replica producer index equals its fixed slot. Registry/client/gate/provenance/producer mismatches fail construction. The lifecycle owner stops and joins handlers before serialized finalization. SealedIncomplete is distinct from recorder failure; no incomplete result becomes a complete run.
+
+PinnedPeerRpcClient::ValidateAfterCall revalidates invocation-bound credentials for replica→authority responses; adapter-only ValidateBeforeForward remains intact. PrepareConnection and its concrete authority-client wrapper establish pinned TLS without a quota RPC under a finite startup deadline. They recheck credentials and confer no epoch readiness, ALLOW or forwarding permission. Timed checks retain20ms waits with no automatic spend retry. The fixture asserts zero witness calls during setup.
+
+Independent tests exercise actual mTLS across both service hops and real quota/state/journal components. The test-only direct witness bridge does not replace supervisor IPC in production. Full process activation/fencing, offered/commit/respond/forward provenance, seeded end-to-end faults, million-attempt safety and numerical release gates remain open. These component results support applicable FR-001/002/003/005/006/008/009/010 and AT-04/06/07/09/10/11 obligations without closing them globally. Next implement the trusted adapter forwarding gate, then runtime composition/evidence; Release B/C order remains binding.
