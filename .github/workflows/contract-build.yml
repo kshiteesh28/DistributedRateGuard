@@ -58,25 +58,25 @@ jobs:
           -DRATEGUARD_FETCH_GRPC=OFF
           -DRATEGUARD_REQUIRE_PRODUCT_CONTRACTS=ON
 
-      - name: Check strict RPC, witness and journal under sanitizers
+      - name: Check adapter, strict RPC, witness and journal under sanitizers
         env:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
-          cmake -S . -B build-witness-sanitized -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DRATEGUARD_FETCH_GRPC=OFF -DRATEGUARD_REQUIRE_PRODUCT_CONTRACTS=ON -DRATEGUARD_SANITIZE_WITNESS=ON -DRATEGUARD_SANITIZE_RPC=ON -DRATEGUARD_SANITIZE_SECURITY=ON
+          cmake -S . -B build-sanitized -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DRATEGUARD_FETCH_GRPC=OFF -DRATEGUARD_REQUIRE_PRODUCT_CONTRACTS=ON -DRATEGUARD_SANITIZE_ADAPTER=ON -DRATEGUARD_SANITIZE_BOOTSTRAP=ON -DRATEGUARD_SANITIZE_CLOCK=ON -DRATEGUARD_SANITIZE_DOCKER_CONTROL=ON -DRATEGUARD_SANITIZE_DOCKER_TRANSPORT=ON -DRATEGUARD_SANITIZE_HISTORY=ON -DRATEGUARD_SANITIZE_MANIFEST=ON -DRATEGUARD_SANITIZE_RPC=ON -DRATEGUARD_SANITIZE_RUNTIME=ON -DRATEGUARD_SANITIZE_SECURITY=ON -DRATEGUARD_SANITIZE_STRICT_ORACLE=ON -DRATEGUARD_SANITIZE_SUPERVISOR=ON -DRATEGUARD_SANITIZE_WITNESS=ON
           python3 - <<'PY'
           import concurrent.futures, os, subprocess
           jobs = max(1, min(2, (os.cpu_count() or 2) // 2))
           with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-              futures = [pool.submit(subprocess.run, ["cmake", "--build", directory, "--target", "rateguard_strict_services_independent_tests", "--parallel", str(jobs)], check=True)
-                         for directory in ("build", "build-witness-sanitized")]
+              futures = [pool.submit(subprocess.run, ["cmake", "--build", directory, "--target", "rateguard_strict_services_independent_tests", "rateguard_adapter_independent_tests", "--parallel", str(jobs)], check=True)
+                         for directory in ("build", "build-sanitized")]
               for future in futures:
                   future.result()
           PY
-          ctest --test-dir build --output-on-failure --no-tests=error --output-log build/strict-rpc-early.log -R '^rateguard\.strict_services_independent$'
-          ctest --test-dir build-witness-sanitized --output-on-failure --no-tests=error --output-log build-witness-sanitized/strict-rpc-tests.log -R '^rateguard\.strict_services_independent$'
-          cmake --build build-witness-sanitized --target rateguard_journal_writer_tests rateguard_witness_state_tests rateguard_witness_independent_tests rateguard_witness_state_independent_tests rateguard_authority_engine_tests rateguard_strict_witness_independent_tests rateguard_witness_ipc_independent_tests rateguard_witness_ipc_linux_independent_tests --parallel 2
-          ctest --test-dir build-witness-sanitized --output-on-failure --no-tests=error --output-log build-witness-sanitized/witness-tests.log -R '^rateguard\.(witness_(journal|state|independent|state_independent|ipc_independent|ipc_linux_independent)|authority_engine|strict_witness_independent)$'
+          ctest --test-dir build --output-on-failure --no-tests=error --output-log build/strict-rpc-early.log -R '^rateguard\.(strict_services_independent|adapter_independent)$'
+          ctest --test-dir build-sanitized --output-on-failure --no-tests=error --output-log build-sanitized/strict-rpc-tests.log -R '^rateguard\.(strict_services_independent|adapter_independent)$'
+          cmake --build build-sanitized --target rateguard_journal_writer_tests rateguard_witness_state_tests rateguard_witness_independent_tests rateguard_witness_state_independent_tests rateguard_authority_engine_tests rateguard_strict_witness_independent_tests rateguard_witness_ipc_independent_tests rateguard_witness_ipc_linux_independent_tests --parallel 2
+          ctest --test-dir build-sanitized --output-on-failure --no-tests=error --output-log build-sanitized/witness-tests.log -R '^rateguard\.(witness_(journal|state|independent|state_independent|ipc_independent|ipc_linux_independent)|authority_engine|strict_witness_independent)$'
 
       - name: Build two independent clean directories concurrently
         run: |
@@ -134,80 +134,72 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
-          cmake -S . -B build-docker-transport-sanitized -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DRATEGUARD_FETCH_GRPC=OFF -DRATEGUARD_REQUIRE_PRODUCT_CONTRACTS=ON -DRATEGUARD_SANITIZE_DOCKER_TRANSPORT=ON -DRATEGUARD_SANITIZE_DOCKER_CONTROL=ON
-          cmake --build build-docker-transport-sanitized --parallel 2 --target rateguard_http1_parser_tests rateguard_http1_parser_independent_tests rateguard_http1_parser_allocation_independent_tests rateguard_unix_http_transport_linux_tests rateguard_unix_http_transport_independent_tests rateguard_unix_http_fault_independent_tests rateguard_linux_process_probe_tests rateguard_linux_process_probe_independent_tests rateguard_docker_process_controller_tests rateguard_docker_process_controller_independent_tests rateguard_docker_probe_fixture_parser_tests rateguard_docker_inventory_tests rateguard_docker_inventory_independent_tests
-          ctest --test-dir build-docker-transport-sanitized --output-on-failure -R '^rateguard[.](http1_parser(_(allocation_)?independent)?|unix_http_transport_(linux|independent)|unix_http_fault_independent|linux_process_probe(_independent)?|docker_process_controller(_independent)?|docker_probe_fixture_parser|docker_inventory(_independent)?)$'
+          cmake --build build-sanitized --parallel 2 --target rateguard_http1_parser_tests rateguard_http1_parser_independent_tests rateguard_http1_parser_allocation_independent_tests rateguard_unix_http_transport_linux_tests rateguard_unix_http_transport_independent_tests rateguard_unix_http_fault_independent_tests rateguard_linux_process_probe_tests rateguard_linux_process_probe_independent_tests rateguard_docker_process_controller_tests rateguard_docker_process_controller_independent_tests rateguard_docker_probe_fixture_parser_tests rateguard_docker_inventory_tests rateguard_docker_inventory_independent_tests
+          ctest --test-dir build-sanitized --output-on-failure --no-tests=error --output-log build-sanitized/lane-1.log -R '^rateguard[.](http1_parser(_(allocation_)?independent)?|unix_http_transport_(linux|independent)|unix_http_fault_independent|linux_process_probe(_independent)?|docker_process_controller(_independent)?|docker_probe_fixture_parser|docker_inventory(_independent)?)$'
 
       - name: Check independent strict sequence oracle under sanitizers
         env:
           ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
-          cmake -S . -B build-strict-oracle-sanitized -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DRATEGUARD_FETCH_GRPC=OFF -DRATEGUARD_REQUIRE_PRODUCT_CONTRACTS=ON -DRATEGUARD_SANITIZE_STRICT_ORACLE=ON
-          cmake --build build-strict-oracle-sanitized --parallel 2 --target rateguard_strict_sequence_oracle_tests rateguard_strict_sequence_oracle_independent_tests rateguard_strict_sequence_oracle_resource_tests
-          ctest --test-dir build-strict-oracle-sanitized --output-on-failure -R '^rateguard[.]strict_sequence_oracle(_independent|_resource)?$'
+          cmake --build build-sanitized --parallel 2 --target rateguard_strict_sequence_oracle_tests rateguard_strict_sequence_oracle_independent_tests rateguard_strict_sequence_oracle_resource_tests
+          ctest --test-dir build-sanitized --output-on-failure --no-tests=error --output-log build-sanitized/lane-2.log -R '^rateguard[.]strict_sequence_oracle(_independent|_resource)?$'
 
       - name: Check bootstrap inventory and persistence under sanitizers
         env:
           ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
-          cmake -S . -B build-bootstrap-sanitized -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DRATEGUARD_FETCH_GRPC=OFF -DRATEGUARD_REQUIRE_PRODUCT_CONTRACTS=ON -DRATEGUARD_SANITIZE_BOOTSTRAP=ON -DRATEGUARD_SANITIZE_RUNTIME=ON -DRATEGUARD_SANITIZE_MANIFEST=ON
-          cmake --build build-bootstrap-sanitized --parallel 2 --target rateguard_bootstrap_inventory_tests rateguard_bootstrap_inventory_independent_tests rateguard_bootstrap_store_tests rateguard_bootstrap_store_independent_tests rateguard_bootstrap_recovery_reader_tests rateguard_bootstrap_recovery_reader_independent_tests rateguard_epoch_artifact_layout_tests rateguard_epoch_artifact_integration_independent_tests
-          ctest --test-dir build-bootstrap-sanitized --output-on-failure -R '^rateguard[.](bootstrap_(inventory|store|recovery_reader)(_independent)?|epoch_artifact_(layout|integration_independent))$'
+          cmake --build build-sanitized --parallel 2 --target rateguard_bootstrap_inventory_tests rateguard_bootstrap_inventory_independent_tests rateguard_bootstrap_store_tests rateguard_bootstrap_store_independent_tests rateguard_bootstrap_recovery_reader_tests rateguard_bootstrap_recovery_reader_independent_tests rateguard_epoch_artifact_layout_tests rateguard_epoch_artifact_integration_independent_tests
+          ctest --test-dir build-sanitized --output-on-failure --no-tests=error --output-log build-sanitized/lane-3.log -R '^rateguard[.](bootstrap_(inventory|store|recovery_reader)(_independent)?|epoch_artifact_(layout|integration_independent))$'
 
       - name: Check durable manifest components under sanitizers
         env:
           ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
-          cmake -S . -B build-manifest-sanitized -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DRATEGUARD_FETCH_GRPC=OFF -DRATEGUARD_REQUIRE_PRODUCT_CONTRACTS=ON -DRATEGUARD_SANITIZE_MANIFEST=ON
-          cmake --build build-manifest-sanitized --parallel 2 --target rateguard_manifest_codec_tests rateguard_manifest_store_tests rateguard_manifest_store_independent_tests
-          ctest --test-dir build-manifest-sanitized --output-on-failure -R '^rateguard[.]manifest_(codec|store|store_independent)$'
+          cmake --build build-sanitized --parallel 2 --target rateguard_manifest_codec_tests rateguard_manifest_store_tests rateguard_manifest_store_independent_tests
+          ctest --test-dir build-sanitized --output-on-failure --no-tests=error --output-log build-sanitized/lane-4.log -R '^rateguard[.]manifest_(codec|store|store_independent)$'
 
       - name: Check configured runtime ownership under sanitizers
         env:
           ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
-          cmake -S . -B build-runtime-sanitized -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DRATEGUARD_FETCH_GRPC=OFF -DRATEGUARD_REQUIRE_PRODUCT_CONTRACTS=ON -DRATEGUARD_SANITIZE_RUNTIME=ON
-          cmake --build build-runtime-sanitized --parallel 2 --target rateguard_runtime_owner_tests rateguard_runtime_owner_independent_tests
-          ctest --test-dir build-runtime-sanitized --output-on-failure -R '^rateguard[.]runtime_owner(_independent)?$'
+          cmake --build build-sanitized --parallel 2 --target rateguard_runtime_owner_tests rateguard_runtime_owner_independent_tests
+          ctest --test-dir build-sanitized --output-on-failure --no-tests=error --output-log build-sanitized/lane-5.log -R '^rateguard[.]runtime_owner(_independent)?$'
 
       - name: Check local supervisor lifecycle under sanitizers
         env:
           ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
-          cmake -S . -B build-supervisor-sanitized -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DRATEGUARD_FETCH_GRPC=OFF -DRATEGUARD_REQUIRE_PRODUCT_CONTRACTS=ON -DRATEGUARD_SANITIZE_SUPERVISOR=ON
-          cmake --build build-supervisor-sanitized --parallel 2 --target rateguard_epoch_gate_tests rateguard_epoch_gate_independent_tests
-          ctest --test-dir build-supervisor-sanitized --output-on-failure -R '^rateguard[.]epoch_gate(_independent)?$'
+          cmake --build build-sanitized --parallel 2 --target rateguard_epoch_gate_tests rateguard_epoch_gate_independent_tests
+          ctest --test-dir build-sanitized --output-on-failure --no-tests=error --output-log build-sanitized/lane-6.log -R '^rateguard[.]epoch_gate(_independent)?$'
 
       - name: Check clock and test fixtures under address/undefined sanitizers
         env:
           ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
-          cmake -S . -B build-clock-sanitized -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DRATEGUARD_FETCH_GRPC=OFF -DRATEGUARD_REQUIRE_PRODUCT_CONTRACTS=ON -DRATEGUARD_SANITIZE_CLOCK=ON
-          cmake --build build-clock-sanitized --parallel 2 --target rateguard_clock_tests rateguard_clock_independent_tests rateguard_clock_linux_smoke
-          ctest --test-dir build-clock-sanitized --output-on-failure -R '^rateguard[.]clock($|_independent$|_linux$)'
+          cmake --build build-sanitized --parallel 2 --target rateguard_clock_tests rateguard_clock_independent_tests rateguard_clock_linux_smoke
+          ctest --test-dir build-sanitized --output-on-failure --no-tests=error --output-log build-sanitized/lane-7.log -R '^rateguard[.]clock($|_independent$|_linux$)'
 
       - name: Check history components under sanitizers
         env:
           ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
-          cmake -S . -B build-history-sanitized -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DRATEGUARD_FETCH_GRPC=OFF -DRATEGUARD_REQUIRE_PRODUCT_CONTRACTS=ON -DRATEGUARD_SANITIZE_HISTORY=ON
-          cmake --build build-history-sanitized --parallel 2 --target rateguard_history_inspect rateguard_event_recorder_tests rateguard_history_export_tests rateguard_history_validator_tests rateguard_history_reader_tests rateguard_aggregate_metrics_tests rateguard_history_file_publisher_tests rateguard_strict_reconciliation_tests
-          ctest --test-dir build-history-sanitized --output-on-failure -R '^rateguard[.](event_recorder|history_export|history_validator|history_reader|aggregate_metrics|history_file_publisher|strict_reconciliation|history_inspector)$'
+          cmake --build build-sanitized --parallel 2 --target rateguard_history_inspect rateguard_event_recorder_tests rateguard_history_export_tests rateguard_history_validator_tests rateguard_history_reader_tests rateguard_aggregate_metrics_tests rateguard_history_file_publisher_tests rateguard_strict_reconciliation_tests
+          ctest --test-dir build-sanitized --output-on-failure --no-tests=error --output-log build-sanitized/lane-8.log -R '^rateguard[.](event_recorder|history_export|history_validator|history_reader|aggregate_metrics|history_file_publisher|strict_reconciliation|history_inspector)$'
 
       - name: Check security fixtures and trusted UTC under sanitizers
         env:
           ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
-          cmake --build build-witness-sanitized --parallel 2 --target rateguard_tls_compatibility_tests rateguard_trusted_wall_clock_tests rateguard_trusted_wall_clock_independent_tests rateguard_certificate_registry_tests rateguard_certificate_registry_profile_tests rateguard_certificate_registry_independent_tests rateguard_peer_authenticator_tests rateguard_authorization_tests rateguard_peer_authorization_rpc_tests rateguard_client_call_guard_tests rateguard_pinned_client_contract_tests rateguard_pinned_client_rpc_tests
-          ctest --test-dir build-witness-sanitized --output-on-failure --no-tests=error --output-log build-witness-sanitized/security-tests.log -R '^rateguard[.](mtls_compatibility|trusted_wall_clock|trusted_wall_clock_independent|certificate_registry|certificate_registry_profile|certificate_registry_independent|peer_authenticator|authorization|peer_authorization_rpc|client_call_guard|pinned_client_contract|pinned_client_rpc)$'
+          cmake --build build-sanitized --parallel 2 --target rateguard_tls_compatibility_tests rateguard_trusted_wall_clock_tests rateguard_trusted_wall_clock_independent_tests rateguard_certificate_registry_tests rateguard_certificate_registry_profile_tests rateguard_certificate_registry_independent_tests rateguard_peer_authenticator_tests rateguard_authorization_tests rateguard_peer_authorization_rpc_tests rateguard_client_call_guard_tests rateguard_pinned_client_contract_tests rateguard_pinned_client_rpc_tests
+          ctest --test-dir build-sanitized --output-on-failure --no-tests=error --output-log build-sanitized/security-tests.log -R '^rateguard[.](mtls_compatibility|trusted_wall_clock|trusted_wall_clock_independent|certificate_registry|certificate_registry_profile|certificate_registry_independent|peer_authenticator|authorization|peer_authorization_rpc|client_call_guard|pinned_client_contract|pinned_client_rpc)$'
 
       - name: Observe pinned SDK TLS session qualification (production cache disabled)
         run: |
@@ -257,17 +249,10 @@ jobs:
             build/strict-rpc-early.log
             build/Testing/Temporary/LastTest.log
             build-clean/Testing/Temporary/LastTest.log
-            build-witness-sanitized/strict-rpc-tests.log
-            build-witness-sanitized/witness-tests.log
-            build-witness-sanitized/security-tests.log
-            build-docker-transport-sanitized/Testing/Temporary/LastTest.log
-            build-strict-oracle-sanitized/Testing/Temporary/LastTest.log
-            build-bootstrap-sanitized/Testing/Temporary/LastTest.log
-            build-manifest-sanitized/Testing/Temporary/LastTest.log
-            build-runtime-sanitized/Testing/Temporary/LastTest.log
-            build-supervisor-sanitized/Testing/Temporary/LastTest.log
-            build-history-sanitized/Testing/Temporary/LastTest.log
-            build-clock-sanitized/Testing/Temporary/LastTest.log
+            build-sanitized/strict-rpc-tests.log
+            build-sanitized/witness-tests.log
+            build-sanitized/security-tests.log
+            build-sanitized/lane-*.log
           if-no-files-found: error
           retention-days: 30
 

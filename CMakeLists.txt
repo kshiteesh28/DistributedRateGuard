@@ -991,3 +991,29 @@ add_test(NAME rateguard.strict_services_independent
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/policy_v1.json")
 set_tests_properties(rateguard.strict_services_independent PROPERTIES TIMEOUT 90)
 
+# RG-009: trusted sample adapter and protected backend forwarding component.
+option(RATEGUARD_SANITIZE_ADAPTER "Instrument adapter/backend components with ASan/UBSan" OFF)
+add_library(rateguard_sample_adapter
+  src/adapter/forward_attempt.cpp
+  src/adapter/trusted_request_context.cpp
+  src/adapter/sample_adapter.cpp
+  src/backend/protected_backend.cpp)
+target_link_libraries(rateguard_sample_adapter PUBLIC rateguard_strict_rpc)
+target_compile_options(rateguard_sample_adapter PRIVATE -Wall -Wextra -Werror -pedantic)
+if(RATEGUARD_SANITIZE_ADAPTER)
+  target_compile_options(rateguard_sample_adapter PUBLIC
+    -fsanitize=address,undefined -fno-omit-frame-pointer)
+  target_link_options(rateguard_sample_adapter PUBLIC -fsanitize=address,undefined)
+endif()
+add_executable(rateguard_adapter_independent_tests
+  tests/adapter/adapter_independent_test.cpp tests/security/ephemeral_pki.cpp)
+target_include_directories(rateguard_adapter_independent_tests PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/security" "${CMAKE_CURRENT_SOURCE_DIR}/tests/rpc")
+target_link_libraries(rateguard_adapter_independent_tests PRIVATE
+  rateguard_sample_adapter rateguard_witness_state rateguard_bootstrap_store)
+target_compile_options(rateguard_adapter_independent_tests PRIVATE
+  -Wall -Wextra -Werror -pedantic)
+add_test(NAME rateguard.adapter_independent
+  COMMAND rateguard_adapter_independent_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/policy_v1.json")
+set_tests_properties(rateguard.adapter_independent PROPERTIES TIMEOUT 90)
