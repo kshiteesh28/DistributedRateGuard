@@ -1,10 +1,16 @@
 # Agile Sprint Plan — DistributedRateGuard
 
-**Date:** 2026-12-04  
+**Date:** 2026-12-05  
 **Status:** RG-001 component verified; Sprint 0 deployment gate open. RG-002 component verified; RG-003-A and RG-004-A/B1/B2/B3 implementation inputs verified; full integration pending. Product Owner authorized development and testing on 2026-11-12.  
-**Source contracts:** PRD 8 / SRD 5 from `main`; HLD 5 / LLD 16 startup, artifact-layout, diagnostic-recovery, bounded transport/control and strict-oracle clarification and current implementation tracking on `feature/distributed-rateguard`; LLD 13 §23 records verified inventory-diagnostic scope. See [PRD](PRD.md), [SRD](SRD.md), [HLD](HLD.md), [LLD](LLD.md), [stories](STORIES.md), and [JSON context blocks](context-blocks.json). Final promotion to `main` remains PR #13.
+**Source contracts:** PRD 8 / SRD 5 from `main`; HLD 5 / LLD 17 startup, artifact-layout, diagnostic-recovery, bounded transport/control and strict-oracle clarification and current implementation tracking on `feature/distributed-rateguard`; LLD 13 §23 records verified inventory-diagnostic scope. See [PRD](PRD.md), [SRD](SRD.md), [HLD](HLD.md), [LLD](LLD.md), [stories](STORIES.md), and [JSON context blocks](context-blocks.json). Final promotion to `main` remains PR #13.
 
-## Current delivery checkpoint — 2026-12-04 UTC
+## Current delivery checkpoint — 2026-12-05 UTC
+
+PR29 supplies the trusted synthetic-context adapter/backend component on the qualified RPC/core. [Evidence](evidence/RG-009-A.md), [contract](contracts/adapter-forwarding-v1.md), LLD17 §27 and the [per-agent log](SCRUM-WORK-LOG.md) define scope. Run47461465835 passed90 CTest groups twice,64 sanitizer groups,37 Python tests and12 generated-file matches. Full lifecycle/fencing, runtime provenance and ReleaseA acceptance remain open.
+
+The workflow retains both clean reproductions and all12 existing test selections while sharing one instrumented tree. Build directories fell11→3. Qualified CI took13m04s versus PR28's17m35s (25.7% shorter across different increments); the70% time reduction was not met, and token reduction is unmeasured. Only finalPR13 promotes implementation to main.
+
+## Historical delivery checkpoint — 2026-12-04 UTC
 
 PR28 supplies actual authenticated authority/admission RPC integration. [Exact-source evidence](evidence/RG-008-B.md), [contract](contracts/strict-rpc-v1.md) and [per-agent log](SCRUM-WORK-LOG.md) record qualification and remaining scope. The team preserved all existing tests while checking new normal/sanitized targets early, compiling clean directories concurrently and reusing instrumented security objects. The requested70% reduction was not verified or claimed; failed fixture/build/cold-start rounds remain disclosed.
 

@@ -204,6 +204,32 @@ class CommitLease {
   std::shared_ptr<detail::GateState> state_;
 };
 
+// Serializes one bounded, local transition with BeginDrain. No RPC, event
+// publication, backend call or reentrant gate operation may run while held.
+// A clock used inside this scope must not reenter this gate.
+class ActiveTransitionGuard final {
+ public:
+  ActiveTransitionGuard(const ActiveTransitionGuard&) = delete;
+  ActiveTransitionGuard& operator=(const ActiveTransitionGuard&) = delete;
+  ActiveTransitionGuard(ActiveTransitionGuard&&) noexcept = default;
+  ActiveTransitionGuard& operator=(ActiveTransitionGuard&& other) noexcept {
+    if (this != &other) {
+      // Unlock the old mutex while its shared state is still alive.
+      lock_ = std::move(other.lock_);
+      state_ = std::move(other.state_);
+    }
+    return *this;
+  }
+ private:
+  friend class EpochGate;
+  ActiveTransitionGuard(std::shared_ptr<detail::GateState> state,
+                        std::unique_lock<std::mutex>&& lock) noexcept
+      : state_(std::move(state)), lock_(std::move(lock)) {}
+  // Destroy the lock before the shared state that owns its mutex.
+  std::shared_ptr<detail::GateState> state_;
+  std::unique_lock<std::mutex> lock_;
+};
+
 class EpochGate {
  public:
   EpochGate(const EpochGate&) = delete;
@@ -267,6 +293,17 @@ class EpochGate {
       return GateError::Busy;
     ++state_->active_commits;
     return CommitLease(state_);
+  }
+
+  // A successful guard makes a local Pending->ForwardStarted CAS atomic with
+  // the phase change in BeginDrain. Keep a CommitLease separately across any
+  // subsequent backend call so fencing cannot overtake the in-flight work.
+  [[nodiscard]] std::variant<ActiveTransitionGuard, GateError> TryAcquireActiveTransition(
+      const EpochId& expected_epoch) noexcept {
+    std::unique_lock lock(state_->mutex);
+    if (expected_epoch != candidate_->epoch_id) return GateError::WrongEpoch;
+    if (state_->phase != EpochPhase::Active) return GateError::WrongPhase;
+    return ActiveTransitionGuard(state_, std::move(lock));
   }
 
   [[nodiscard]] GateResult BeginDrain(const OperationId& operation_id, DrainCause cause) noexcept {
