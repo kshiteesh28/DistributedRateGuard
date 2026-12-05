@@ -128,6 +128,10 @@
       "HLD": 5,
       "LLD": 17
     },
-    "errors": []
-  }
+    "errors": [],
+    "readbacks": 9,
+    "post_test_comparison": "Only nine documentation files differ from tested source; checked before and after feature merge."
+  },
+  "merge_commit": "6951a1c368ee36dc52442a792b03f1279b74d3ff",
+  "pull_request_status": "merged_to_feature"
 }

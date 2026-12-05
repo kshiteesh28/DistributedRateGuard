@@ -31,7 +31,7 @@
     "implementation": "trusted_adapter_component_verified_full_runtime_acceptance_pending",
     "benchmarks": "not_run",
     "model_checking": "not_run",
-    "note": "PR29 qualifies trusted adapter/backend forwarding at sourcef7a7b16742a4ac85ad95f5b9ae28f6c409495e7a on run47461465835. Full lifecycle/fencing, runtime provenance/oracle joins and release gates remain open; PR13-to-main stays unmerged."
+    "note": "PR29 merged as6951a1c368ee36dc52442a792b03f1279b74d3ff after exact-source run47461465835, independent scoped acceptance and nine-document readback. Code/build/tests remain identical to sourcef7a7b16742a4ac85ad95f5b9ae28f6c409495e7a. Full lifecycle/fencing, runtime provenance/oracle joins and release gates remain open; only finalPR13 is open, targeting main."
   },
   "constraints": [
     "Single Docker Linux VM/shared verified CLOCK_MONOTONIC provenance.",
@@ -891,10 +891,6 @@
         "verification": "Tester independently fetched completed successful exact-head run metadata. Master decoded detailed counts, manifest identity, artifact digest and source hashes.",
         "full_story_acceptance": false
       },
-      "evidence": "docs/evidence/RG-009-A.md",
-      "contract": "docs/contracts/adapter-forwarding-v1.md",
-      "verification_json": "docs/evidence/RG-009-A/verification.json",
-      "pull_request_status": "verified_ready_for_feature_merge",
       "documentation_checks": {
         "relative_links": 197,
         "fenced_blocks": 18,
@@ -907,8 +903,15 @@
           "HLD": 5,
           "LLD": 17
         },
-        "errors": []
-      }
+        "errors": [],
+        "readbacks": 9,
+        "post_test_comparison": "Only nine documentation files differ from tested source; checked before and after feature merge."
+      },
+      "merge_commit": "6951a1c368ee36dc52442a792b03f1279b74d3ff",
+      "pull_request_status": "merged_to_feature",
+      "evidence": "docs/evidence/RG-009-A.md",
+      "contract": "docs/contracts/adapter-forwarding-v1.md",
+      "verification_json": "docs/evidence/RG-009-A/verification.json"
     }
   },
   "next_actions": [
