@@ -1,20 +1,24 @@
 # DistributedRateGuard — Low-Level Design
 
-**Revision:** 5 · **Date:** 2026-11-12 · **Status:** Proposed design; implementation/evidence pending  
-**Current source branch:** `main` (the review design has been merged)  
-**Binding sources:** [PRD revision 8](PRD.md), [SRD revision 5](SRD.md)  
-**Architecture input:** [proposed HLD revision 4](HLD.md), delivered with this LLD.  
+**Revision:** 18 · **Date:** 2026-12-05 UTC · **Status:** Proposed design with component implementations; strict RPC and trusted adapter qualification have separate evidence; full runtime/deployment and release gates remain open
+**Current source branch:** `feature/distributed-rateguard`; layout contract on `feature/RG-006-epoch-artifact-layout`
+**Binding sources:** [PRD revision 8](PRD.md), [SRD revision 5](SRD.md)
+**Architecture input:** [proposed HLD revision 5](HLD.md), delivered with this LLD.
+**Revision input:** LLD revision17 from feature/distributed-rateguard at d75a2e909c7c389566606914bae9df62d6123f7c.
+**Component input:** PR24 corrected source `b26d4fa4aa8e6e6a9126d83e1299217431594a5a`, branch `feature/RG-011A-strict-sequence-oracle`; selected contract [revision 2](contracts/strict-sequence-oracle-v1.md). [Exact-source component verification](evidence/RG-011-A.md) passed on run 46169772434.
+**Component input:** Docker inspect/stop and process-probe source on review branch `feature/RG-006-docker-process-control`; source `dbc1f8fbb3d5d4fc9bc4c59286e2a05e82ee021b`; [scoped component qualification](evidence/RG-006-H.md) passed on run 46103748414.
+**Selected contract input:** `docs/contracts/epoch-artifact-layout-v1.md` from `feature/RG-006-epoch-artifact-layout` (blob `9e262317fd7ea029b48723805bf7b063d1bb78c5`).
 **Input blob identities before principal review (historical):** PRD `04456d95ed2474700198361db2314c50a73cb300`; SRD `dd82770809e1a56900336070404360c33b3b08a2`; HLD `fb835c70b4d53f1f4bf980dde1f0cd3065212cf3`.
 
 ## 1. Scope and implementation status
 
 This LLD serves implementers and reviewers of a tenant admission service. A delivers strict quota decisions, B delivers deterministic replay and evaluation, and C delivers fixed-Q credits and independent model/history validation. PRD-013 live policy changes and PRD-014 long-operation permits remain deferred. Multi-host operation, transparent failover, automatic credit reclamation, and continuous cross-epoch quota guarantees are excluded.
 
-The repository root inspected on main contains README and docs; all implementation paths below are proposed. There is no established build layout to preserve. PRD/SRD are binding; SRD §8 explicitly supersedes historical open decisions. The HLD's in-memory authority is a proposal conditional on integrity/fencing decisions. This LLD proposes interfaces and synchronization; §15 lists implementation gates rather than silently resolving product behavior. No code, tests, model checks, benchmarks, or deployment are claimed.
+The implementation feature contains component code for RuntimeOwner, InitialEpochClaim, BootstrapInventory, BootstrapStore, BootstrapRecoveryReader, the pure epoch-artifact layout helper, Docker inspect/stop control and Linux recorded-process probing; their boundaries are listed in §17.1 and §21. The PR23 control/probe code has passed scoped native qualification on run 46103748414; it is not composed into participant activation. Container launch, complete supervisor lifecycle, and successor-epoch recovery remain integration work. PRD/SRD are binding; SRD §8 explicitly supersedes historical open decisions. The HLD's in-memory authority is a proposal conditional on integrity/fencing decisions. This LLD distinguishes component qualification from integration: PR23 component CI/native qualification passed, but full lifecycle and release acceptance, benchmarks, production deployment, and complete fencing are not claimed.
 
 ## 2. Modules and dependency graph
 
-All paths in this table are **proposed**. Public means a process boundary; internal means a C++ library boundary.
+Public means a process boundary; internal means a C++ library boundary. Rows labeled implemented identify component code present on the integration feature; the remaining rows are proposed or partially implemented and do not imply end-to-end acceptance.
 
 | Module/path | Boundary; dependencies | State owned; source |
 | --- | --- | --- |
@@ -25,8 +29,16 @@ All paths in this table are **proposed**. Public means a process boundary; inter
 | `src/admission/` | Public CheckAdmission; policy, authority client, credits | Bounded in-flight calls; FR-005/006/010 |
 | `src/authority/` | Internal strict/grant engine plus internal gRPC | Buckets, grant journal, tenant transition order; FR-002/015 |
 | `src/credits/` | Internal; authority client, clock | Fixed-slot confirmed credit and pending sequence; FR-014–018 |
-| `src/supervisor/` and `src/supervisor/witness.*` | Local CLI/control and authenticated witness protocol; process controller, manifest, journal | Independent expected image, journal, inventory and epoch lifecycle; FR-001/007/008 |
-| `adapter/` | Public sample API; admission client | Forwarding attempt state; FR-006 |
+| `src/supervisor/` and `src/supervisor/witness.*` | Local CLI/control and authenticated witness protocol; manifest, journal and lifecycle orchestration | Independent expected image, journal, inventory and epoch lifecycle; FR-001/007/008; supervisor integration proposed |
+| `src/supervisor/runtime_owner.h/.cpp` | Internal; POSIX filesystem and lock ownership | One configured runtime-root owner, anchor/lock identity, fresh/recovery mode, one-use initial claim; implemented component |
+| `src/supervisor/unix_http_transport.h/.cpp`, `http1_parser.h/.cpp` | Internal bounded local Docker HTTP transport and pure parser | Immutable socket binding, per-call descriptors and atomic in-flight cap; component code present, verification tracked separately |
+| `src/supervisor/bootstrap_inventory.h/.cpp` | Internal immutable value model and canonical codec | Fixed planned roster, observed process identities, monotonic revision and recovery latch; implemented component |
+| `src/supervisor/bootstrap_store.h/.cpp` | Internal; RuntimeOwner claim, BootstrapInventory, POSIX durable file operations | Initial epoch intent creation, revision/digest CAS, last durable snapshot and candidate data handoff; implemented component |
+| `src/supervisor/epoch_artifact_layout.h` | Pure internal path/name utility; no filesystem access or state | Shared epoch artifact names and checked epoch-directory parse/format; no ownership or fencing capability |
+| `src/supervisor/bootstrap_recovery_reader.h/.cpp` | Internal read-only diagnostic scan; recovery-mode RuntimeOwner, BootstrapInventory and ManifestCodec | Bounded scan contract covers recorded intents and optional manifest-store artifacts, including pending identities; bootstrap/optional-manifest reader component code is present; full orchestration pending |
+| `src/supervisor/epoch_gate.h` | Internal lifecycle gate and legacy `IProcessController` interface | Fixed single-epoch candidate, commit leases, generic stop/inspect seam and local phase; component-verified, not durable successor authorization; not implemented by the PR23 recovery controller |
+| `src/supervisor/manifest_store.h/.cpp` | Internal POSIX manifest store | Prepared/Active/Draining/Closed manifest snapshots and recovery-only existing open; component-verified, not launch or exit proof |
+| `src/adapter/`, `src/backend/` | Trusted embedding API; pinned admission client, epoch gate, bounded events | Opaque context proof, bounded handler IDs and forward CAS; FR-003/005/006/009; see §27 |
 | `src/events/` | Internal; bounded recorder/export | Event buffers and bounded aggregate metrics; FR-009 |
 | `tools/loadgen/`, `tools/report/` | Offline CLI; traces and manifest | Schedule, paired samples, gate calculations; FR-013/019 |
 | `tools/replay/` | Offline CLI; independent arithmetic/model | Comparison output; FR-011/012 |
@@ -238,7 +250,7 @@ The witness appends an ordered hash-chained journal, with flush before acknowled
 
 The witness detects declared single-record deletion, version rollback and inconsistent grant results before subsequent authority use. It is not a claim to detect coordinated corruption of both independent images or malicious rollback of the whole host; such evidence is UNKNOWN. Witness/supervisor loss terminates the authority incarnation and blocks reset until all old processes are confirmed stopped. Crash-window, acknowledgment-loss, journal corruption and record-rollback checks are mandatory evidence before this mechanism can satisfy FR-008/AT-09. Added coordination and flush cost may miss performance gates; thresholds must not be reduced to conceal it.
 
-**A-03 — lifecycle recovery:** One supervisor holds an exclusive local runtime lock and durably records exact container IDs, boot identity and PID start identities before launching each participant. No participant is unregistered or automatically restarted. Confirm stop with runtime inspect plus OS exit evidence for the recorded identity; a reused PID or an absent response is not proof. Supervisor death does not permit a new supervisor to resume service: recovery loads the last inventory, fences/stops every recorded participant including the old authority and witness, confirms exit, then creates a new epoch. On host reboot, verified changed kernel boot identity proves old kernel processes cannot survive, but the supervisor still inventories/stops any newly auto-started containers before activation. Unreadable or untrusted inventory blocks reset until a controlled complete VM shutdown provides positive fencing evidence. A stop command is monotonic and idempotent by operation ID; activation is never inferred from a partially written manifest.
+**A-03 — lifecycle recovery:** One supervisor holds the exclusive lock for the deployment's single trusted runtime root across epoch creation, serving and recovery. Before starting a participant, durably record its exact created/stopped container ID, role, slot/incarnation, epoch and policy binding in a launch-intent artifact. OS creation enters a non-serving bootstrap phase. After start, obtain and verify the exact host PID, PID-start identity, boot/time-namespace provenance and container identity while admission remains disabled. Persist those observations before acknowledging activation. Complete inventory, policy, clock, trust and witness readiness are required before the epoch becomes ACTIVE; adapters activate last. No participant is unregistered or automatically restarted. Recovery from supervisor loss reads every recorded intent, including containers whose process identity was never completed, stops each exact container/process and verifies exit before any successor epoch. Existing ownership or manifest acquisition never adopts serving state. Host reboot requires verified changed boot identity plus inventory and cessation of any auto-started containers. Missing or untrusted intent/inventory blocks reset until controlled complete-VM shutdown supplies positive fencing evidence. Stop operations remain monotonic and idempotent by operation ID; partial writes never authorize activation.
 
 
 ## 9. mTLS and authorization
@@ -321,7 +333,7 @@ Inject internal ClockSource/ProvenanceProvider, authority port, fault-capable RP
 | 002–003 | FR-002/003; NFR-001 | Strict engine/D3, exact permissive bucket decision | AT-02–04/21 |
 | 004 | FR-004; NFR-002 | Separate tenant state, noisy-tenant service | AT-05/22 |
 | 005 | FR-005/006 | API/adapter, deadlines and forwarding CAS | AT-06/07 |
-| 006 | FR-011/012 | Independent replay, complete trace/comparison | AT-12 |
+| 006 | FR-011/012 | RG-011A StrictSequenceOracle for typed synthetic ordered decisions; RG-011B ReplayModel/CLI remains future Release B | AT-12; no runtime provenance PASS |
 | 007–008 | FR-001/003/007/008 | Lifecycle/identity, no unsafe restart | AT-01/04/08/09 |
 | 009 | FR-009 | Event owners and reconciliation | AT-10 |
 | 010–012 | FR-013; NFR-003/006/007 | Generator/report, p99 and clean reproductions | AT-13/23/25 |
@@ -447,7 +459,7 @@ The recorded semantic findings are resolved in this revision. Conformance tests,
 
 ## 17. Class design and construction contracts
 
-All classes/files below are **planned**. C++20 is the implementation language baseline; use std::variant<T,Error> as Result<T>, not an undeclared exception convention or C++23-only std::expected. Error has category, stable code, retry disposition, commitment (NotCommitted/Possible/Committed) and optional bounded diagnostics; no credential values. Constructors return validated factories when validation can fail. Runtime dependencies outlive services and are injected by reference; no hidden global mutable state.
+Unless marked implemented, classes/files below are **planned**. C++20 is the implementation language baseline; use std::variant<T,Error> as Result<T>, not an undeclared exception convention or C++23-only std::expected. Error has category, stable code, retry disposition, commitment (NotCommitted/Possible/Committed) and optional bounded diagnostics; no credential values. Constructors return validated factories when validation can fail. Runtime dependencies outlive services and are injected by reference; no hidden global mutable state.
 
 ### 17.1 Class ownership and interfaces
 
@@ -462,16 +474,25 @@ Signatures are contract sketches; strong domain types and cancellation/deadline 
 | LinuxMonotonicClock / src/platform/clock_linux.h | Verified boot/namespace/clock identity | Implements IClock; syscall/provenance/backwards failures return typed integrity error |
 | PeerAuthenticator / src/security/peer_authenticator.h | Immutable trust registry + trusted wall-time provider | Authenticate(TransportPeer)→Result<AuthenticatedPeer>; role/SAN/EKU/expiry checked every RPC |
 | AuthorizationResolver / src/security/authorization.h | PolicySnapshot reference | Resolve(peer,tenant,operation)→Result<AuthorizedOperation>; sole constructor of trusted operation/cost |
-| EpochGate / src/supervisor/epoch_gate.h | Atomic observed phase + epoch identity | ObserveDrain, PermitCommit(expectedEpoch), Phase; transitions monotonic ACTIVE→DRAINING→CLOSED |
+| EpochGate / src/supervisor/epoch_gate.h (component-verified) | Mutex-protected shared fixed-epoch candidate, lifecycle phase, in-flight commit count; injected `IProcessController` | Create, Activate, TryAcquireCommitPermit, BeginDrain, FenceAndClose, phase; PreActivation→Active→Draining→Closed. This gate is local to one candidate and cannot authorize a successor epoch |
+| IProcessController / src/supervisor/epoch_gate.h (implemented interface only) | Abstract boundary injected into EpochGate; no concrete Docker implementation | RequestStop(exact participant, operation ID), Inspect(exact participant); errors/unknown states do not count as positive exit |
+| RuntimeOwner / src/supervisor/runtime_owner.h + runtime_owner.cpp (implemented component) | Exclusive lock and immutable anchor for one configured runtime root; process identity and owner validation | CreateNew, OpenExisting, ValidateOwnership, ClaimInitialEpoch; existing roots are recovery-only and cannot mint a fresh claim |
+| InitialEpochClaim / src/supervisor/runtime_owner.h (implemented component) | Move-only one-use capability retaining the RuntimeOwner lock state | Supplies validated domain/epoch ownership and a duplicated root descriptor; proves neither process launch nor fencing |
+| BootstrapInventory / src/supervisor/bootstrap_inventory.h + bootstrap_inventory.cpp (implemented component) | Immutable planned roster, observations, canonical digest inputs, revision and recovery state | Create, RecordIdentity, RequireRecovery, ReadyCandidate; exact replay is idempotent, identity mismatch irreversibly requires recovery |
+| BootstrapStore / src/supervisor/bootstrap_store.h + bootstrap_store.cpp (implemented component) | InitialEpochClaim plus durable per-epoch intent file and last committed snapshot | CreateNew, RecordIdentity(revision,digest CAS), ReadyCandidate; distinguishes NotVisible, Durable and VisibleDurabilityUnknown; uncertainty blocks further writes |
+| BootstrapRecoveryReader / src/supervisor/bootstrap_recovery_reader.h + bootstrap_recovery_reader.cpp (component code present) | Read-only bounded scan; recovery-mode RuntimeOwner, bootstrap decoder, and manifest codec | `Read(owner,test_io) → variant<shared_ptr<const BootstrapRecoverySnapshot>, RecoveryReaderFatal>`; returns diagnostic inventories/manifests/issues, including pending process identities; no claim, candidate, store, stop proof or fencing capability |
 | TenantLedger / src/authority/tenant_ledger.h | Mutex, immutable identity, bucket, fixed grant-result array, version, reservation state | BeginReservation→Result<TenantReservation>; ReadSnapshot; no public balance setter |
 | TenantReservation / src/authority/tenant_reservation.h | Move-only reservation token, original version/snapshot, phase | ValidateSnapshot, CommitCandidate, CompleteAck, Fail; only this token can change the reserved tenant |
 | BucketMath / src/authority/bucket_math.h | Stateless production arithmetic | Refill, Decide, RetryDelay; checked 128-bit D3 arithmetic, never accesses clock or global state |
 | IStateWitness / src/authority/witness_port.h | Abstract authority boundary | Validate, Commit, QueryAck; exact identity/fingerprint/version per §16.1 |
-| LocalStateWitnessClient / src/authority/local_witness_client.h | Unix-socket client bound to supervisor identity; implements IStateWitness | Validate, Commit, QueryAck; authenticates expected server and keeps exact transaction fingerprint |
+| LocalWitnessClient / src/authority/local_witness_client.h | Unix-socket client bound to supervisor identity; implements IStateWitness | Validate, Commit, QueryAck; authenticates expected server and keeps exact transaction fingerprint |
 | WitnessServer / src/supervisor/witness_server.h | Supervisor-owned local socket; refs peer identity, WitnessStateMachine and JournalWriter | Dispatch validated authority requests; reject unrelated process identity before touching witness state |
-| DockerProcessController / src/supervisor/docker_process_controller.h | Implements IProcessController using local runtime API and recorded identities | Start, InspectIdentity, Stop, ConfirmExited; never infer exit from missing network reply |
-| WitnessStateMachine / src/supervisor/witness_state.h | Independent expected tenant images and last acknowledgments; own arithmetic validator | ValidateSnapshot, ValidateTransition, PublishAck; cannot import BucketMath as its validator |
-| JournalWriter / src/supervisor/journal_writer.h | Single joined worker, append fd, chain/index, fixed queue and 2 GiB budget | AppendAndFlush→Result<DurableAck>; ack only after flush; no active-epoch recovery |
+| `IRecoveryProcessController` / `src/supervisor/docker_process_controller.h` | Internal bounded recovery-control port; borrowed clock outlives calls | `Inspect(exact pending/observed target, deadline, cancel)` and `RequestStop(target, operation ID, deadline, cancel)`; unknown/mismatched evidence never counts as exit; no start, activation, retry, or successor authorization |
+| DockerProcessController / `src/supervisor/docker_process_controller.h/.cpp` (component code present; scoped native qualification passed, run 46103748414) | Owns bounded Unix transport and process probe; explicit API version and fixed socket/proc configuration | Implements `IRecoveryProcessController`; exact-ID/eight-label Inspect and one SIGTERM stop request; ACK is not exit evidence; no automatic stop retry |
+| `IRecordedProcessProbe` / `src/platform/linux_process_probe.h` (component code present; scoped native qualification passed, run 46103748414) | Read-only process evidence; qualified observer PID namespace, boot identity and recorded clock identity | `Check(recorded PID/start ticks, deadline, cancel)`; PID-directory ENOENT requires pidfd-open ESRCH plus provenance rechecks; returns point-in-time evidence only |
+| ContainerLauncher / proposed `src/supervisor/container_launcher.h` | Future supervisor-owned launch boundary; exact durable inventory and owner gate | Create/register/start non-serving participants; no implementation or launch-fencing guarantee exists in PR23 |
+| WitnessStateMachine / src/supervisor/witness_state.h/.cpp (strict component source) | Fixed independent tenant images, reservations and last/pending immutable commit; owns real JournalWriter | Create, Validate, Commit, AbortBeforeCommit, QueryAck, ExpectedImage, draining; only acknowledged state publishes, no active recovery |
+| JournalWriter / src/supervisor/journal_writer.h/.cpp (strict component source) | Borrowed RuntimeOwner/clock; exclusive private file, joined worker and bounded queue | CreateNew, AppendAndFlush, QueryAck, draining; actual file/parent sync, durable record receipts, no same-epoch reopen |
 | AuthorityEngine / src/authority/authority_engine.h | Preloaded TenantLedger objects; refs clock, witness, policy, gate, recorder | StrictCheck, AllocateCredit, ReplayGrant; private shared ExecuteTransition follows reservation/ack protocol |
 | IAuthorityClient / src/admission/authority_client.h | Abstract replica dependency | Check, Acquire, ResolveGrant; deadline/cancel propagation; automatic transport retry disabled |
 | GrpcAuthorityClient / src/admission/grpc_authority_client.h | RAII channel/stub + registered identity | Implements client; maps raw transport loss to Possible commitment |
@@ -481,16 +502,71 @@ Signatures are contract sketches; strong domain types and cancellation/deadline 
 | AuthorityService / src/authority/authority_service.h | Internal gRPC facade; refs auth and AuthorityEngine | StrictCheck and AcquireCredit RPCs; only registered replica identity can call |
 | ForwardAttempt / adapter/forward_attempt.h | Attempt ID, deadline, atomic Pending/ForwardStarted/Expired/Failed | TryForwardTransition; exactly one CAS winner; does not retry backend automatically |
 | SampleAdapter / adapter/sample_adapter.h | Trusted fixture mapping and bounded active ForwardAttempt objects | Handle; derive authorized context, call admission, enforce receipt/epoch/deadline, never replay after crash |
-| ManifestStore / src/supervisor/manifest_store.h | Supervisor-owned directory/lock fd; immutable validated manifest snapshots | Load, AtomicReplace; fsync/rename/dir-fsync failures prevent activation; no anti-rollback claim from rename |
-| IProcessController / src/supervisor/process_controller.h | Abstract local runtime boundary | Start, InspectIdentity, Stop, ConfirmExited; identity includes boot/container/PID-start values |
+| ManifestStore / src/supervisor/manifest_store.h/.cpp (component-verified) | Caller-supplied directory/lock fd; immutable validated manifest snapshots | CreateNew, OpenExisting, snapshot, digest, Transition; existing opens are recovery-only; caller must compose the exact `<root>/epoch-<id>/manifest-store` path under validated global ownership; layout strings do not grant path authority; fsync/rename/directory-fsync uncertainty blocks writes; no anti-rollback claim from rename |
 | EpochSupervisor / src/supervisor/epoch_supervisor.h | Exclusive control thread, inventory/operation state, WitnessStateMachine, JournalWriter | StartEpoch, Drain, FenceAndClose, RecoverAfterCrash; never adopts old ACTIVE epoch |
 | EventRecorder / src/events/event_recorder.h | Fixed run-wide budget, producer sequences and reserved slots | Reserve→Result<EventReservation>, Publish, SealIncomplete; no identifiers as metric labels |
 | HistoryExporter / src/events/history_exporter.h | Bounded streaming file writer | Export with count/hash/complete markers; cleanup follows D7; missing producer seal yields incomplete |
 | TraceGenerator / tools/loadgen/trace_generator.h | Immutable workload spec and integer index | Next; exact PRD-026 schedule, no output-dependent retry/routing |
 | BenchmarkRunner / tools/loadgen/runner.h | Open-loop scheduler and pinned manifest | RunPair; scheduled membership, 50 ms settlement, counts and invalid-run reasons |
-| ReplayModel / tools/replay/reference_model.h | Independent pure model state | ApplyOffered, ComparePolicies; no production BucketMath/AuthorityEngine imports |
+| StrictSequenceOracle / tools/replay/reference_model.h (PR24 component verified; run 46169772434) | Pure in-memory typed strict-sequence input/expected-result model; owns no runtime or product state | `Run(const StrictScenario&) noexcept → RunResult`; independent implementation, no production math/policy/service imports |
+| ReplayModel / tools/replay/replay_model.h (future Release B) | Full offered-trace replay state | ApplyOffered, ComparePolicies, first divergence; separate from the RG-011A sequence oracle |
+| ReplayCLI / tools/replay/main.cpp (future Release B) | Trace I/O and deterministic report orchestration | Parse versioned replay inputs, call the future ReplayModel and publish complete outputs; not part of RG-011A |
 | HistoryChecker / tools/history_checker/checker.h | Independent parser/model/config | Check, ExplainCounterexample; prefix interval check plus serial/provenance validation; UNKNOWN on missing evidence/resource limit |
 | ModelHarness / model/runner | Pinned external model-check tool/config | EnumerateDeclaredBounds, Mutate, ExportCounterexample; tool output cannot self-certify production code |
+
+The recovery-reader dependency boundary is read-only:
+
+```mermaid
+classDiagram
+  class RuntimeOwner {
+    +OpenExisting(root, domain)
+    +mode()
+    +ValidateOwnership()
+    +DuplicateRootFd()
+  }
+  class BootstrapStore {
+    +CreateNew(claim, plan)
+    +RecordIdentity(revision, digest, observed)
+    +ReadyCandidate()
+  }
+  class BootstrapRecoveryReader {
+    +Read(owner, test_io)
+  }
+  class BootstrapRecoverySnapshot {
+    +domain_id
+    +scan_complete
+    +epochs
+    +issues
+    +issues_truncated
+  }
+  class RecoveryEpochDiagnostic {
+    +directory_name
+    +intent_identity
+    +canonical_digests
+    +issues
+    +issues_truncated
+  }
+  class BootstrapInventory {
+    +records()
+    +recovery_required()
+  }
+  class ManifestV1 {
+    +candidate
+    +phase
+    +generation
+  }
+  BootstrapRecoveryReader ..> RuntimeOwner : validates mode and duplicates root
+  BootstrapRecoveryReader ..> BootstrapInventory : bounded intent decode
+  BootstrapRecoveryReader ..> ManifestV1 : bounded manifest decode
+  BootstrapRecoveryReader --> BootstrapRecoverySnapshot : diagnostic result
+  BootstrapRecoverySnapshot o-- RecoveryEpochDiagnostic : per-epoch results
+  RecoveryEpochDiagnostic o-- BootstrapInventory : optional intent model
+  RecoveryEpochDiagnostic o-- ManifestV1 : optional manifest model
+  BootstrapStore *-- InitialEpochClaim : consumes and retains lock capability
+  BootstrapStore ..> BootstrapInventory : durable initial writes
+```
+
+The shared `epoch_layout_v1` helper is a pure header utility, not a service or capability. It defines the literal names `epoch-`, `intent.json`, `intent.tmp`, `manifest-store`, `owner.lock`, `manifest.json`, and `manifest.tmp`, plus checked `ParseEpochDirectoryName` / `FormatEpochDirectoryName` functions. Parsing accepts only the exact `epoch-<32 lowercase hexadecimal digits>` form for a nonzero ID; formatting rejects a zero ID and reports allocation failure. BootstrapStore, BootstrapRecoveryReader, and ManifestStore reuse these names. The helper performs no filesystem checks and cannot grant path ownership.
 
 ### 17.2 Construction, lifetime and threading
 
@@ -500,12 +576,17 @@ TenantReservation is move-only. Destruction before CommitCandidate cancels reser
 
 JournalWriter owns its descriptor and joined worker exclusively. Queue capacity is fixed at 1,024 transition records, each bounded to 16 KiB; reservation/queue acquisition occurs before commit so overload cannot silently strand a postcommit append. Per-tenant ordering and durable indices are maintained; batching never changes commit timestamps. Grant result snapshots contain ≤8 fixed-slot records, so encoding must be size-validated at startup; configuration whose transition record cannot fit is rejected before traffic. Existing in-flight records finish or become uncertain when the 2 GiB cap/IO failure occurs. Supervisor continues to account old credit holders until CLOSED.
 
-AuthorityService exposes both the strict internal check and credit grant port. AdmissionService never exposes the witness socket or a balance-reset endpoint. Only Supervisor constructs a new epoch and authority identity; local mutexes cannot authorize a second authority instance. IProcessController positively verifies identity/exit; container names alone cannot prove fencing.
+AuthorityService exposes both the strict internal check and credit grant port. AdmissionService never exposes the witness socket or a balance-reset endpoint. Only Supervisor constructs a new epoch and authority identity; local mutexes cannot authorize a second authority instance. The `IProcessController` contract requires identity-bound stop/inspection evidence; the interface alone and container names alone do not prove that an OS process exited.
 
 ### 17.3 Class collaboration
 
 ```mermaid
 classDiagram
+  RuntimeOwner --> InitialEpochClaim : issues once for fresh root
+  BootstrapStore *-- InitialEpochClaim : consumes and retains
+  BootstrapStore --> BootstrapInventory : durable CAS snapshots
+  BootstrapInventory --> EpochCandidate : complete roster data only
+  EpochGate --> EpochCandidate : validates fixed candidate
   AdmissionService --> AuthorizationResolver
   AdmissionService --> IAuthorityClient
   AdmissionService --> CreditManager
@@ -514,27 +595,39 @@ classDiagram
   AuthorityEngine *-- TenantLedger
   TenantLedger --> TenantReservation
   AuthorityEngine --> IStateWitness
-  IStateWitness <|.. LocalStateWitnessClient
-  LocalStateWitnessClient --> WitnessServer
+  IStateWitness <|.. LocalWitnessClient
+  LocalWitnessClient --> WitnessServer
   WitnessServer --> WitnessStateMachine
   IAuthorityClient <|.. GrpcAuthorityClient
-  IProcessController <|.. DockerProcessController
+  DockerProcessController ..|> IRecoveryProcessController
+  EpochSupervisor --> IRecoveryProcessController
+  EpochSupervisor ..> ContainerLauncher : future launch integration
   EpochSupervisor *-- WitnessStateMachine
   EpochSupervisor *-- JournalWriter
   EpochSupervisor --> ManifestStore
   EpochSupervisor --> IProcessController
   AuthorityEngine --> IClock
   CreditManager --> IClock
+  class StrictSequenceOracle {
+    +Run(StrictScenario const&) RunResult
+  }
+  class ReplayModel : Future Release B
+  class ReplayCLI : Future Release B
+  StrictSequenceOracle ..> StrictScenario
+  StrictSequenceOracle ..> StrictSequenceResult
+  ReplayCLI ..> ReplayModel
   SampleAdapter *-- ForwardAttempt
   AuthorityEngine --> EventRecorder
   CreditManager --> EventRecorder
 ```
 
-Class-level seam acceptance: substitute IClock, IAuthorityClient, IStateWitness and IProcessController through constructors only. Test duplicate RPC callbacks against ReplicaTenantCredits; injected mutation during reservation against TenantLedger/WitnessStateMachine; fsync/ack loss against JournalWriter/AuthorityEngine; forwarding races against ForwardAttempt; all stop/fencing outcomes against EpochSupervisor. Independent ReplayModel/HistoryChecker use only versioned artifacts and policy input, not production decision functions. Every proposed class maps to a story in [implementation stories](STORIES.md) and the machine-readable [context blocks](context-blocks.json).
+The `InitialEpochClaim` edge is a move-only capability that retains root-lock ownership; `BootstrapStore` consumes and owns it. `BootstrapInventory` can produce only complete candidate data. The diagram does not imply that `ReadyCandidate` activates the gate or authorizes a later epoch.
+
+Class-level seams: `EpochGate` retains its legacy `IProcessController` seam; the PR23 Docker component separately implements `IRecoveryProcessController`. Neither interface substitution nor a component observation grants successor authority. Test duplicate RPC callbacks against ReplicaTenantCredits; injected mutation during reservation against TenantLedger/WitnessStateMachine; fsync/ack loss against JournalWriter/AuthorityEngine; forwarding races against ForwardAttempt; lifecycle gate outcomes against EpochGate. Docker native qualification, supervisor composition, launch fencing, recovery and successor authorization remain open. The RG-011A `StrictSequenceOracle` is separate from the future Release B `ReplayModel`/`ReplayCLI` and the Release C `HistoryChecker`; none may reuse production decision functions as its oracle. Every proposed class maps to a story in [implementation stories](STORIES.md) and the machine-readable [context blocks](context-blocks.json).
 
 ### 17.4 Per-process composition
 
-SupervisorRuntime owns ManifestStore, DockerProcessController, EpochSupervisor, WitnessServer, WitnessStateMachine and JournalWriter. AuthorityRuntime owns TenantLedgers, AuthorityEngine/AuthorityService and LocalStateWitnessClient; it never shares a pointer to supervisor witness memory. ReplicaRuntime owns AdmissionService, CreditManager and GrpcAuthorityClient. AdapterRuntime owns SampleAdapter and its gRPC admission client. Evaluation tools own independent ReplayModel/HistoryChecker. ServiceRuntime refers to this per-process construction pattern; it is not one address space for all components. All cross-process transitions use the explicit authenticated ports.
+The proposed SupervisorRuntime composition is RuntimeOwner, BootstrapStore, BootstrapRecoveryReader, ManifestStore, EpochGate, DockerProcessController through `IRecoveryProcessController`, a future ContainerLauncher, EpochSupervisor, WitnessServer, WitnessStateMachine and JournalWriter. RuntimeOwner, InitialEpochClaim, BootstrapInventory, BootstrapStore, BootstrapRecoveryReader, DockerProcessController and the native recorded-process probe have component source present; PR23 scoped native qualification passed on run 46103748414. `IProcessController` remains the separate legacy interface declared in `epoch_gate.h`; DockerProcessController does not implement it. No current composition joins launch calls, activates participants, proves all processes stopped, or authorizes successor epochs. Full recovery orchestration, launcher, activation and successor-epoch recovery remain pending. AuthorityRuntime owns TenantLedgers, AuthorityEngine/AuthorityService and LocalWitnessClient; it never shares a pointer to supervisor witness memory. ReplicaRuntime owns AdmissionService, CreditManager and GrpcAuthorityClient. AdapterRuntime owns SampleAdapter and its gRPC admission client. Evaluation tools own independent ReplayModel/HistoryChecker. ServiceRuntime is a per-process construction pattern, not one address space for all components. All cross-process transitions use the explicit authenticated ports.
 
 Witness Validate pre-reserves a bounded journal queue slot and maximum record byte budget before returning permission to prepare a transition; no automatic eviction/lease expiry can remove it while the authority may commit. It is released only on explicit precommit abort, committed acknowledgment, or fenced epoch shutdown. This prevents postcommit capacity rejection from becoming an unrecorded ordinary overload. Duplicate Validate with identical transaction identity returns its existing reservation. Only crashes/I/O/integrity failures can invalidate a postcommit reservation, and those follow DRAINING/uncertainty rules.
 
@@ -543,4 +636,334 @@ Witness Validate pre-reserves a bounded journal queue slot and maximum record by
 
 PRD 8 / SRD 5 define the p99 population as all delivered attempts, including error responses; a missing response contributes the caller-deadline duration. The latency measurement begins at adapter receipt and ends at the first terminal application response or deadline. This prevents completion-only sampling from hiding timed-out calls.
 
-The implementation toolchain is intentionally not pre-pinned in this document: the current local path has documentation only and no verified Git checkout or Linux build environment. RG-001 must capture compiler, CMake, gRPC, Protocol Buffers, crypto, and model-tool versions from the actual supported build host and produce a successful reproducible build before the lock is treated as validated. This is a sequencing decision, not a guessed compatibility matrix. Clock, witness, fencing, and certificate tests remain required before activating enforcement services or claiming acceptance. No implementation or evidence is claimed here.
+The implementation toolchain and component evidence are tracked with the integration feature and RG-001 build records. A successful component build does not establish Docker runtime identity, participant activation, recovery fencing, performance gates, or release acceptance. Clock, witness, fencing, certificate, and end-to-end integration evidence remain required before activating enforcement services or claiming acceptance.
+
+
+## 19. RG-002 representation addendum — version 1
+
+[Canonical policy v1 revision 1](contracts/policy-v1.md) fixes the aggregate byte/JSON layout and finite startup parsing caps before codec implementation. It preserves D3 quotas, fixed membership, full-B initialization in §5, identity roles in §9, and release/deferred scope. The loader normalizes input order and rejects duplicates; a digest cannot depend on JSON iteration order. The public trust fingerprint belongs in canonical bytes; live CA/X.509 validation remains RG-004, so offline policy replay does not need exported certificates.
+
+The implementation uses immutable sorted vectors with binary-search lookups and no insertion for unknown IDs. This is a recorded implementation choice replacing the proposed hash-table estimate in §14: lookup is O(log T), with bounded T≤10,000; canonical bytes remain independent of this storage choice. Performance gates remain measurements, not assertions. The representation record is a versioned implementation decision; it does not claim the policy code or its acceptance evidence exists yet.
+
+
+## 20. RG-003 clock implementation addendum — version 1
+
+[Linux clock v1](contracts/clock-v1.md) fixes the internal provenance grammar, Linux namespace source checks, mandatory manifest matching and initial successful clock sample, and serialized sticky failure behavior before component acceptance. Namespace offsets describe the children namespace, so current/children device and inode must agree across all four startup snapshots. A process-leader startup probe precedes worker creation; runtime namespace changes are prohibited.
+
+Sampling uses the shared CLOCK_MONOTONIC source; lock direction is tenant transition → process clock. Factory success is clock-component readiness, not authority/replica activation: RG-006 must verify every participant and trusted manifest. Actual commit/deadline mapping remains RG-007/008 and strict UNKNOWN history semantics the RG-011A/005 Release A evidence gate, extended by RG-013 for C. Inadequate clock/history provenance cannot produce a safety PASS in A; this obligation is not deferred to the formal checker. A local or fork/exec smoke test alone cannot claim the Docker shared-clock premise or a quota bound. This addendum records implementation decisions, not completed tests or measured latency.
+
+## Startup ordering clarification — 2026-11-23
+
+Revision 5 of the HLD and revision 7 of the LLD clarify A-03 without changing PRD 8 or SRD 5. A PID-start identity becomes available after OS process creation. The previous pre-launch wording could not be implemented literally. The selected sequence preserves durable registration before process start and complete verified identity before serving.
+
+1. Hold ownership of the one configured runtime root. Fresh initialization requires a new root; existing acquisition enters recovery.
+2. Create stopped containers and persist the complete fixed launch plan before any container start.
+3. Start registered containers with admission disabled. Record exact runtime-observed identity and common clock provenance.
+4. Persist every identity. A failed or uncertain write keeps startup unavailable and requires recovery.
+5. Construct the complete epoch manifest and validate policy/trust/witness/clock readiness. Activate the epoch and acknowledge participants, with adapters last.
+6. After failure, fence every recorded container, including pending-identity entries. An omitted/missing record cannot be replaced by an empty inventory.
+
+```mermaid
+sequenceDiagram
+    participant S as Supervisor
+    participant D as Durable artifacts
+    participant R as Container runtime
+    participant P as Bootstrap participant
+    S->>R: Create stopped registered containers
+    R-->>S: Exact container IDs
+    S->>D: Persist fixed launch intents
+    D-->>S: Durable result
+    S->>R: Start non-serving bootstrap
+    R->>P: Create process
+    S->>R: Inspect exact process and clock identity
+    R-->>S: Verified identity observations
+    S->>D: Persist identity-complete inventory
+    D-->>S: Durable result
+    S->>S: Validate all epoch readiness gates
+    S->>P: Activate matching epoch and policy
+```
+
+Runtime ownership is global across epoch directories within the deployment's one trusted configured root. Different configured roots require deployment-level reconciliation before serving; changing that root while an old epoch may act cannot bypass fencing. A fresh ownership claim alone supplies no launch or durability proof. Bootstrap models supply no actual OS observation, authenticated control-channel or persistence guarantee. Those guarantees require the corresponding controller, durable store and participant integration tests.
+
+
+## 21. RG-006 implementation boundary — revision 9
+
+These components support PRD-007, PRD-024 and PRD-025 / FR-001, FR-007, FR-008 and FR-022. Component fixtures exercise ownership, intent and identity persistence; the end-to-end restart, state-integrity and fencing evidence in AT-08, AT-09 and AT-28 remains pending.
+
+The integration feature contains five bounded supervisor-side components:
+
+- **RuntimeOwner** (`src/supervisor/runtime_owner.h`, `src/supervisor/runtime_owner.cpp`) acquires exclusive ownership of one configured runtime root, validates its owner lock and immutable anchor, and distinguishes a newly created root from recovery-only opening. `ClaimInitialEpoch` can issue one move-only `InitialEpochClaim` from a fresh root. The claim retains owner state and provides the root descriptor only while ownership validates. It is not a successor-epoch or process-fencing token.
+- **BootstrapInventory** (`src/supervisor/bootstrap_inventory.h`, `src/supervisor/bootstrap_inventory.cpp`) is an immutable planned roster plus observed identity records. It binds domain, epoch, authority incarnation, policy digest, and expected clock identity. Revisions start at one, advance without wrapping on new observations/recovery latches, and remain unchanged for an exact duplicate observation unless recovery is already latched. A new observation at revision exhaustion cannot wrap and enters recovery-required state. Unknown or mismatched observations latch recovery-required state.
+- **BootstrapStore** (`src/supervisor/bootstrap_store.h`, `src/supervisor/bootstrap_store.cpp`) consumes the initial claim to create one epoch intent directory and its canonical inventory file. Updates use expected revision and digest as a compare-and-swap precondition. The returned visibility is `NotVisible`, `Durable`, or `VisibleDurabilityUnknown`; only a durable write advances the acknowledged in-memory snapshot. `store_error` reports persistence/ownership outcomes independently from `transition_status`: for example, a detected identity mismatch can be durably recorded as recovery-required while the transition reports the mismatch. An uncertain publication makes the store unavailable for further writes. `ReadyCandidate` checks ownership, canonical persisted bytes, domain/epoch binding, and complete observed inventory before returning candidate data.
+- **BootstrapRecoveryReader** (`src/supervisor/bootstrap_recovery_reader.h`, `src/supervisor/bootstrap_recovery_reader.cpp`) is the component reader for recovery diagnostics. `Read(const RuntimeOwner&, IRecoveryReaderIo*)` accepts only a valid `RecoveryRequired` owner, validates ownership, duplicates the root descriptor, scans bounded root/epoch entries, and validates ownership again. Fatal results are limited to wrong owner mode, invalid owner, unavailable root descriptor, and allocation failure. Other scan uncertainty is returned in an immutable `BootstrapRecoverySnapshot` with typed issues and truncation flags where allocation permits. The reader retains safely decoded inventories and their planned container IDs even when a record has no PID/start identity; it preserves historical clock/boot provenance and does not compare it with the current boot. It does not open a BootstrapStore, return an `EpochCandidate`, adopt an epoch, issue stop commands, prove exit, or authorize reset/activation.
+- **InitialEpochClaim** is a one-use ownership capability, not proof that a participant has started or stopped. `RuntimeOwner::OpenExisting` is recovery-only; the current code has no API to reopen an existing bootstrap intent for serving or to authorize a successor epoch. Any diagnostic read of an existing intent is not authority to serve or reset.
+
+The intended startup handoff is: after the controller confirms the fixed containers exist in a stopped state, persist their exact IDs and bindings before process start; start each container in a non-serving mode; inspect its exact host PID, PID-start identity, container identity and shared clock provenance; persist each observation; then obtain candidate data and continue through the remaining readiness gates. These ownership/bootstrap components implement durable roster/observation storage, candidate-data validation, and the diagnostic recovery reader only. They do not implement a Docker process controller, participant activation acknowledgment, authority/witness readiness, `ACTIVE` transition, stopping, positive exit confirmation, supervisor-crash recovery orchestration, or a fenced-successor authorization.
+
+A create operation that succeeds in the container runtime while persisting its returned container ID fails or becomes uncertain cannot be treated as an empty roster. Recovery remains blocked until the container is reconciled or the HLD/LLD-required controlled complete-VM shutdown supplies positive fencing evidence. No token or API currently proves that all prior participants are stopped and authorizes a successor epoch.
+
+### 21.1 BootstrapRecoveryReader v1 component contract
+
+The [bootstrap-only base contract](contracts/bootstrap-recovery-v1.md) is extended by [Epoch artifact layout v1](contracts/epoch-artifact-layout-v1.md) for optional manifest-store validation. Sources are PRD 8, SRD 5 and HLD 5 A-03. The bootstrap and optional-manifest reader components are implemented; full recovery orchestration/controller remains pending. Verification evidence is tracked separately, and this document makes no end-to-end recovery or fencing claim.
+
+**API and result semantics.** `BootstrapRecoveryReader::Read(const RuntimeOwner&, IRecoveryReaderIo*) noexcept` returns either `shared_ptr<const BootstrapRecoverySnapshot>` or `RecoveryReaderFatal`. The owner must be in `RecoveryRequired` mode and pass initial validation; otherwise the call returns a fatal outcome. The reader duplicates its root descriptor and revalidates ownership after scanning; later failure returns incomplete diagnostic evidence. The snapshot carries the domain, `scan_complete`, per-epoch diagnostics, global issues, and `issues_truncated`. An epoch diagnostic may include its canonical directory name and identity, intent identity, a safely decoded immutable `BootstrapInventory`, an optional safely decoded immutable `ManifestV1`, canonical digests, epoch-local issues, and an `issues_truncated` flag. File identities record device, inode, owner UID, link count, mode, size, mtime, and ctime. Arbitrary raw filesystem names and file contents are excluded.
+
+`scan_complete=true` means only that the bounded structural scan was stable and all examined artifacts were valid. It does not mean all planned participants have recorded process identities, that a previous write was durably synced, that an epoch was active, that any process exited, that rollback did not occur, or that reset/serve is safe. A structurally valid inventory may contain pending identities. Empty roots, missing or invalid intents, unknown entries, collisions, detected mutation, and every resource-limit/truncation condition make the scan incomplete. The result is diagnostic data only: it is not a `BootstrapStore`, `EpochCandidate`, `InitialEpochClaim`, stop/exit acknowledgment, fencing token, or successor authorization.
+
+**Scan order and validation.** The reader validates recovery-mode ownership and duplicates the root descriptor; it enumerates all root entries rather than choosing a newest epoch. It recognizes only canonical nonzero `epoch-<32 lowercase hex>` directories with owner-only `0700` permissions. An epoch directory contains `intent.json` and may contain `manifest-store`; absence of that directory is valid for a bootstrap-only structural scan and proves no activation state. The epoch child-entry cap includes both names. `intent.json` must be an owner-only `0600` regular single-link file within the existing 4 MiB inventory codec cap. If `manifest-store` exists, it must be owner-only `0700` and have no more than 16 entries; its only accepted entries are an empty, owner-owned regular single-link `0600` `owner.lock` and an owner-owned regular single-link `0600` `manifest.json`. The manifest has its own 4 MiB codec cap. It opens entries with no-follow and nonblocking flags. It records symlinks, special files, hard links, malformed names, unknown or temporary entries (`intent.tmp`, `manifest.tmp`), missing required files, invalid checksums/schema, domain or directory-epoch mismatch, and identity collisions across epochs as issues. Safely decoded sibling artifacts remain in the result when another artifact is invalid. A readable manifest remains in its epoch diagnostic even if the intent is missing, corrupt, or inconsistent, when remaining caps permit. It revalidates file/directory identities and entry listings around reads, repeats root enumeration, and validates ownership again. These checks detect observed changes; they are not an atomic filesystem snapshot or protection against a hostile same-UID writer. The scan never writes, repairs, removes, fsyncs, starts, stops, or adopts filesystem/process state.
+
+Every safely decoded inventory contributes each planned container ID as a diagnostic target, whether or not `identity_recorded` is true. PID and PID-start identity are included only when recorded. This preserves exact container targets for pending identities. If an intent is unreadable, malformed, missing, or absent, unknown targets may exist; the reader reports uncertainty and retains known targets from other valid artifacts rather than presenting a complete empty set. Historical boot/clock identity remains diagnostic evidence; decoding does not require it to match the current boot.
+
+If both artifacts decode, candidate comparison occurs only when `BootstrapInventory::ReadyCandidate` succeeds. Compare exact epoch ID, authority incarnation, policy digest, shared clock identity, and every participant identity, using canonical ordering by role, participant ID, and slot. Incomplete comparison data or any mismatch makes the scan incomplete; do not select the newer artifact or repair one from the other. Same-epoch duplicate representations that match are expected and are not cross-epoch collisions. `Prepared`, `Active`, `Draining`, and `Closed` are recorded metadata only; no phase, including `Closed`, proves process cessation. Manifest and intent checksums detect corruption only; they do not authenticate a writer, prove rollback freshness, or prove that a prior directory fsync completed.
+
+**Finite reader limits.** The component uses these fixed caps. Exceeding a cap retains collected evidence where possible, reports a limit/truncation condition, and forces `scan_complete=false`.
+
+| Resource | Limit | Overflow behavior |
+| --- | ---: | --- |
+| Epoch directories | 1,024 | Stop enumerating more epoch directories and report a limit issue |
+| Root entries (excluding `.` and `..`) | 4,096 | Truncate the root listing and report a limit issue |
+| Entries per epoch directory | 16 | Truncate that child listing and report an epoch issue |
+| Entries in `manifest-store` | 16 | Truncate nested listing and report an epoch issue |
+| Aggregate attempted intent and manifest bytes | 64 MiB | Shared budget before read/decode; failed attempts still consume budget |
+| Retained bootstrap and manifest participant records | 16,384 | Shared record budget; count both matching representations, preserve prior records, report a limit issue |
+| Global issues | 256 | Stop retaining issues and set `issues_truncated` |
+| Issues per epoch | 16 | Stop retaining local issues and set epoch `issues_truncated` |
+
+Each intent and manifest also obey its 4 MiB codec cap. These reader bounds do not amend product quota limits. Issue truncation, any resource cap, and allocation failure cannot become a clean scan. Matching bootstrap/manifest records in the same epoch do not collide; duplicate container or process identities across epoch directories remain conflicts.
+
+**Recovery handoff and remaining gates.** `EpochSupervisor` may use decoded container IDs as inputs to a future stop/reconcile operation, but it must independently inspect and positively confirm exit for each exact process/container. The reader cannot report “all stopped.” Unknown targets, missing/untrusted artifacts, or incomplete evidence block successor activation until reconciliation or the contracts' controlled complete-VM shutdown evidence. Full recovery orchestration, the Docker process controller, stop/exit evidence, participant activation, and successor-epoch authorization remain pending. Independent tests and pinned Linux/sanitizer CI evidence for the reader are required before component acceptance; no end-to-end recovery or fencing result is claimed.
+
+### 21.2 Epoch artifact layout v1
+
+The selected names and structure are specified in [Epoch artifact layout v1](contracts/epoch-artifact-layout-v1.md). The pure `epoch_layout_v1` utility is shared by BootstrapStore, BootstrapRecoveryReader, and ManifestStore: one canonical parser/formatter for nonzero epoch IDs and one source for all artifact name constants. Format/parse helpers produce or validate strings only. They do not validate filesystem ownership, authorize file access, prove an epoch is active, or issue any capability.
+
+The per-epoch layout is `epoch-<id>/intent.json`, optionally followed by `epoch-<id>/manifest-store/{owner.lock,manifest.json}`. BootstrapStore persists the launch intent before process start. ManifestStore may create a new private manifest-store directory only after the complete observed candidate exists; it cannot initialize an existing directory or adopt an ACTIVE epoch. These are separate durable transitions, not one transaction. `manifest.tmp` is uncertain evidence. The optional witness-journal.v1 file is recognized and structurally validated under the strict witness/journal v1 contract (LLD §24); other witness/recovery-operation names remain unrecognized and make the scan incomplete. Journal diagnostics grant no serving or recovery permission.
+
+The generic ManifestStore factory receives a caller-supplied directory and does not itself bind that path to the validated runtime root and epoch directory. Supervisor integration must construct exactly `<configured-root>/epoch-<formatted-id>/manifest-store` while holding and validating global RuntimeOwner ownership. Shared path constants are not path capabilities. This complete supervisor-to-manifest-store binding and the recovery controller remain unimplemented; layout conformance alone does not authorize serving, stopping, or successor creation.
+
+
+
+### 21.3 Docker Engine Unix HTTP transport — revision 11
+
+[Transport v1](contracts/docker-engine-unix-http-v1.md) supplies the internal local HTTP exchange used by the PR23 inspect/stop component (RG-006; PRD-007/024/025, FR-007/008/022). The transport itself does not interpret container identity/state or prove process control, and neither it nor the controller implements EpochSupervisor activation, orphan reconciliation or successor authorization. HLD 5 architecture and PRD 8/SRD 5 product semantics remain unchanged. The transport is outside admission/quota latency measurements.
+
+| Element | Ownership, lifetime and synchronization |
+| --- | --- |
+| `IUnixHttpTransport` | Internal interface; caller owns the transport and must finish calls before destruction |
+| Private `NativeUnixHttpTransport` | Owns canonical pathname and pinned socket device/inode/owner; immutable after factory construction; owns atomic active-call count |
+| `detail::ParseHttpResponse` | Pure complete-response parser; owns no cross-call state; input remains caller-owned; returned body is independently owned |
+| `IClock&` | Borrowed; must outlive transport and all calls; clock exceptions become `ClockFailure` rather than escaping a noexcept boundary |
+| Cancellation flag | Borrowed atomic; caller retains it until return; no detached worker or callback retains it |
+| Socket descriptor and wire buffer | Per-call RAII state, never shared; four calls maximum, no queue; no mutex held across I/O |
+
+**Exchange.** A caller supplies GET/POST, bounded origin-form target, future absolute monotonic deadline and cancellation flag. The transport generates fixed headers and an empty body. Each Linux call uses a fresh nonblocking close-on-exec AF_UNIX descriptor, revalidates pinned pathname metadata and checks peer credentials before writing. Production controller composition must fix socket owner/peer UID to 0; configurable UID fields are an internal native-test seam. There is no TCP/proxy/Docker-context lookup, CLI subprocess, redirect or automatic retry. A failed Unix connect with EAGAIN fails safely; only EINPROGRESS enters completion polling. Non-Linux factory use returns UnsupportedPlatform.
+
+**Bounds.** Target/request caps are 2,048/4,096 bytes. Header bytes/fields are 8,192/64; complete wire/decoded body caps are 512/256 KiB; chunk count/size-line caps are 4,096/128 bytes. At most 4 active exchanges are allowed; the fifth returns Overloaded before connecting or writing. Factory pins the configured canonical socket; missing/replaced socket or wrong owner/peer prevents dispatch. These are internal component bounds, not amendments to product tenant/queue limits.
+
+**Framing and outcomes.** The parser requires strict CRLF HTTP/1.0 or 1.1 and rejects informational responses, duplicate/ambiguous lengths/codings, folded headers, truncation, invalid chunks, extensions, nonempty trailers and trailing framed bytes. Exactly one Content-Length, chunked encoding, or EOF-delimited body is supported. This narrow Docker profile accepts 204/304 only with no transfer coding, absent/zero Content-Length and zero body. Every response requires EOF within the same deadline. Valid HTTP error/redirect statuses are returned as data and never followed; the Docker controller interprets only its allowed statuses (§21.4). Parser allocation failure maps distinctly to transport AllocationFailure.
+
+**Deadline and uncertainty.** Initial deadline must be future and at most 30 seconds away. Reads/writes and readiness waits use that absolute deadline, never restarted after interruption. Cancellation/clock/deadline are checked at I/O boundaries and again after parsing before allocation-free move of a successful response. Failures are known-unsent only until the first positive write; every later failure preserves request_possibly_sent=true. A possible stop dispatch requires higher-layer inspection/reconciliation; transport completion alone proves no stop, cessation or fence. No late result authorizes serving or forwarding.
+
+**Choice and evidence.** Direct local HTTP avoids CLI executable/environment selection and subprocess-tree cleanup; the cost is a deliberately limited, independently tested HTTP parser. Socket UID checks do not authenticate a particular daemon binary; trusted local rootful-daemon placement and actual API compatibility remain deployment qualification obligations. The transport never chooses an API version. Fake peers and synthetic version strings are not real Docker qualification. Independent parser/bounds/allocation and Linux socket/UID/replacement/cancel/deadline/concurrency/throwing-clock fixtures are separate from production functions. [RG-006-G evidence](evidence/RG-006-G.md) records actual run status and exclusions; no forced short-write or exact post-EOF scheduling-race result is implied by source review.
+
+
+### 21.4 Docker inspect/stop and recorded-process evidence component — revision 11
+
+The selected internal boundary is specified in [Docker process control v1](contracts/docker-process-control-v1.md), based on PRD 8, SRD 5 and HLD 5 A-03. Source is present on PR23 review branch `feature/RG-006-docker-process-control`; scoped native qualification passed on run 46103748414; [exact-source evidence](evidence/RG-006-H.md) records the accepted component run and limits. No PRD, SRD or HLD behavior is changed by this component.
+
+`IRecoveryProcessController` is a separate recovery-control interface in `src/supervisor/docker_process_controller.h`. `DockerProcessController` implements it in `src/supervisor/docker_process_controller.cpp`. It is not an implementation of the older `IProcessController` interface in `epoch_gate.h`; that legacy seam remains local to EpochGate. The recovery interface accepts a structurally valid exact target supplied by its future trusted supervisor caller: either a pending container binding or an observed container binding. Structural validation does not authorize arbitrary caller-selected containers.
+
+For Docker requests, the controller uses a canonical full 64-character container ID and checks all eight immutable identity labels against the expected binding. It requires an explicit numeric Engine API version qualified against the daemon's advertised minimum/maximum and at least v1.42; it does not choose a default, negotiate transparently, use container names/prefixes, follow redirects, invoke CLI tools, or retry. The production factory fixes a root-owned local Unix socket peer and native `/proc` probe; observer PID-namespace placement and rootful local-daemon use remain deployment qualifications, not facts inferred by the factory.
+
+`Inspect` yields positive `MatchedExited` only when the exact container ID and labels match, restart policy is disabled, state is exited, and Docker reports PID 0 with Running/Restarting false. A pending target can provide only `RuntimeOnlyPendingTarget` evidence. An observed target additionally requires `RecordedProcessAbsent` from the Linux process probe and yields `RuntimeAndRecordedProcessAbsent`; any unavailable, malformed, mismatched, zombie, reused-PID, hidden-proc or uncertain observation remains Unknown. For an observed PID, the probe checks recorded PID/start ticks, qualified observer namespace, boot identity, and recorded shared-clock identity. If the proc PID directory is ENOENT, absence is corroborated only when `pidfd_open` returns ESRCH and the boot/observer context rechecks match. A returned pidfd or any other error is Unknown. It does not signal, wait for, or adopt the process; a dead target's time namespace is not presented as freshly observed.
+
+`RequestStop` re-inspects the exact ID/labels before POST. A logically bound known container may still be drained despite bad PID/restart-policy evidence, but those conditions prevent positive exit classification. It sends one bounded SIGTERM request with the fixed one-second grace. A 204/304 result is only an acknowledgement; after every result, a future supervisor must separately inspect/reconcile. Any post-dispatch failure preserves possibly-sent uncertainty and cannot trigger an automatic retry; pre-dispatch failure is known-unsent only where the transport proves no request byte was written. Deadline, cancellation and clock health are rechecked before returning a positive result.
+
+This component owns transport/probe objects and per-call state only. It does not create or start containers, join in-flight launch requests, latch launch uncertainty, activate participants, drain all registered participants, prove a whole epoch CLOSED, recover/adopt an old epoch, or mint a fencing/successor token. The future `ContainerLauncher` and `EpochSupervisor` must be separately designed and integrated. Native Linux/Docker qualification, including actual container inspect/stop/exited transitions and constrained cleanup of only the exact test-owned container, passed for this component scope on run 46103748414. [Exact-source evidence](evidence/RG-006-H.md) records the accepted component run and limits. No full RG-006, end-to-end recovery, or fencing acceptance is claimed.
+
+
+## 22. RG-011A pure strict-sequence oracle — revision 12
+
+**Readiness handoff.** The accepted RG-011-A1 pure model and golden fixtures may be used as an input dependency for RG-008 development; that named component is not equivalent to full RG-011 completion, and the oracle remains test-support-only with no production reuse. RG-008 strict acceptance still depends on distinct RG-011-A2 runtime comparison/provenance evidence joining RG-003-D, RG-005, and RG-007/008 actual commit records. Until that complete evidence exists, the safety result is UNKNOWN and the Release A gate remains blocked. This clarifies the existing story dependency without changing the DAG or acceptance criteria.
+
+The selected test-support boundary is [Strict Sequence Oracle v1, revision 2](contracts/strict-sequence-oracle-v1.md), sourced from PRD 8, SRD 5 (D3/D4, FR-011/012/020, AT-12 and strict arithmetic FR-002/003, AT-02/03), HLD 5 and this LLD. The C++20 source is present at `tools/replay/reference_model.h` on PR24 branch `feature/RG-011A-strict-sequence-oracle`, source commit `b26d4fa4aa8e6e6a9126d83e1299217431594a5a`. The initial run 46169353785 failed during GCC test-harness compilation before CTest; it is not acceptance evidence. The correction isolates the allocation-failure injector under `tests/replay/failing_allocator.h/.cpp` and links it only to the resource-test executable; production model, assertions and compiler flags are unchanged. [Corrected exact-source run 46169772434](evidence/RG-011-A.md) passed 77 CTest groups in each of two clean builds,29 Python tests,12 matching generated files and 52 selected sanitizer groups. These are component results, not product release metrics. This component is A test support, not a delivered Release B replay product.
+
+**Ownership and type boundary.** `rateguard::replay::StrictSequenceOracle` is a stateless pure entry point over caller-owned `StrictScenario`; `Run` borrows a const scenario synchronously and callers must not mutate it concurrently. It does not copy the whole input trace or retain caller views. It returns either `StrictSequenceResult` with owned `StepResult` rows or one `ModelError`. Types include typed tenant/operation policy, an explicit initial bucket per tenant, ordered `SyntheticAttempt` rows, `Decision::{Allow,Limited,Invalid}`, optional `InvalidReason`, before/after `BucketView`, and optional retry nanoseconds. Invalid syntax/unknown-selector results are model decisions representing policy-invalid requests, not corrupted or omitted serialized trace records; full trace/wire completeness checking remains outside this slice. Malformed policy, state, order, chronology, resource overflow or implementation failure is a whole-run `ModelError`. A `ModelError` never exposes a partial prefix.
+
+**Validation and invalid-row semantics.** Validate in the contract order: finite resource caps; policy and identifier syntax; identifier uniqueness and exact initial-state membership/balances; contiguous ordinals and globally nondecreasing logical timestamps; then per-attempt classification. The per-attempt classification order is malformed tenant selector, unknown tenant, malformed operation selector, unknown operation. An oversized selector returns `ResourceLimit` before result copying. For a known tenant, check that the attempt time is not earlier than that tenant's current refill time before classifying the operation; even an invalid operation cannot hide a chronology regression. An invalid selector never creates, refills, or debits state. For known tenant plus invalid operation, before and after views are identical; an unresolved tenant has no bucket views. Unknown/extra/missing initial tenant membership maps to `MissingInitialState`; it never synthesizes a balance. Exact error precedence is structural phase order, then ordinal before time within an attempt.
+
+`ModelError` distinguishes `InvalidScenario`, `DuplicateIdentifier`, `MissingInitialState`, `InvalidInitialBalance`, `InvalidAttemptOrder`, `TimeRegression`, `ResourceLimit`, `ArithmeticInvariant`, `AllocationFailure`, and `InternalFailure`. `bad_alloc` becomes `AllocationFailure`; `length_error` becomes `ResourceLimit`; unexpected exceptions become `InternalFailure`, not an invented arithmetic defect. An empty attempt sequence with a valid nonempty policy and complete initial state yields an empty result, but proves no gate.
+
+**Strict transition math.** Use D3 exactly: `S=10^9` subunits per unit; integer units/nanoseconds; `1≤B,r≤10^9`, `1≤c≤B`, and `0≤balance≤B*S`. Cost derives only from the configured operation table. For known valid attempts, refill advances on both ALLOW and LIMITED; LIMITED debits nothing. To preserve implementation independence, the oracle uses divide-before-multiply saturation rather than production `BucketMath`'s direct refill product:
+
+```text
+cap = B*S
+headroom = cap - balance
+elapsed = now_ns - last_refill_ns
+ns_to_full = ceil(headroom / r)
+if elapsed >= ns_to_full:
+    available = cap
+else:
+    refill = checked_u128(r * elapsed)  // proven < headroom
+    available = checked_u64(checked_u128(balance + refill))
+if available >= c*S:
+    ALLOW; next_balance = available - c*S
+else:
+    LIMITED; next_balance = available
+    retry_ns = ceil((c*S - available) / r)
+next_refill_ns = now_ns
+```
+
+All products, additions and narrowing conversions are checked; no floating point or wraparound. Ceilings use quotient/remainder. Equal timestamps preserve caller ordinal and are never reordered. Golden sequence fixtures cover exact balance boundaries, weighted costs, saturation, partial refill, LIMITED time advance, ties, isolation, invalid selectors, maximum legal values and regressions. Fifteen fixed arithmetic transition vectors also match the existing independent Python reference.
+
+**Bounds and evidence scope.** The model cap is 1–10,000 tenants, 1–64 operations per tenant, 100,000 total operations, 128-byte identifiers and 0–1,000,000 attempts/results. Counts and identifiers are validated before result allocation; fixed record and identifier limits bound the model input/output shape, but no model byte-budget or production D6 cap is claimed. A one-million-row malformed-input resource-cap fixture tests only rejection/cap behavior; it is not one million valid attempts, runtime attempts, or a PRD performance/correctness gate.
+
+The PR24 review report lists 3 positive CTest groups, 11 generated/compiled negative controls that were rejected at runtime, 15 arithmetic vectors compared with the independent Python big-integer reference, and allocation-failure/resource-cap cases. `tests/replay/failing_allocator.h/.cpp` are test-only fault-injection support, not enforcement code. These are component test reports, not formal proof; the exact-source Linux run passed and successful mutation controls do not establish all executions safe. The independent C++ model imports none of production `BucketMath`, `PolicyLoader`, `AuthorityEngine`, clock, event recorder or service code. It performs no I/O, hashing, wire parsing, CLI, deadline/transport simulation or runtime timestamp validation.
+
+**Release and integration boundary.** The oracle accepts synthetic logical times and already-ordered attempts; it cannot label inputs trusted, runtime-valid or provenance-passed. Runtime conformance requires a separate complete join of offered attempt, tenant/operation, policy/epoch, committed outcome/cost and verified commit time. Existing event/run-plan data is insufficient. RG-003-D, RG-005 and RG-007/008 runtime joins remain required. This slice supports FR-011/012 and AT-12 only, not FR-017; it cannot authorize runtime Safety PASS or claim one million real strict attempts. Full RG-011B first-divergence replay, full replay CLI/report, concurrency/interval history checking, and all runtime/Release A gates remain open.
+
+
+## 23. Read-only Docker inventory diagnostics — revision 13
+
+The selected additive interface is [Docker inventory v1](contracts/docker-inventory-v1.md); [RG-006-I evidence](evidence/RG-006-I.md) owns exact-source qualification status. PRD 8/SRD 5 are unchanged. Source presence, local tests and native qualification are separate checkpoints; this slice cannot close RG-006 or AT-09/28.
+
+**Classes, ownership and lifetime.** Existing `DockerProcessController` implements two additional `IRecoveryProcessController` operations; callers borrow the configured clock/controller and own immutable inputs for each synchronous call. `ListDomainInventory(DockerDomainInventoryScope, deadline, cancel)` returns an owned `DockerDomainInventory` or typed controller failure. `ResolveCreateName(DockerCreateIntentIdentity, deadline, cancel)` returns an owned `DockerCreateNameResolution` or failure. The controller retains no inventory, registration, absence certificate or mutable recovery state. Existing Inspect/RequestStop behavior is unchanged. Both methods reuse the qualified rootful local socket, explicit selected Engine API, HTTP/parser limits and trusted clock; they perform only GET and never retry automatically.
+
+**Input and evidence boundary.** Domain scans use the fixed percent-encoded domain-label filter with `all=true`, without pagination or limit. Exact-name lookup validates a persisted intent name `rg1-<domain32>-<epoch32>-<create-operation32>`, all lowercase/nonzero identifiers, and every logical label. List rows read root Labels/Names; Inspect reads Config.Labels/Name. All eight labels, full64-character container ID, role/slot rules and exactly one canonical slash-prefixed name must validate. A scan retains valid other epochs/policies in the same domain as observations; it cannot infer registration. Only a later trusted source-of-truth join may classify those records.
+
+**Failure, bounds and concurrency.** Default completeness is Incomplete and default name observation Conflict. Structural HTTP/JSON/type/parser failures yield no inferred row prefix. Decoded bad rows and retention overflow yield explicit Incomplete data with bounded issues. At most256 records and 256 issues are retained; valid unique records beyond the first256 increment omission count, and issue257 sets truncation. Indices are zero-based response positions. Duplicate detection includes otherwise valid omitted records; invalid/duplicate rows cannot poison either unique-ID or unique-name set. Records sort by container ID after response-order retention. All output allocations precede one final validated clock sample; completed_at is that exact sample. Each call owns its parse/collection state; borrowed dependencies must satisfy their existing concurrency contracts. Cancellation or deadline failure yields no usable success observation.
+
+**Non-authorizing observations.** Complete means the bounded received response decoded without row/retention issues; it does not mean an atomic Engine snapshot or a complete process census. Empty lists, IdentityMatched and NotFoundDiagnostic (404) never authorize closure, reset, activation, refunds or a successor. A name conflict carries no trusted binding. Existing256KiB/4,096-node limits remain; maximum1,024-participant/all-epoch recovery completeness is not promised. BootstrapV1 does not persist CreateName, so actual unknown-Create recovery requires a separately designed durable pre-dispatch intent schema; names cannot be reconstructed from untrusted runtime responses.
+
+**Native qualification design.** The private16KiB/0600 probe input becomes schema2 and carries create_intent with operation ID/name minted before Create. The clock observation and public sanitized summary remain schema1. The existing constrained single-container fixture retains eight inspect/stop/process checks and adds exact domain inventory, exact-name matching, wrong-policy conflict without binding, and a distinct never-created-name diagnostic. Independent terminal inspection and exact-ID/name/eight-label cleanup remain mandatory. These are component observations, not VM-reboot, launch fencing or deployment acceptance. See the evidence record for actual execution; no proposed check is a claimed pass.
+
+**Observed component qualification.** [Run 46207373697](evidence/RG-006-I.md) passed 79 CTest groups in each of two clean builds,31 Python tests,12 matching generated files and 54 selected sanitizer groups. All twelve native Docker checks and owned-container cleanup passed on Engine 28.0.4/API 1.48. Tested source is `e54b400deda10fd10c963d69a4822eeed8dcceb1`, merge checkout `0c32610ff00b1882ad458910930b9511eeddecc6`, base `39523f7c21559dcb50972d698fc6ff15cfcbd747`. These observations do not satisfy full RG006, deployment, runtime quota, benchmark or release gates.
+
+
+## 24. Strict witness and durable journal — revision 14
+
+The selected [strict witness/journal v1 contract](contracts/witness-journal-v1.md) resolves the earlier [encoding review](reviews/RG-007-witness-encoding-review.md) for Release A. PRD 8/SRD 5 are unchanged. PR26 contains the concrete modules and tests; [RG-007-A evidence](evidence/RG-007-A.md) is authoritative for execution status. This is a strict-only component, not an authority/admission server or complete RG007/Release A delivery.
+
+**Initialization and ownership.** GenesisSeed::Create borrows the trusted IClock, verifies matching healthy boot/namespace/CLOCK_MONOTONIC provenance, samples Now once before serving, computes the unchanged canonical policy digest, and seeds every tenant at full balance/version0/the same genesis_ns. The178-byte file header persists that timestamp and the genesis-state root. A seed is not an activation, ownership or successor capability. Production composition must use the verified Linux clock; unit fake-clock arithmetic is not runtime provenance evidence.
+
+JournalWriter::CreateNew requires a fresh RuntimeOwner, matching seed/policy/domain/clock and an existing canonical private epoch directory. It exclusively creates epoch-<id>/witness-journal.v1 with0600 mode and one link; paths/inodes/UID/type/mode are checked without following symlinks. Header/file and parent directory sync complete before appends. Owner, clock and optional test hook outlive the writer; callers join before destruction and the writer joins its single worker. Existing files are never reopened for ACTIVE use.
+
+**State, commit and acknowledgment.** WitnessStateMachine owns the fixed independent tenant images and mandatory real writer. Validate compares the full supplied image/hash/version and policy-derived operation/cost before issuing an opaque reservation. Only one per tenant and at most1,024 total are pending. Commit independently recomputes strict integer arithmetic with checked128-bit intermediates, then retains the exact immutable candidate/fingerprint/digest and preallocates result storage before I/O. It releases its mutex while the writer runs. The writer uses one joined worker, a bounded1,024-entry queue,16KiB whole records and2GiB total bytes including the header. Index/version counters do not wrap.
+
+The common-clock sanity check requires genesis_ns≤commit_ns≤current verified time before dispatch/write/ack. The internal completion deadline remains strictly future and at most20ms from submission; a caller timeout can conceal a durable write. Only actual successful record write+file fsync can create a storage DurableAck. Only matching acknowledgment publishes the independently recomputed expected image. A bare writer receipt does not mean quota validity, ALLOW, forwarding or readiness.
+
+Exact transaction/fingerprint/payload replay returns the retained live result without another append/debit. Changed/stale/skipped semantics reject. Full semantic bytes and timestamp stay unchanged after uncertainty. Pending immutable payload survives lost-after-sync acknowledgment so QueryAck can reconcile it while DRAINING. It cannot reopen serving or roll back/refund. Integrity, I/O, capacity or uncertain completion failure blocks successors and requires lifecycle handling by the future integration.
+
+**Diagnostics and resources.** Before another append the writer checks expected file extent, identifying header and retained last-record bytes. BootstrapRecoveryReader recognizes the optional journal and checks private metadata, bootstrap binding, complete framing/hashes/indexes/chain and per-tenant state links. Its existing64MiB aggregate budget is unchanged; oversized/corrupt/changing files remain incomplete. encoding_chain_complete is not policy arithmetic verification, fsync proof or active recovery. BootstrapV1 does not declare journal presence; missing optional files prove nothing about history. Runtime Safety PASS still requires complete independently joined evidence.
+
+**Verification and boundaries.** Protocol goldens use independent Python SHA256/packing; the separate state/journal suite tests real filesystem paths and arithmetic adversaries. A compiled candidate-validation bypass must be caught at runtime by reject-all/no-debit, double-debit and wrong-retry cases. Actual Linux/OpenSSL CI is required; local CommonCrypto adapter results are explicitly separate. No destructive VM power-loss/reboot, complete OS-process topology, authenticated witness transport, live authority/adapter integration, runtime provenance join, one-million-attempt gate or performance claim follows from these component tests.
+
+Requirements supported include PRD-002/007/009/024/025, FR-002/003/007/008/009/017/022 and applicable AT-02/03/08/09/10/21; full-story evidence remains assigned to its runtime owners. Credits, grant-record schemas and credit assurance remain Release C work. The existing LLD witness ordering/deadline/state-integrity rules still apply; HLD/service implementation must not turn storage receipts or structural diagnostics into serving permission.
+
+**Observed component evidence:** [Run 46562581500](evidence/RG-007-A.md) at source `a6ad33b7a8371fd80529326c18f70c30dd53e461` passed 84 CTest groups in each clean build,37 Python tests,12 matching generated files and58 selected sanitizer groups, including four witness groups. The compiled unsafe candidate bypass was detected. Earlier run 46561868412 failed before CTest on a missing test-only link and is excluded. These are component results, not release metrics.
+
+## 25. Strict authority core and local witness IPC — revision 15
+
+**Selected component design and source:** [PR27](https://github.com/kshiteesh28/DistributedRateGuard/pull/27), [internal IPC contract](contracts/authority-witness-ipc-v1.md), [verification](evidence/RG-008-A.md). PRD8/SRD5 remain binding. This section supplies concrete interfaces for the strict internal core and supersedes earlier placeholder class names for this slice. External service, process activation/fencing and release acceptance remain separate.
+
+### 25.1 Concrete classes, ownership and construction
+
+| Class and concrete source | Owner and lifetime | Contract |
+|---|---|---|
+| `AuthorityEngine` / `src/authority/authority_engine.{h,cpp}` | One authority process; preloaded immutable policy and one private tenant state/mutex per configured tenant | `Create` imports the supervisor's persisted JournalHeader, verified clock identity, real EpochGate, nonzero supervisor drain-operation ID, mandatory IStateWitness and Authority-owned event producer. Epoch/policy/owner mismatches reject construction. It never activates a gate. |
+| `IStateWitness` / `src/authority/witness_port.h` | Borrowed by engine; must outlive it | `Validate`, `Commit`, `QueryAck`, `Abort` are typed noexcept ports. A durable receipt proves its bound transaction, not ALLOW or forwarding permission. |
+| `LocalWitnessClient` / `src/authority/local_witness_client.{h,cpp}` | Authority-owned; shared clock/probe outlive client | Implements port over one bounded Unix connection per call. Supervisor-provisioned socket path, epoch binding and expected server UID/process identity are immutable. No automatic Commit retry. |
+| `WitnessServer` / `src/supervisor/witness_server.{h,cpp}` | Supervisor-owned; owns four joined workers, one acceptor, bounded descriptors and permit cache; RuntimeOwner, clock and process probe outlive it | Owns a shared real WitnessStateMachine in the supervisor process. `Create/Start/Stop` never activate or fence an epoch. Start is one-shot; uncertain shutdown cannot authorize reset. |
+| `witness_ipc_v1` / `src/supervisor/witness_wire.{h,cpp}` | Stateless codec | Version1, network-order fixed32-byte header, bounded16KiB packet, correlation ID, absolute common-clock deadline and typed Validate/Commit/QueryAck/Abort payloads. Unknown/malformed/oversized messages reject. |
+| `EventRecorder::ProducerHandle` / `src/events/event_recorder.h` | Move-owned by engine | Read-only epoch/digest/owner binding; reserve before logical commit, publish actual commit outcome, seal explicitly after draining and zero active calls. |
+
+`TenantLedger` and `TenantReservation` remain conceptual responsibilities for this slice, implemented as private engine state and a per-tenant busy reservation rather than separate public classes/files. `CheckTrusted(TrustedRequest, absolute_deadline, cancelled)` accepts only internal authenticated-facade selectors and a nonzero attempt ID. The future facade must bind identity to allowed tenant/operation; the core API is not an authentication boundary. Caller cost/mode/time cannot select allowance.
+
+### 25.2 Strict transition and failure protocol
+
+1. Validate selectors against the preloaded policy; reject invalid, expired, cancelled or draining calls before quota mutation. Reserve one tenant, acquire the epoch CommitLease and reserve event capacity. Unknown selectors never create state.
+2. Build exact next-version request and prior image/hash. Witness Validate independently compares policy, state and epoch, and reserves the worst-case encoded record bytes and pending occupancy before authority commit. Exact pending retries reuse the same proof/token; changed requests reject. Immutable slots are never evicted or expired.
+3. After Validate, prepare candidate storage before mutation. Under the tenant mutex, sample verified CLOCK_MONOTONIC, compute fixed-point strict math, and prepare the immutable hash-bound transition. Recheck clock/deadline/cancellation/gate eligibility before publishing primitive state. The selected sample is the operation's serialized logical transition point; later eligibility checks cannot retimestamp the immutable transaction.
+4. Publish the reserved commit event and issue exact Commit outside tenant mutex. Return an application decision only after a receipt matches binding/tenant/version/fingerprint/payload/index and the clock/deadline remains valid. Same-tenant successors remain blocked throughout.
+5. A transport failure may hide a durable commit. Retain exact immutable commit, latch fail-closed before releasing the lease, and begin drain only after releasing tenant mutex/lease. QueryAck may resolve accounting but cannot return ALLOW, resume serving, refund, or create a successor.
+6. Lost Validate response is different: no authority quota commit exists, but remote resources may be held. One bounded identical Validate can recover its token and Abort it before mutation. Unresolved reservation ownership drains rather than silently abandoning capacity. No implicit transport loop is introduced.
+7. Supervisor-only `SealEvents` requires a non-Active gate. It bars new checks and returns Busy until active calls finish; unresolved commits seal incomplete. A finalized producer cannot reopen. Absence of a live response is not absence of a debit.
+
+The single supervisor lifecycle owner serializes Create/Start/Stop and SealEvents calls; concurrent request/reconciliation calls use the engine active-call accounting. Multiple concurrent lifecycle finalizers are outside this internal ownership contract. No tenant mutex is held over IPC or journal I/O. The per-tenant busy reservation serializes a hot tenant while distinct tenants can proceed. Atomic fields alone provide neither durability nor cross-process authority uniqueness; the supervisor's still-separate process inventory/fencing integration must enforce those properties.
+
+### 25.3 Authentication, deployment prerequisites and bounded resources
+
+The canonical endpoint is `epoch-<id>/witness.sock`, owned/private0600 beneath the existing private0700 epoch directory. Existing sockets are never unlinked to acquire ownership; cleanup checks the owned inode through the validated directory descriptor. Recovery scans accept only this canonical socket's safe metadata and stable identity; they do not connect, unlink, infer listener liveness, prove process exit or authorize reuse.
+
+Both connection SO_PEERCRED and every packet's SCM_CREDENTIALS must match expected UID/PID. A real recorded-process probe additionally checks PID start ticks and bound boot/time provenance; the peer cannot self-register identity from its packet. Unknown ancillary data rejects; delivered SCM_RIGHTS descriptors are closed before rejection. An inherited/passed socket does not let a second PID borrow the registered authority identity.
+
+This design requires qualified common observer/host PID visibility in addition to the shared Linux time namespace. Future Docker placement must qualify host PID namespace visibility and UID mapping, with no weaker UID-only fallback when /proc evidence is unavailable. Hosted fork fixtures qualify that synthetic component placement only. They do not qualify a deployed Docker service topology or privileged-host threat boundary.
+
+Each client call uses `min(caller_deadline, checked_now + 20ms)`; the packet carries that effective absolute common-clock deadline. Four workers and at most64 queued connections bound server work; readiness polling is bounded and cancellation-aware. Pending permits are at most1,024, with at most one retained completed result per configured tenant (maximum10,000); IDs never wrap. Pending reservations consume worst-case bytes under the existing2GiB journal cap, including the178-byte header; actual acknowledged smaller records release the unused reservation. Reaching a cap never creates a quota debit without reserved witness capacity.
+
+### 25.4 Verification boundary and remaining ownership
+
+Developer and independent tests use real state/journal/gate/event components. The test-only direct witness adapter is not a production substitute for IPC. Linux integration separately exercises the real client/server, actual clock/proc probe, two child PIDs, socket-FD handoff rejection, wrong start/PID-namespace evidence, exact duplicate reservation/commit and durable QueryAck with one debit. Local Darwin/CommonCrypto checks are recorded separately from Linux/OpenSSL CI.
+
+Supporting requirements: PRD-001/002/003/005/007/009/015/024/025, FR-002/003/005/006/007/008/009/010/017/022 and applicable AT-02/03/06/07/08/09/10/11/15/21. These component tests support those obligations; full runtime joins and numerical release gates are not discharged. Remaining owners are RG008 authenticated gRPC authority/admission, RG009 adapter forwarding, RG006 activation/fencing, RG011-A2 provenance/oracle joins, ReleaseB replay/evaluation and ReleaseC credits/model checking. No benchmark, million-attempt safety result or production deployment follows from this slice.
+
+**Observed component evidence:** [Run 46706958647](evidence/RG-008-A.md) at source `40072f6616e8924e088583202531f74efdb6ad07` passed88 CTest groups in each clean build,37 Python tests,12 generated-file matches and62 sanitizer groups. Native IPC ran in normal/reproduction/sanitizer lanes; full runtime and release acceptance remain pending.
+
+## 26. Authenticated strict RPC integration — revision 16
+
+[PR28](https://github.com/kshiteesh28/DistributedRateGuard/pull/28) provides the concrete service/client composition described in [strict RPC v1](contracts/strict-rpc-v1.md), with [exact-source evidence](evidence/RG-008-B.md). PRD8/SRD5 and HLD5 are unchanged.
+
+| Class and source | Ownership and contract |
+|---|---|
+| AuthorityService · src/authority/authority_service.{h,cpp} | Borrows the real engine and clocks; owns immutable auth/resolver bindings. Factory checks epoch/incarnation/digest. StrictCheck accepts registered, authorized replicas; AcquireCredit never allocates credit. |
+| ICommitEligibility · src/authority/authority_engine.h | External RPCs must provide a live fence after witness validation and before primitive mutation. Internal arithmetic fixtures may omit it. Rejected eligibility aborts without debit. |
+| IAuthorityClient / GrpcAuthorityClient · src/admission/authority_client.h and grpc_authority_client.{h,cpp} | Concrete client owns the pinned transport and exact registry/slot/incarnation binding. A validated decision is opaque, tied to the original operation, and never an adapter forwarding permit. |
+| AdmissionService · src/admission/admission_service.{h,cpp} | Borrows client/clock/gate; owns the bound Replica response producer. Reserves history before dispatch, holds an epoch lease, rechecks the adapter/deadline/gate and publishes Responded before returning a usable result. |
+| strict_rpc_common · src/rpc/strict_rpc_common.{h,cpp} | Integer finite-deadline conversion, trusted envelopes, explicit outcome/status mapping and required server transport limits. |
+
+Replica producer index equals its fixed slot. Registry/client/gate/provenance/producer mismatches fail construction. The lifecycle owner stops and joins handlers before serialized finalization. SealedIncomplete is distinct from recorder failure; no incomplete result becomes a complete run.
+
+PinnedPeerRpcClient::ValidateAfterCall revalidates invocation-bound credentials for replica→authority responses; adapter-only ValidateBeforeForward remains intact. PrepareConnection and its concrete authority-client wrapper establish pinned TLS without a quota RPC under a finite startup deadline. They recheck credentials and confer no epoch readiness, ALLOW or forwarding permission. Timed checks retain20ms waits with no automatic spend retry. The fixture asserts zero witness calls during setup.
+
+Independent tests exercise actual mTLS across both service hops and real quota/state/journal components. The test-only direct witness bridge does not replace supervisor IPC in production. Full process activation/fencing, offered/commit/respond/forward provenance, seeded end-to-end faults, million-attempt safety and numerical release gates remain open. These component results support applicable FR-001/002/003/005/006/008/009/010 and AT-04/06/07/09/10/11 obligations without closing them globally. Next implement the trusted adapter forwarding gate, then runtime composition/evidence; Release B/C order remains binding.
+
+## 27. Trusted adapter forwarding — revision 17
+
+This section supersedes earlier proposed `adapter/` paths and statements that adapter code is wholly future work. [Adapter forwarding v1](contracts/adapter-forwarding-v1.md) defines the concrete component contract; [RG009-A evidence](evidence/RG-009-A.md) separately records qualification. PRD8/SRD5/HLD5 are unchanged. Full runtime and release acceptance remain open.
+
+| Class/source | Ownership, construction and synchronization |
+| --- | --- |
+| SyntheticRequestContextResolver / TrustedRequestContext · src/adapter/trusted_request_context.{h,cpp} | Resolver owns an immutable sorted map of trusted synthetic subject/route keys. Only it constructs copyable context proofs owning the exact registry, adapter URI and policy-derived tenant/operation/cost. Resolution never inserts or allocates. Equal digests do not substitute for pointer-identical registry ownership. Trusted upstream authentication belongs to the embedding server; no public HTTP ingress is supplied. |
+| ForwardAttempt · src/adapter/forward_attempt.{h,cpp} | Stack-owned ID/deadline and atomic Pending/ForwardStarted/Expired/Failed state. One CAS wins; terminal attempts cannot restart. No crash replay or distributed exactly-once guarantee. |
+| SampleAdapter · src/adapter/sample_adapter.{h,cpp} | Owns pinned client, registry, Adapter producer and bounded handler/counter lifecycle. Borrows gate/clocks; backend outlives each synchronous call. Create validates role, URI, slot/incarnation, epoch/digest, participant inventory, producer and provenance. Context proof is rechecked before dispatch. |
+| ActiveTransitionGuard · src/supervisor/epoch_gate.h | Move-only lock-owning guard validates the expected active epoch and serializes final clock/deadline/cancel checks plus forwarding CAS with BeginDrain. No RPC, logging, event publication, backend invocation or reentrant gate call is allowed while held. A separate CommitLease remains held through backend invocation so fencing cannot overtake in-flight work. |
+| IProtectedBackend / CountingBackend · src/backend/protected_backend.{h,cpp} | Backend owns Completed and the optional Backend producer. Sample operation atomically increments a counter after capacity/deadline checks; it is not a network service. Embedding owner quiesces calls before sealing. No admission refund or backend retry. |
+
+Attempt identity is big-endian adapter-participant ordinal64 plus non-wrapping instance counter64. Exactly one adapter instance per registered participant per epoch is a startup dependency; this component cannot enforce process-wide uniqueness or restore a counter after restart. Same-epoch participant reuse is prohibited by the embedding/supervisor contract.
+
+Handle permits at most1,024 active handlers and makes one finite pinned CheckAdmission call. Mode/epoch/digest/attempt/outcome/retry shape and invocation-bound certificate checks precede forwarding. Transport success, a late ALLOW or an uncertain result is insufficient. LIMITED maps to429; UNAVAILABLE/OVERLOADED to503; other suggested embedding codes are specified in the contract. No HTTP response is actually sent by this library.
+
+Adapter reserves Received before admission. Only a validated timely ALLOW reserves Forwarded; the final guarded CAS and successful Forwarded publication precede the sole backend invocation. No synthetic Forwarded event is emitted for a denial. Failure or an abandoned reservation marks history incomplete and never triggers a refund. Recorded Forwarded means the local invocation boundary, not backend completion or proof of recovery after a crash.
+
+Finalization requires nonActive epoch and zero handlers; incomplete is a distinct result. Backend finalization is separate. Context routes cap at100,000, strings at128 bytes, RPC payload at16KiB and internal authority wait at20ms capped by caller budget. The public adapter RPC uses its caller's remaining deadline; it must not impose the internal20ms cap on the entire two-hop request. Release workloads retain their50ms caller deadline. Recorder exhaustion stops correctness evidence as incomplete under the existing run-wide1GiB cap.
+
+Independent component cases include the real mTLS admission→authority→engine path, trusted/foreign context, LIMITED, authority failure, backend failure without refund/retry, late ALLOW, drain, bounded history, concurrent CAS and the drain/transition ordering. Existing RPC test bodies are unchanged after fixture extraction. These support FR-003/005/006/009/010 and AT-04/06/07/10/11; full story ACs still require composed lifecycle/fencing, complete runtime history/oracle joins and release-level fault campaigns. No numerical release gate is inferred.
+
+## 28. Durable epoch to Docker process binding — revision 18
+
+The new [Docker epoch binding v1](contracts/docker-epoch-binding-v1.md) and [RG006-J evidence](evidence/RG-006-J.md) connect the two process-control interfaces without merging their responsibilities. PRD8/SRD5/HLD5 are unchanged. Earlier statements about a missing bridge are superseded only for this bounded component.
+
+| Class/path | Ownership and concrete contract |
+| --- | --- |
+| DockerEpochBinding · src/supervisor/docker_epoch_process_controller.{h,cpp} | Nonconstructible handoff owns an immutable candidate and bridge. Factory obtains durable ReadyCandidate, crosschecks Snapshot's candidate/domain and verifies clock/cancel. All borrowed dependencies outlive binding and gate. |
+| DockerEpochProcessController · same source | Implements legacy IProcessController using captured observed targets and a qualified IRecoveryProcessController. Exact roster membership and evidence validation precede Running/Exited conversion. Retains BootstrapStore and revalidates durable ownership/candidate before and after every Inspect. |
+| Native qualification probe · tools/probes/docker_epoch_gate_linux_probe.cpp | Persists a complete four-role observed roster and drives one local gate Activate/Drain/FenceAndClose; independently inspects exact recorded targets afterward. It never creates or starts containers. |
+| Qualification harness · tools/probes/docker_epoch_gate_preflight.py | Reuses bounded existing fixture helpers and explicitly reads the profile fields omitted by the sparse identity helper; completes all synthetic container starts before the probe boundary, verifies actual constrained profile, terminal state and owned cleanup. Not a production launcher. |
+
+Lookup is bounded by the1,024-participant cap. Inspect/stop use5s/15s finite common-clock deadlines under existing30s maximum helpers. No bridge lock is held across I/O; immutable state is shared and existing store/controller synchronization applies. Foreign participants cause no dispatch. Healthy matching provenance, cancellation and operation deadlines are checked around delegates.
+
+Running requires complete exact native live evidence. Exited requires runtime Exited/PID0 plus recorded-process absence;404, pending-only exit evidence, zombies, malformed responses and ACKs cannot satisfy it. Stops remain possible for captured containers after storage damage, but Inspect cannot return usable evidence if ownership or persisted identity is lost. No automatic stop retry is introduced; legacy unavailable results must be treated as possibly dispatched.
+
+A local ACTIVE phase does not publish a durable manifest or authenticate service readiness. A local CLOSED phase does not join outstanding starts, exclude external restart, prove global host placement, or authorize a successor epoch. Native qualification applies only to a frozen owned four-process synthetic fixture, with actual Engine/image/clock/process evidence and cleanup. Its bootstrap files are created after the harness starts these synthetic processes, so it does not test the production durable-plan-before-Start sequence. Production launch/start coordination, global fence/successor authority, manifest ACTIVE and service-readiness composition remain RG006 work; full release gates remain open.
+
+Independent tests use real RuntimeOwner/BootstrapStore files plus explicit process-controller faults, covering pre/post inspection storage loss, captured-stop availability, foreign identities, live/absent evidence shape, deadline/cancellation/provenance, uncertain/wrong ACK and gate lease/drain ordering. These support FR-001/007/008/022 and AT-08/09/28 rather than discharging them globally.

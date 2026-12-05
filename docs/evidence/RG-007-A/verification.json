@@ -1,0 +1,42 @@
+{
+  "status": "success",
+  "source": "a6ad33b7a8371fd80529326c18f70c30dd53e461",
+  "base": "c5449de054bce1a34402eb47408db0cd984b7e3c",
+  "merge": "32f7edc67f99527013f2fc1e5aac790497ee12b8",
+  "run": 46562581500,
+  "job": 142353517730,
+  "ctest_groups_per_build": 84,
+  "clean_builds": 2,
+  "python_tests": 37,
+  "matching_generated_files": 12,
+  "sanitizer_groups": 58,
+  "sanitizer_distribution": [
+    4,
+    13,
+    3,
+    8,
+    3,
+    2,
+    2,
+    3,
+    8,
+    12
+  ],
+  "witness_sanitizer_groups": 4,
+  "compiled_unsafe_controls": 1,
+  "retained_native_checks": 12,
+  "artifact_id": 15447850462,
+  "artifact_sha256": "7df927c6dcdbfff74b1f86cbf2e3575f5c97987981dfb19fb9c9dbbbbef6b723",
+  "full_runtime_acceptance": false,
+  "schema_version": 1,
+  "scope": "Strict internal witness/journal component only",
+  "failed_run": {
+    "run": 46561868412,
+    "source": "7744603540062e3d3b82c8c5b44c7ca6c1a452bd",
+    "reason": "missing test-only BootstrapStore CMake link; failed before CTest",
+    "excluded": true
+  },
+  "independent_tester_acceptance": true,
+  "full_rg007_done": false,
+  "release_metrics_achieved": false
+}

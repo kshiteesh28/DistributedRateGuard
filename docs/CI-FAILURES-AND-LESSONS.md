@@ -1,0 +1,101 @@
+# CI failures, corrective actions and delivery rules
+
+Audit date: 2026-12-05 (America/Chicago). Goal: all 14 stories working and accepted, with every required gate retained.
+Scope: documented runs in [context-blocks.json](context-blocks.json), `verification.*`, and targeted entries in [SCRUM-WORK-LOG.md](SCRUM-WORK-LOG.md), through LLD 18 / PR30.
+This is an audit of those documented runs, not an exhaustive audit of repository CI. Run links below identify recorded evidence; this pass did not independently download their logs.
+Failed, cancelled, superseded and intentional diagnostic runs are excluded from acceptance. A partial pass proves only the checks actually completed on that source.
+
+## Diagnoses and accountable follow-through
+
+### 1. Fixture API, type and lifetime failures
+- Evidence: [43976130802](https://github.com/kshiteesh28/DistributedRateGuard/actions/runs/43976130802) rejected `BIO_free`'s int-returning deleter; [47123292066](https://github.com/kshiteesh28/DistributedRateGuard/actions/runs/47123292066) rejected ACK access, move-only producer lifetime, declaration order and const-mutex use.
+- Classification: test/support integration defects; the failed compilations provide no product runtime result.
+- Correction: use the actual typed APIs and valid ownership/declaration order; freeze headers before parallel implementation and tests consume them immediately.
+- Owner: Tester owns fixture repair; Senior owns interface freeze; build owner owns early target coverage.
+- Regression/check: compile all new fixture/native targets with the pinned GCC warning policy before full builds; retain the real mTLS/core fixture rather than a permissive replacement.
+
+### 2. Clock construction-order UB and unsafe literal fixtures
+- Evidence: [47124114317](https://github.com/kshiteesh28/DistributedRateGuard/actions/runs/47124114317) hit UBSan on fixture provenance read before `MonoClock` construction. LOG-014/016 separately record embedded-NUL literal lengths exceeding storage, caught locally with sanitizers.
+- Classification: fixture UB, not evidence that the production clock violated provenance.
+- Correction: construct clock before dependent objects; build NUL strings safely rather than supplying guessed literal lengths.
+- Owner: Tester owns independent fixture lifetime; developer owns developer fixtures; Senior checks declaration dependencies.
+- Regression/check: run the same focused normal and ASan/UBSan fixture early; require initialized provenance and safe parser boundaries before Linux qualification.
+
+### 3. GCC diagnostics missed by local Clang checks
+- Evidence: [47125923476](https://github.com/kshiteesh28/DistributedRateGuard/actions/runs/47125923476) stopped ordinary builds on optional retry `maybe-uninitialized`; [46703759987](https://github.com/kshiteesh28/DistributedRateGuard/actions/runs/46703759987) rejected three ignored cleanup writes.
+- Evidence: [46704702196](https://github.com/kshiteesh28/DistributedRateGuard/actions/runs/46704702196) passed both 88-group clean builds, then sanitizer compilation rejected a one-byte Abort vector initializer with a bounds diagnostic.
+- Evidence: [47475766987](https://github.com/kshiteesh28/DistributedRateGuard/actions/runs/47475766987) rejected native-probe misleading indentation; [46169353785](https://github.com/kshiteesh28/DistributedRateGuard/actions/runs/46169353785) rejected inlined test delete/free support as mismatched-new-delete.
+- Classification: target-toolchain/build compatibility findings; ignored writes and harness support are fixture defects. A compiler diagnostic alone does not establish an observed production memory fault.
+- Correction: make retry-state handling explicit, use checked `WriteExact`, construct the response with clear/push_back, correct indentation and isolate allocator test support. Keep `-Werror`, fortification and sanitizers.
+- Owner: author owns the affected source; build owner ensures ordinary and instrumented GCC compile all new targets early.
+- Regression/check: exact target GCC normal plus sanitizer builds are required. Local Clang syntax checks are useful preparation and cannot substitute for GCC/Linux qualification.
+
+### 4. Cold RPC timeout after a valid debit
+- Evidence: [47124849216](https://github.com/kshiteesh28/DistributedRateGuard/actions/runs/47124849216) initially exposed only a failed first ALLOW assertion; cause was unknown at that point.
+- Evidence: failure-only diagnostics in [47127231002](https://github.com/kshiteesh28/DistributedRateGuard/actions/runs/47127231002) established `DEADLINE_EXCEEDED(4)` on a cold first call after a valid debit.
+- Classification: timed-call/transport preparation issue and ambiguous outcome, not evidence of a missing debit. Increasing budgets or retrying spend would conceal the contract.
+- Correction: explicit guarded, pinned connection preparation before timed quota calls; preparation sends zero quota RPCs and retains identity checks. No automatic spend retry or refund.
+- Owner: RPC/client developer owns preparation; Tester owns debit/outcome assertions and preparation non-charging checks.
+- Regression/check: real cold transport, prepared quota call, zero preparation quota calls, exact one debit and lost/late-result cases in normal and sanitized lanes; qualifying [47128305393](https://github.com/kshiteesh28/DistributedRateGuard/actions/runs/47128305393) is scoped component evidence.
+
+### 5. Public deadline incorrectly clamped to internal 20 ms
+- Evidence: [47460658909](https://github.com/kshiteesh28/DistributedRateGuard/actions/runs/47460658909) passed normal focused tests but failed sanitized adapter ALLOW expectations; review identified the adapter-wide cap.
+- Classification: actual product logic/contract implementation bug. SRD D6 limits the internal authority wait, not the whole public caller budget.
+- Correction: preserve the public deadline through the adapter; retain the separate internal authority cap and last-moment eligibility checks.
+- Owner: Senior owns adapter deadline propagation; Tester owns the independent boundary case.
+- Regression/check: a scripted replica ALLOW after 25 ms forwards under a 50 ms public budget; internal authority cap, late ALLOW and drain rejection remain tested. Qualified [47461465835](https://github.com/kshiteesh28/DistributedRateGuard/actions/runs/47461465835).
+
+### 6. LIMITED version assertions misunderstood durable state
+- Evidence: [47459998193](https://github.com/kshiteesh28/DistributedRateGuard/actions/runs/47459998193) failed two independent assertions that expected an unchanged version after LIMITED.
+- Classification: test contract misunderstanding. LIMITED advances durable state version/refill accounting without a quota cost debit; it need not leave version unchanged.
+- Correction: assert the expected version transition and independently assert unchanged balance for that fixture; never weaken the result to merely checking LIMITED.
+- Owner: Tester owns independent expectations; authority owner confirms the documented transition contract.
+- Regression/check: ALLOW/LIMITED sequences check both exact version and balance. [47460398389](https://github.com/kshiteesh28/DistributedRateGuard/actions/runs/47460398389) was superseded/cancelled and is not acceptance evidence.
+
+### 7. Sparse helper mocked as a full Docker projection
+- Evidence: [47476536429](https://github.com/kshiteesh28/DistributedRateGuard/actions/runs/47476536429) passed focused checks and both clean builds, then rejected a created container before any Start; owned cleanup succeeded.
+- Evidence: intentional diagnostic [47477542301](https://github.com/kshiteesh28/DistributedRateGuard/actions/runs/47477542301) showed requested constraints matched. The reused `_inspect` helper omitted Image/profile fields; the test mock had supplied an unrealistic full object.
+- Classification: native harness/dependency-contract defect, not evidence of an invalid Docker profile or a product fencing failure.
+- Correction: separate bounded duplicate-safe exact-CID profile projection; test the actual sparse identity/state/label schema. No profile constraint removed.
+- Owner: harness developer owns helper integration; Tester owns realistic dependency fixtures and pre-Start cleanup assertions.
+- Regression/check: missing, malformed, duplicate and oversized projection data fail safely; real four-role native fixture and cleanup passed [47533335446](https://github.com/kshiteesh28/DistributedRateGuard/actions/runs/47533335446). This remains synthetic local lifecycle evidence.
+
+### 8. Fault injection missed the fortified call boundary
+- Evidence: [45557524588](https://github.com/kshiteesh28/DistributedRateGuard/actions/runs/45557524588) failed sanitized injected poll-deadline cases after clean builds passed; initially the cause required investigation.
+- Evidence: diagnostic [45558599588](https://github.com/kshiteesh28/DistributedRateGuard/actions/runs/45558599588) showed normal objects call `poll`, sanitized objects call `__poll_chk`.
+- Classification: test-injection/toolchain boundary mismatch; no production decision function changed.
+- Correction: typed fortified-call wrapper and target-only linker flag; remove temporary diagnostic workflow after confirmation.
+- Owner: Tester owns injection coverage; build owner owns target-only linkage.
+- Regression/check: preserve exact 80/50/20 ms budgets, both call paths, fortification and ASan/UBSan; corrected [45558880696](https://github.com/kshiteesh28/DistributedRateGuard/actions/runs/45558880696) passed scoped transport checks.
+
+### 9. Workflow mutation and expensive, ambiguous feedback
+- Evidence: [45328285923](https://github.com/kshiteesh28/DistributedRateGuard/actions/runs/45328285923) lost a selector shell quote through replacement syntax; [45330502633](https://github.com/kshiteesh28/DistributedRateGuard/actions/runs/45330502633) hit duplicate artifact upload from duplicated steps.
+- Classification: workflow authoring defects. Later sanitizer/native failures after long clean builds also exposed poor feedback ordering, not permission to drop checks.
+- Correction: patch from verified workflow baseline; validate YAML, unique steps and shell blocks; scope artifacts by attempt. Compile new native targets and run focused normal/SAN/native qualification before full clean builds.
+- Owner: build owner owns workflow integrity; Scrum Master owns feedback ordering and terminal status visibility.
+- Regression/check: exact-source complete workflow and artifact provenance, with both clean builds and all retained selections. Controlled failure-only diagnostics must name the unknown they resolve; diagnostic/cancelled runs never qualify.
+
+## Execution rules adopted for completion
+
+1. Freeze interfaces and real dependency schemas early; hand over absolute paths and headers before dependent work starts.
+2. Assign disjoint whole vertical epics with one accountable implementation owner and independent acceptance owner. Integrate real services, storage and transport; avoid mocks that invent richer contracts.
+3. Deliver compound changes that close complete acceptance criteria; component micro-PR counts are not story completion. Keep each unmet AC visibly open.
+4. Run focused target-GCC normal, sanitizer and native checks first. Include every new executable in early compilation; retain two independent clean builds, warning policies, leak checks and prior test selections.
+5. After changes settle, obtain one complete qualifying run at the exact final source. A new failure-driven fix requires fresh exact-source qualification; earlier green fragments cannot be combined into a final pass.
+6. Diagnose one concrete failure with bounded, allowlisted failure-only observations. Remove intentional stop/diagnostic workflow steps before qualification; preserve failed evidence and owned cleanup.
+7. Avoid repetitive reviews, broad source refreshes and status polls. Read terminal evidence once; review again only for a concrete change, failure or unresolved concern.
+8. Scrum Master tracks the completion critical path and blockers; Tester checks full AC evidence, source identity and actual native execution. Master publishes only the reviewed, qualified result.
+
+## Efficiency and completion accounting
+
+The requested 90% efficiency/time-token reduction is a target. Its comparable baseline, active effort and token usage are unmeasured; achievement cannot be claimed.
+Recorded CI durations of 1,055 s and 784 s represent a 25.7% job-duration decrease across different component increments; PR30 recorded 807 s. These are not comparable end-to-end delivery measurements.
+Directory reductions (11 to 3), reused sanitizer objects, scoped CI counts and nine-minute initial source readiness show concrete process changes, not delivered-story throughput or a 90% saving.
+Record start/end, active effort, tokens if available, failed-run cost and ACs accepted for comparable deliveries before calculating a reduction. Exclude user-message interruption from active effort, but disclose elapsed delivery time.
+Completion remains evidence-based: all 14 story ACs, runtime safety/provenance and required release/performance gates must pass. A green component workflow, synthetic local CLOSED or merged PR does not establish global fencing, successor authority or release acceptance.
+
+## Completion critical path
+
+A → Production lifecycle: durable Create/Start registration and joins, global fence/successor authorization, manifest ACTIVE and authenticated service readiness.
+B → Composed Release A runtime: real admission/authority/backend execution, complete participant/commit/event provenance and strict oracle joins; UNKNOWN or incomplete evidence blocks safety PASS.
+C → Remaining full-story and Release B/C work: replay/measurement/credits and their specified gates, then exact-source integrated qualification and AC-by-AC acceptance for all 14 stories. Preserve the existing dependencies and numerical release criteria.

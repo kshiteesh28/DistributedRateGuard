@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "status": "success",
+  "scope": "Bounded read-only Docker inventory and exact-name diagnostics; no full lifecycle/release acceptance",
+  "source": "e54b400deda10fd10c963d69a4822eeed8dcceb1",
+  "base": "39523f7c21559dcb50972d698fc6ff15cfcbd747",
+  "merge": "0c32610ff00b1882ad458910930b9511eeddecc6",
+  "run": 46207373697,
+  "job": 141173122275,
+  "ctest_groups_per_build": 79,
+  "clean_builds": 2,
+  "python_tests": 31,
+  "matching_generated_files": 12,
+  "sanitizer_groups": 54,
+  "sanitizer_distribution": [
+    13,
+    3,
+    8,
+    3,
+    2,
+    2,
+    3,
+    8,
+    12
+  ],
+  "native_checks": 12,
+  "artifact_id": 15288707861,
+  "artifact_sha256": "bbbfa002a4b7835ee627551a9d02aba74e14f24057700c4359e7e5d0e1eedc68",
+  "native_summary": "native-summary.json",
+  "full_rg006_done": false,
+  "release_gates_passed": false,
+  "excluded_runs": [
+    46206265525,
+    46207298085
+  ],
+  "independent_tester": "Scoped acceptance after exact-source CI/native audit"
+}

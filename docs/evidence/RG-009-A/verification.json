@@ -1,0 +1,137 @@
+{
+  "schema_version": 1,
+  "component": "RG-009-A",
+  "status": "component_verified_independent_acceptance_passed",
+  "pull_request": 29,
+  "branch": "feature/RG-009-trusted-adapter",
+  "tested_source": "f7a7b16742a4ac85ad95f5b9ae28f6c409495e7a",
+  "tested_base": "bd69bd19648b4960546c1710fd5a8080866e8ac0",
+  "tested_merge": "556b2dc239a62f7fef93cd1f66b865ad1570c7b4",
+  "tested_merge_parents": [
+    "bd69bd19648b4960546c1710fd5a8080866e8ac0",
+    "f7a7b16742a4ac85ad95f5b9ae28f6c409495e7a"
+  ],
+  "run": 47461465835,
+  "job": 145487781371,
+  "scope": "Trusted in-process sample adapter and protected backend components on the qualified strict RPC path; no HTTP listener, composed Docker lifecycle, global process fencing, full runtime oracle joins or release acceptance.",
+  "full_story_done": false,
+  "source_hash_check": {
+    "source": "f7a7b16742a4ac85ad95f5b9ae28f6c409495e7a",
+    "checked": 14,
+    "mismatches": []
+  },
+  "excluded_runs": [
+    {
+      "run": 47459923675,
+      "source": "4e7ff6306c24eb313b7f61e7c1e668b412e7ba6b",
+      "reason": "Cancelled/superseded by shared-fixture inline correction; not acceptance evidence."
+    },
+    {
+      "run": 47459998193,
+      "source": "a5d3bd25293b80593155aeef02445f09efd0f750",
+      "reason": "Failed two independent test version assertions after LIMITED. LIMITED advances durable state version without a quota debit. Tests corrected to check both version and unchanged balance."
+    },
+    {
+      "run": 47460398389,
+      "source": "9ff3ca8e988b38d63ce689c5234e7c77152ff6d2",
+      "reason": "Superseded/cancelled by the LIMITED version/balance test correction; not acceptance evidence."
+    },
+    {
+      "run": 47460658909,
+      "source": "dd3306740bdf0403ea3efd7ff02662ba07e095cb",
+      "reason": "Normal focused tests passed, sanitized adapter ALLOW expectations failed. Review identified an erroneous adapter-wide20ms cap; SRD D6 caps the internal authority wait only. Added failure diagnostics and a caller-budget regression while preserving the internal cap."
+    }
+  ],
+  "efficiency": {
+    "requested_time_token_reduction_percent": 70,
+    "time_token_achievement": "70_percent_time_reduction_not_met_tokens_unmeasured",
+    "old_build_directories": 11,
+    "new_build_directories": 3,
+    "old_sanitizer_trees": 9,
+    "new_sanitizer_trees": 1,
+    "preserved_test_selections": 12,
+    "new_sanitizer_options_total": 13,
+    "changes": [
+      "frozen interfaces and disjoint paths with fresh focused agents",
+      "reuse qualified real mTLS/core fixture; original RPC test bodies unchanged",
+      "share instrumented dependencies across all sanitizer lanes",
+      "retain two independent clean builds and per-lane logs",
+      "retain warning-as-error, ASan leak checks and all existing selected checks"
+    ],
+    "public_deadline_correction": "The20ms cap remains solely on internal authority waits; public caller deadlines were not replaced with that cap.",
+    "current_job_seconds": 784,
+    "previous_job_seconds": 1055,
+    "elapsed_comparison_note": "Different component increments with retained checks; observed job durations do not establish a70% overall time/token saving. Token usage is not measured.",
+    "observed_ci_job_reduction_percent": 25.7,
+    "turn_started_utc": "2026-12-05 00:59:33 UTC"
+  },
+  "independent_cases": [
+    "real mTLS adapter→admission→authority→engine ALLOW, LIMITED and authority-down UNAVAILABLE",
+    "immutable context, unknown/spoofed context, foreign registry proof and startup replica-binding rejection",
+    "backend failure is invoked once, spends configured cost, never refunds or retries",
+    "actual authority/admission ALLOW arriving late or after local drain cannot invoke backend",
+    "bounded Adapter history exhaustion blocks forwarding and preserves incomplete evidence",
+    "32 concurrent ForwardAttempt contenders yield one winner; terminal attempts cannot restart",
+    "ActiveTransitionGuard blocks completed drain until release; completed drain rejects new forwarding guards",
+    "wire UNAVAILABLE and OVERLOADED map separately from LIMITED, consume only Received slots",
+    "a25ms scripted replica ALLOW is forwarded under a50ms public caller budget; internal authority cap unchanged"
+  ],
+  "early_qualification": {
+    "normal_focused_groups": 2,
+    "sanitized_focused_groups": 2,
+    "witness_sanitizer_groups": 8,
+    "status": "passed_step_metadata_full_workflow_pending"
+  },
+  "observed": {
+    "normal_ctest_groups_each": 90,
+    "clean_builds": 2,
+    "early_normal_groups": 2,
+    "python_tests": 37,
+    "matching_generated_files": 12,
+    "sanitizer_groups": 64,
+    "sanitizer_distribution": [
+      2,
+      8,
+      13,
+      3,
+      8,
+      3,
+      2,
+      2,
+      3,
+      8,
+      12
+    ]
+  },
+  "artifact": {
+    "id": 15907229694,
+    "name": "rg001-build-manifest-47461465835-1",
+    "digest": "sha256:348eded0a1fd1af03547624ece0caab550c9625267f0bec0e30669e8ba582b7d"
+  },
+  "workflow_complete": true,
+  "independent_qa": {
+    "disposition": "PASS for scoped adapter component integration",
+    "source": "f7a7b16742a4ac85ad95f5b9ae28f6c409495e7a",
+    "run": 47461465835,
+    "verification": "Tester independently fetched completed successful exact-head run metadata. Master decoded detailed counts, manifest identity, artifact digest and source hashes.",
+    "full_story_acceptance": false
+  },
+  "documentation_checks": {
+    "relative_links": 197,
+    "fenced_blocks": 18,
+    "stories": 14,
+    "dependency_edges": 37,
+    "acceptance_ids": 42,
+    "source_revisions": {
+      "PRD": 8,
+      "SRD": 5,
+      "HLD": 5,
+      "LLD": 17
+    },
+    "errors": [],
+    "readbacks": 9,
+    "post_test_comparison": "Only nine documentation files differ from tested source; checked before and after feature merge."
+  },
+  "merge_commit": "6951a1c368ee36dc52442a792b03f1279b74d3ff",
+  "pull_request_status": "merged_to_feature"
+}
