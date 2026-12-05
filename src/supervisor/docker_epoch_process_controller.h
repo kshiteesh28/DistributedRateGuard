@@ -27,6 +27,8 @@ using DockerEpochBindingResult =
 // Dependencies are borrowed and must outlive the binding, its gate and every
 // operation. Factory obtains its candidate only through store.ReadyCandidate()
 // (ownership + durable complete roster validation), then crosschecks Snapshot().
+// Production supplies the qualified CreateLinuxDockerProcessController result;
+// this handoff does not qualify an arbitrary injected controller or deployment.
 [[nodiscard]] DockerEpochBindingResult CreateDockerEpochBinding(
     BootstrapStore& store, platform::IClock& clock,
     IRecoveryProcessController& controller,
@@ -46,15 +48,18 @@ class DockerEpochProcessController final : public IProcessController {
   friend DockerEpochBindingResult CreateDockerEpochBinding(
       BootstrapStore&, platform::IClock&, IRecoveryProcessController&,
       const std::atomic_bool&) noexcept;
-  DockerEpochProcessController(RuntimeDomainId domain, EpochCandidate candidate,
+  DockerEpochProcessController(BootstrapStore& store,
+      RuntimeDomainId domain, EpochCandidate candidate,
       platform::IClock& clock, IRecoveryProcessController& controller,
       const std::atomic_bool& cancel_requested);
   [[nodiscard]] bool Contains(const Participant& expected) const noexcept;
+  [[nodiscard]] bool BootstrapMatches() noexcept;
   [[nodiscard]] bool ClockMatches() noexcept;
   [[nodiscard]] ObservedContainerTarget Target(const Participant& expected) const;
 
   const RuntimeDomainId domain_;
   const EpochCandidate candidate_;
+  BootstrapStore& store_;
   platform::IClock& clock_;
   IRecoveryProcessController& controller_;
   const std::atomic_bool& cancel_requested_;

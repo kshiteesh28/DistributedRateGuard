@@ -23,7 +23,7 @@ bool ValidObserver(const platform::LinuxProcessObservation& evidence) noexcept {
 
 bool LiveState(char state) noexcept {
   switch (state) {
-    case 'R': case 'S': case 'D': case 'T': case 't': case 'W': case 'P': case 'I':
+    case 'R': case 'S': case 'D': case 'T': case 't': case 'K': case 'W': case 'P': case 'I':
       return true;
     default: return false;
   }
@@ -71,9 +71,9 @@ bool InWindow(platform::IClock& clock, ControllerDeadline deadline,
 }  // namespace
 
 DockerEpochProcessController::DockerEpochProcessController(
-    RuntimeDomainId domain, EpochCandidate candidate, platform::IClock& clock,
+    BootstrapStore& store, RuntimeDomainId domain, EpochCandidate candidate, platform::IClock& clock,
     IRecoveryProcessController& controller, const std::atomic_bool& cancel_requested)
-    : domain_(domain), candidate_(std::move(candidate)), clock_(clock),
+    : domain_(domain), candidate_(std::move(candidate)), store_(store), clock_(clock),
       controller_(controller), cancel_requested_(cancel_requested) {}
 DockerEpochProcessController::~DockerEpochProcessController() = default;
 
@@ -112,7 +112,7 @@ DockerEpochBindingResult CreateDockerEpochBinding(
     if (cancel_requested.load()) return BindingFailure(DockerEpochBindingError::Cancelled);
     const auto domain = snapshot->domain_id();
     auto bridge = std::unique_ptr<DockerEpochProcessController>(
-        new DockerEpochProcessController(domain, candidate, clock, controller, cancel_requested));
+        new DockerEpochProcessController(store, domain, candidate, clock, controller, cancel_requested));
     return std::unique_ptr<DockerEpochBinding>(
         new DockerEpochBinding(domain, std::move(candidate), std::move(bridge)));
   } catch (const std::bad_alloc&) {
@@ -124,6 +124,20 @@ bool DockerEpochProcessController::Contains(const Participant& expected) const n
   // candidate_ was capped before construction; lookup never allocates or grows.
   return std::find(candidate_.participants.begin(), candidate_.participants.end(), expected) !=
       candidate_.participants.end();
+}
+
+bool DockerEpochProcessController::BootstrapMatches() noexcept {
+  try {
+    const auto ready = store_.ReadyCandidate();
+    const auto* candidate = std::get_if<EpochCandidate>(&ready);
+    if (!candidate || *candidate != candidate_) return false;
+    const auto snapshot = store_.Snapshot();
+    if (!snapshot || snapshot->domain_id() != domain_ ||
+        snapshot->records().size() > kMaxParticipants) return false;
+    const auto snapshot_ready = snapshot->ReadyCandidate();
+    const auto* captured = std::get_if<EpochCandidate>(&snapshot_ready);
+    return captured && *captured == candidate_;
+  } catch (...) { return false; }
 }
 
 bool DockerEpochProcessController::ClockMatches() noexcept {
@@ -147,14 +161,17 @@ std::variant<ProcessObservation, ControllerError> DockerEpochProcessController::
   try {
     if (!Contains(expected)) return ControllerError::InvalidEvidence;
     if (cancel_requested_.load() || !ClockMatches()) return ControllerError::Unavailable;
+    if (!BootstrapMatches()) return ControllerError::Unavailable;
     const auto made = MakeDockerDeadline(clock_, kDockerInspectDefaultTimeoutNanos);
     const auto* deadline = std::get_if<ControllerDeadline>(&made);
     if (!deadline) return ControllerError::Unavailable;
     const RecoveryContainerTarget target = Target(expected);
     if (!ValidateRecoveryContainerTarget(target)) return ControllerError::InvalidEvidence;
-    if (cancel_requested_.load()) return ControllerError::Unavailable;
-    const auto result = controller_.Inspect(target, *deadline, cancel_requested_);
     if (cancel_requested_.load() || !ClockMatches() ||
+        !InWindow(clock_, *deadline, kDockerInspectDefaultTimeoutNanos))
+      return ControllerError::Unavailable;
+    const auto result = controller_.Inspect(target, *deadline, cancel_requested_);
+    if (!BootstrapMatches() || cancel_requested_.load() || !ClockMatches() ||
         !InWindow(clock_, *deadline, kDockerInspectDefaultTimeoutNanos))
       return ControllerError::Unavailable;
     const auto* observation = std::get_if<DockerContainerObservation>(&result);
@@ -187,7 +204,9 @@ std::variant<StopAck, ControllerError> DockerEpochProcessController::RequestStop
     if (!deadline) return ControllerError::Unavailable;
     const RecoveryContainerTarget target = Target(expected);
     if (!ValidateRecoveryContainerTarget(target)) return ControllerError::InvalidEvidence;
-    if (cancel_requested_.load()) return ControllerError::Unavailable;
+    if (cancel_requested_.load() || !ClockMatches() ||
+        !InWindow(clock_, *deadline, kDockerStopDefaultTimeoutNanos))
+      return ControllerError::Unavailable;
     // Exactly one request. Every delegate failure, including possibly-sent,
     // remains unavailable; no ACK is promoted to process-exit evidence.
     const auto result = controller_.RequestStop(target, operation_id, *deadline, cancel_requested_);
