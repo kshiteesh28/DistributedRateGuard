@@ -30,37 +30,6 @@ jobs:
       - name: Check out source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
 
-      - name: Observe constrained Docker profile before compilation (diagnostic only)
-        run: |
-          python3 - <<'PYPROFILE'
-          import json, os, re, secrets, subprocess
-          name = "rg-profile-" + secrets.token_hex(16)
-          label = "io.rateguard.profile-observation=" + name
-          def docker(*args):
-              return subprocess.check_output(["docker", "-H", "unix:///var/run/docker.sock", *args], timeout=60)
-          cid = None
-          try:
-              docker("pull", "ubuntu:24.04")
-              cid = docker("create", "--name", name, "--label", label, "--restart=no", "--cap-drop=ALL",
-                           "--security-opt=no-new-privileges", "--read-only", "--network=none", "--pids-limit=32",
-                           "--memory=64m", "--cpus=1", "ubuntu:24.04", "sleep", "infinity").decode().strip()
-              if not re.fullmatch(r"[0-9a-f]{64}", cid):
-                  raise SystemExit("invalid diagnostic container ID")
-              item = json.loads(docker("inspect", cid))[0]
-              h = item["HostConfig"]
-              print("DOCKER_PROFILE_OBSERVATION=" + json.dumps({k: h.get(k) for k in
-                    ("RestartPolicy", "ReadonlyRootfs", "NetworkMode", "Memory", "NanoCpus", "PidsLimit", "CapDrop", "SecurityOpt")}, sort_keys=True))
-          finally:
-              try:
-                  item = json.loads(docker("inspect", cid or name))[0]
-                  if item.get("Name") == "/" + name and item.get("Config", {}).get("Labels", {}).get("io.rateguard.profile-observation") == name:
-                      docker("rm", "--force", item["Id"])
-              except subprocess.CalledProcessError:
-                  if cid:
-                      raise
-          PYPROFILE
-          exit 1 # Diagnostic snapshot only; removed before qualification.
-
       - name: Install pinned CMake and Ninja
         uses: lukka/get-cmake@56d043d188c3612951d8755da8f4b709ec951ad6
         with:
@@ -99,7 +68,7 @@ jobs:
           import concurrent.futures, os, subprocess
           jobs = max(1, min(2, (os.cpu_count() or 2) // 2))
           with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-              futures = [pool.submit(subprocess.run, ["cmake", "--build", directory, "--target", "rateguard_strict_services_independent_tests", "rateguard_adapter_independent_tests", "rateguard_docker_epoch_process_controller_independent_tests", *(["rateguard_docker_epoch_gate_linux_probe"] if directory == "build" else []), "--parallel", str(jobs)], check=True)
+              futures = [pool.submit(subprocess.run, ["cmake", "--build", directory, "--target", "rateguard_strict_services_independent_tests", "rateguard_adapter_independent_tests", "rateguard_docker_epoch_process_controller_independent_tests", *(["rateguard_docker_epoch_gate_linux_probe", "rateguard_docker_controller_linux_probe", "trusted_wall_clock_probe", "rateguard_clock_linux_smoke"] if directory == "build" else []), "--parallel", str(jobs)], check=True)
                          for directory in ("build", "build-sanitized")]
               for future in futures:
                   future.result()
@@ -108,19 +77,6 @@ jobs:
           ctest --test-dir build-sanitized --output-on-failure --no-tests=error --output-log build-sanitized/strict-rpc-tests.log -R '^rateguard\.(strict_services_independent|adapter_independent|docker_epoch_process_controller_independent)$'
           cmake --build build-sanitized --target rateguard_journal_writer_tests rateguard_witness_state_tests rateguard_witness_independent_tests rateguard_witness_state_independent_tests rateguard_authority_engine_tests rateguard_strict_witness_independent_tests rateguard_witness_ipc_independent_tests rateguard_witness_ipc_linux_independent_tests --parallel 2
           ctest --test-dir build-sanitized --output-on-failure --no-tests=error --output-log build-sanitized/witness-tests.log -R '^rateguard\.(witness_(journal|state|independent|state_independent|ipc_independent|ipc_linux_independent)|authority_engine|strict_witness_independent)$'
-
-      - name: Build two independent clean directories concurrently
-        run: |
-          cmake -S . -B build-clean -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DRATEGUARD_FETCH_GRPC=OFF -DRATEGUARD_REQUIRE_PRODUCT_CONTRACTS=ON
-          python3 - <<'PY'
-          import concurrent.futures, os, subprocess
-          jobs = max(1, min(2, (os.cpu_count() or 2) // 2))
-          with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-              futures = [pool.submit(subprocess.run, ["cmake", "--build", directory, "--parallel", str(jobs)], check=True)
-                         for directory in ("build", "build-clean")]
-              for future in futures:
-                  future.result()
-          PY
 
       - name: Observe constrained Docker time capabilities (not service deployment)
         run: |
@@ -149,6 +105,19 @@ jobs:
             --clock-observation build/docker-time-preflight.json \
             --output build/docker-epoch-gate-preflight.json
           cat build/docker-epoch-gate-preflight.json | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Build two independent clean directories concurrently
+        run: |
+          cmake -S . -B build-clean -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DRATEGUARD_FETCH_GRPC=OFF -DRATEGUARD_REQUIRE_PRODUCT_CONTRACTS=ON
+          python3 - <<'PY'
+          import concurrent.futures, os, subprocess
+          jobs = max(1, min(2, (os.cpu_count() or 2) // 2))
+          with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+              futures = [pool.submit(subprocess.run, ["cmake", "--build", directory, "--parallel", str(jobs)], check=True)
+                         for directory in ("build", "build-clean")]
+              for future in futures:
+                  future.result()
+          PY
 
       - name: Run contract tests
         run: ctest --test-dir build --output-on-failure

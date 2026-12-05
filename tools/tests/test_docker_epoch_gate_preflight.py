@@ -14,6 +14,21 @@ import docker_epoch_gate_preflight as gate
 
 
 class HarnessTest(unittest.TestCase):
+    def sparse_inspect(self, container):
+        # This is the real base._inspect contract: neither Image nor the
+        # resource/security settings are returned by its selected projection.
+        return {"Id": container["Id"], "Name": container["Name"],
+                "State": dict(container["State"]),
+                "HostConfig": {"RestartPolicy": dict(container["HostConfig"]["RestartPolicy"])},
+                "Config": {"Labels": dict(container["Config"]["Labels"])}}
+
+    def profile_projection(self, cid="a" * 64):
+        return {"Id": cid, "Image": "sha256:image",
+                "HostConfig": {"RestartPolicy": {"Name": "no"}, "ReadonlyRootfs": True,
+                    "NetworkMode": "none", "Memory": 64 * 1024 * 1024,
+                    "NanoCpus": 1_000_000_000, "PidsLimit": 32,
+                    "CapDrop": ["ALL"], "SecurityOpt": ["no-new-privileges"]}}
+
     def result(self):
         return {"schema_version": 1, "passed": True, "participant_count": 4,
                 "selected_api_version": "1.45", "checks": {key: True for key in gate.CHECKS}}
@@ -67,8 +82,9 @@ class HarnessTest(unittest.TestCase):
             broken["HostConfig"][key] = value
             self.assertFalse(gate._profile(broken, "qualified"))
 
-    def exercise(self, fail_probe=False):
+    def exercise(self, fail_probe=False, missing_profile=False):
         calls, containers = [], {}
+        profile_calls = []
         probe_seen = False
         fixture_seen = None
         def docker(_docker, _env, *argv, **kwargs):
@@ -95,6 +111,16 @@ class HarnessTest(unittest.TestCase):
                 self.assertFalse(probe_seen)
                 containers[argv[1]]["State"] = {"Running": True, "Restarting": False, "Status": "running", "Pid": 100 + int(argv[1], 16)}
                 return b""
+            if argv[0] == "inspect":
+                self.assertFalse(probe_seen)
+                self.assertEqual(argv[:3], ("inspect", "--format", gate.PROFILE_FORMAT))
+                self.assertEqual(len(argv), 4)
+                container = containers[argv[3]]
+                profile_calls.append((argv[3], container["State"]["Status"]))
+                projection = {key: container[key] for key in ("Id", "Image", "HostConfig")}
+                if missing_profile:
+                    del projection["Image"]
+                return json.dumps(projection).encode()
             if argv[0] == "rm":
                 return b""
             self.fail("unexpected docker command " + str(argv))
@@ -129,11 +155,16 @@ class HarnessTest(unittest.TestCase):
              mock.patch.object(gate.base, "_repo_digest", return_value=("example@sha256:qualified", "sha256:image")), \
              mock.patch.object(gate.base, "_http_get_version", return_value={"api_version": "1.45", "engine_version": "test"}), \
              mock.patch.object(gate.base, "_docker", side_effect=docker), \
-             mock.patch.object(gate.base, "_inspect", side_effect=lambda d, e, cid: containers[cid]), \
+             mock.patch.object(gate.base, "_inspect", side_effect=lambda d, e, cid: self.sparse_inspect(containers[cid])), \
              mock.patch.object(gate.base, "_parse_start_ticks", side_effect=lambda pid: pid+1000), \
              mock.patch.object(gate.base, "_run", side_effect=invoke):
             args = argparse.Namespace(probe="/tmp/fixture-probe", clock_observation="/tmp/clock")
-            if fail_probe:
+            if missing_profile:
+                with self.assertRaises(gate.base.PreflightError) as raised:
+                    gate.run(args)
+                self.assertEqual(raised.exception.code, "docker_profile_invalid")
+                self.assertTrue(raised.exception.diagnostics["owned_containers_removed"])
+            elif fail_probe:
                 with self.assertRaises(gate.base.PreflightError) as raised:
                     gate.run(args)
                 self.assertEqual(raised.exception.code, "probe_assertions_failed")
@@ -142,7 +173,16 @@ class HarnessTest(unittest.TestCase):
                 result = gate.run(args)
                 self.assertEqual(result["state"], "EPOCH_GATE_CLOSED")
                 self.assertTrue(result["owned_containers_removed"])
+        if missing_profile:
+            self.assertEqual(calls.count("create"), 1)
+            self.assertEqual(calls.count("rm"), 1)
+            self.assertEqual(calls.count("start"), 0)
+            self.assertFalse(probe_seen)
+            self.assertIsNone(fixture_seen)
+            return
         self.assertEqual(calls.count("rm"), 4)
+        self.assertEqual(len(profile_calls), 8)
+        self.assertEqual([state for _, state in profile_calls], ["created"] * 4 + ["running"] * 4)
         self.assertTrue(all(action == "rm" for action in calls[calls.index("probe")+1:]))
         self.assertIsNotNone(fixture_seen)
 
@@ -151,6 +191,95 @@ class HarnessTest(unittest.TestCase):
 
     def test_probe_failure_still_cleans_every_owned_container(self):
         self.exercise(fail_probe=True)
+
+    def test_missing_profile_fails_before_start_and_cleans_owned_container(self):
+        self.exercise(missing_profile=True)
+
+    def test_sparse_helper_without_image_succeeds_via_separate_profile_projection(self):
+        cid = "a" * 64
+        full = self.profile_projection(cid)
+        full.update({"Name": "/owned", "Config": {"Labels": {"expected": "label"}},
+                     "State": {"Status": "created", "Running": False, "Restarting": False, "Pid": 0}})
+        sparse = self.sparse_inspect(full)
+        self.assertNotIn("Image", sparse)
+        self.assertEqual(set(sparse["HostConfig"]), {"RestartPolicy"})
+        self.assertFalse(gate._profile(sparse, "sha256:image"))
+        for state in ("created", "running"):
+            with self.subTest(state=state):
+                sparse["State"].update(Status=state, Running=state == "running", Pid=42 if state == "running" else 0)
+                with mock.patch.object(gate.base, "_inspect", return_value=sparse), \
+                     mock.patch.object(gate.base, "_docker", return_value=json.dumps(self.profile_projection(cid)).encode()) as docker:
+                    merged = gate._inspect_profile("docker", {}, cid)
+                docker.assert_called_once_with("docker", {}, "inspect", "--format", gate.PROFILE_FORMAT, cid)
+                self.assertTrue(gate._profile(merged, "sha256:image"))
+                self.assertEqual(merged["State"], sparse["State"])
+                self.assertEqual(merged["Config"], sparse["Config"])
+
+    def test_profile_projection_rejects_malformed_duplicate_and_oversized_json(self):
+        valid = json.dumps(self.profile_projection()).encode()
+        duplicate_id = b'{"Id":"' + b"a" * 64 + b'",' + valid[1:]
+        duplicate_host = valid.replace(b'"Memory": 67108864', b'"Memory": 67108864, "Memory": 67108864')
+        for payload, code in ((b"{", "docker_profile_invalid"),
+                              (b"\xff", "docker_profile_invalid"),
+                              (duplicate_id, "docker_profile_invalid"),
+                              (duplicate_host, "docker_profile_invalid"),
+                              (b" " * (gate.base.MAX_CHILD_OUTPUT + 1), "docker_profile_too_large")):
+            with self.subTest(code=code, size=len(payload)), \
+                 mock.patch.object(gate.base, "_inspect", return_value={"Id": "a" * 64}), \
+                 mock.patch.object(gate.base, "_docker", return_value=payload):
+                with self.assertRaises(gate.base.PreflightError) as raised:
+                    gate._inspect_profile("docker", {}, "a" * 64)
+                self.assertEqual(raised.exception.code, code)
+
+    def test_profile_projection_requires_exact_identity_fields_and_types(self):
+        cases = []
+        for key in ("Id", "Image", "HostConfig"):
+            broken = self.profile_projection()
+            del broken[key]
+            cases.append(("missing_" + key, broken, "docker_profile_invalid"))
+        for key in self.profile_projection()["HostConfig"]:
+            broken = self.profile_projection()
+            del broken["HostConfig"][key]
+            cases.append(("missing_" + key, broken, "docker_profile_invalid"))
+        for key, value in (("Id", "b" * 64), ("Id", "a" * 12)):
+            broken = self.profile_projection()
+            broken[key] = value
+            cases.append(("mismatched_cid", broken, "docker_profile_identity_mismatch"))
+        for key, value in (("HostConfig", []),):
+            broken = self.profile_projection()
+            broken[key] = value
+            cases.append(("invalid_" + key, broken, "docker_profile_invalid"))
+        for key, value in (("RestartPolicy", {}),):
+            broken = self.profile_projection()
+            broken["HostConfig"][key] = value
+            cases.append(("invalid_" + key, broken, "docker_profile_invalid"))
+        broken = self.profile_projection()
+        broken["Env"] = ["PRIVATE=must-not-be-read"]
+        cases.append(("unexpected_top_field", broken, "docker_profile_invalid"))
+        broken = self.profile_projection()
+        broken["HostConfig"]["Privileged"] = False
+        cases.append(("unexpected_host_field", broken, "docker_profile_invalid"))
+        for name, projection, code in cases:
+            with self.subTest(case=name), \
+                 mock.patch.object(gate.base, "_inspect", return_value={"Id": "a" * 64}), \
+                 mock.patch.object(gate.base, "_docker", return_value=json.dumps(projection).encode()):
+                with self.assertRaises(gate.base.PreflightError) as raised:
+                    gate._inspect_profile("docker", {}, "a" * 64)
+                self.assertEqual(raised.exception.code, code)
+
+    def test_complete_projection_with_invalid_profile_types_fails_qualification(self):
+        for key, value in (("Image", None), ("Memory", True), ("ReadonlyRootfs", "true"),
+                           ("CapDrop", "ALL"), ("SecurityOpt", [1])):
+            broken = self.profile_projection()
+            if key == "Image":
+                broken[key] = value
+            else:
+                broken["HostConfig"][key] = value
+            with self.subTest(field=key), \
+                 mock.patch.object(gate.base, "_inspect", return_value={"Id": "a" * 64}), \
+                 mock.patch.object(gate.base, "_docker", return_value=json.dumps(broken).encode()):
+                merged = gate._inspect_profile("docker", {}, "a" * 64)
+                self.assertFalse(gate._profile(merged, "sha256:image"))
 
     def test_cleanup_never_removes_label_mismatched_container(self):
         entry = {"name": "owned", "cid": "a"*64, "labels": {key: "value" for key in gate.base.LABELS}}

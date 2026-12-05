@@ -23,6 +23,62 @@ CHECKS = ("durable_ready", "observed_running_all", "activated", "draining", "clo
 ROLES = ("authority", "replica", "adapter", "witness")
 SCOPE = "one frozen owned four-role synthetic fixture; no successor authorization, global host proof or deployment acceptance"
 
+PROFILE_HOST_FIELDS = ("RestartPolicy", "ReadonlyRootfs", "NetworkMode", "Memory", "NanoCpus",
+                       "PidsLimit", "CapDrop", "SecurityOpt")
+# Select only qualification fields. A full inspect can expose environment secrets.
+PROFILE_FORMAT = ('{"Id":{{json .Id}},"Image":{{json .Image}},"HostConfig":{'
+                  '"RestartPolicy":{"Name":{{json .HostConfig.RestartPolicy.Name}}},'
+                  '"ReadonlyRootfs":{{json .HostConfig.ReadonlyRootfs}},'
+                  '"NetworkMode":{{json .HostConfig.NetworkMode}},"Memory":{{json .HostConfig.Memory}},'
+                  '"NanoCpus":{{json .HostConfig.NanoCpus}},"PidsLimit":{{json .HostConfig.PidsLimit}},'
+                  '"CapDrop":{{json .HostConfig.CapDrop}},"SecurityOpt":{{json .HostConfig.SecurityOpt}}}}')
+
+
+def _profile_diagnostics(container: Any) -> dict[str, Any]:
+    """Bound diagnostics to the selected public profile fields, even for bad input."""
+    def scalar(value: Any) -> Any:
+        if value is None or type(value) in (bool, int):
+            return value
+        if isinstance(value, str):
+            return value[:256]
+        if isinstance(value, list):
+            return [item[:256] if isinstance(item, str) else item
+                    if item is None or type(item) in (bool, int) else "invalid_type" for item in value[:16]]
+        return "invalid_type"
+    row = container if isinstance(container, dict) else {}
+    raw_host = row.get("HostConfig")
+    host = raw_host if isinstance(raw_host, dict) else {}
+    restart = host.get("RestartPolicy")
+    selected = {key: scalar(host.get(key)) for key in PROFILE_HOST_FIELDS if key != "RestartPolicy"}
+    selected["RestartPolicy"] = {"Name": scalar(restart.get("Name"))} if isinstance(restart, dict) else "invalid_type"
+    return {"Id": scalar(row.get("Id")), "Image": scalar(row.get("Image")), "HostConfig": selected}
+
+
+def _inspect_profile(docker: str, env: dict[str, str], cid: str) -> dict[str, Any]:
+    """Combine the sparse identity inspection with a bounded selected profile."""
+    if not re.fullmatch(r"[0-9a-f]{64}", cid):
+        raise base.PreflightError("docker_profile_identity_mismatch")
+    identity = base._inspect(docker, env, cid)
+    if identity.get("Id") != cid:
+        raise base.PreflightError("docker_profile_identity_mismatch")
+    raw = base._docker(docker, env, "inspect", "--format", PROFILE_FORMAT, cid)
+    if len(raw) > base.MAX_CHILD_OUTPUT:
+        raise base.PreflightError("docker_profile_too_large")
+    try:
+        selected = json.loads(raw.decode("utf-8"), object_pairs_hook=base._unique_object)
+    except Exception:
+        raise base.PreflightError("docker_profile_invalid") from None
+    diagnostics = {"profile_fields": _profile_diagnostics(selected)}
+    if (not isinstance(selected, dict) or set(selected) != {"Id", "Image", "HostConfig"}
+            or not isinstance(selected.get("HostConfig"), dict)
+            or set(selected["HostConfig"]) != set(PROFILE_HOST_FIELDS)
+            or not isinstance(selected["HostConfig"].get("RestartPolicy"), dict)
+            or set(selected["HostConfig"]["RestartPolicy"]) != {"Name"}):
+        raise base.PreflightError("docker_profile_invalid", diagnostics)
+    if selected["Id"] != cid:
+        raise base.PreflightError("docker_profile_identity_mismatch", diagnostics)
+    return {**identity, "Image": selected["Image"], "HostConfig": selected["HostConfig"]}
+
 
 def _binding(domain: str, epoch: str, authority: str, policy: str, role: str) -> dict[str, Any]:
     return {"domain_id": domain, "epoch_id": epoch, "authority_incarnation": authority,
@@ -37,6 +93,8 @@ def _labels(binding: dict[str, Any]) -> dict[str, str]:
 
 def _profile(container: dict[str, Any], image_id: str) -> bool:
     host = container.get("HostConfig", {})
+    if not isinstance(host, dict) or not isinstance(host.get("RestartPolicy"), dict):
+        return False
     return (container.get("Image") == image_id and host.get("RestartPolicy", {}).get("Name") == "no"
             and host.get("ReadonlyRootfs") is True and host.get("NetworkMode") == "none"
             and type(host.get("Memory")) is int and host["Memory"] == 64 * 1024 * 1024
@@ -93,8 +151,12 @@ def _validate_result(result: Any, api: str, code: int) -> None:
             or result.get("selected_api_version") != api or type(result.get("participant_count")) is not int
             or result["participant_count"] != 4 or not isinstance(checks, dict)
             or any(checks.get(key) is not True for key in CHECKS) or code != 0):
-        raise base.PreflightError("probe_assertions_failed", {"probe_exit_code": code,
-            "probe_checks": {key: isinstance(checks, dict) and checks.get(key) is True for key in CHECKS}})
+        diagnostics = {"probe_exit_code": code,
+            "probe_checks": {key: isinstance(checks, dict) and checks.get(key) is True for key in CHECKS}}
+        stage = result.get("setup_stage") if isinstance(result, dict) else None
+        if isinstance(stage, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", stage):
+            diagnostics["probe_setup_stage"] = stage
+        raise base.PreflightError("probe_assertions_failed", diagnostics)
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
@@ -146,21 +208,23 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                     raise base.PreflightError("container_id_invalid")
                 entry["cid"] = cid
                 binding["container_id"] = cid
-                created = base._inspect(docker, env, cid)
+                created = _inspect_profile(docker, env, cid)
                 if (not base._labels(created, labels) or not _profile(created, image_id)
                         or created.get("State", {}).get("Running") is not False):
-                    raise base.PreflightError("created_container_binding_mismatch")
+                    raise base.PreflightError("created_container_binding_mismatch",
+                        {"participant_role": role, "profile_fields": _profile_diagnostics(created)})
             for entry in owned:
                 base._docker(docker, env, "start", entry["cid"])
             participants = []
             pids: set[int] = set()
             for entry in owned:
-                running = base._inspect(docker, env, entry["cid"])
+                running = _inspect_profile(docker, env, entry["cid"])
                 state = running.get("State", {})
                 pid = state.get("Pid")
                 if (not base._labels(running, entry["labels"]) or not _profile(running, image_id)
                         or state.get("Running") is not True or type(pid) is not int or pid <= 0 or pid in pids):
-                    raise base.PreflightError("running_container_binding_mismatch")
+                    raise base.PreflightError("running_container_binding_mismatch",
+                        {"participant_role": entry["binding"]["role"], "profile_fields": _profile_diagnostics(running)})
                 pids.add(pid)
                 participants.append({"binding": entry["binding"], "recorded_process": {
                     "host_pid": pid, "pid_start_ticks": base._parse_start_ticks(pid)}})
