@@ -2,9 +2,15 @@
 
 **Date:** 2026-12-05  
 **Status:** RG-001 component verified; Sprint 0 deployment gate open. RG-002 component verified; RG-003-A and RG-004-A/B1/B2/B3 implementation inputs verified; full integration pending. Product Owner authorized development and testing on 2026-11-12.  
-**Source contracts:** PRD 8 / SRD 5 from `main`; HLD 5 / LLD 17 startup, artifact-layout, diagnostic-recovery, bounded transport/control and strict-oracle clarification and current implementation tracking on `feature/distributed-rateguard`; LLD 13 §23 records verified inventory-diagnostic scope. See [PRD](PRD.md), [SRD](SRD.md), [HLD](HLD.md), [LLD](LLD.md), [stories](STORIES.md), and [JSON context blocks](context-blocks.json). Final promotion to `main` remains PR #13.
+**Source contracts:** PRD 8 / SRD 5 from `main`; HLD 5 / LLD 18 startup, artifact-layout, diagnostic-recovery, bounded transport/control and strict-oracle clarification and current implementation tracking on `feature/distributed-rateguard`; LLD 13 §23 records verified inventory-diagnostic scope. See [PRD](PRD.md), [SRD](SRD.md), [HLD](HLD.md), [LLD](LLD.md), [stories](STORIES.md), and [JSON context blocks](context-blocks.json). Final promotion to `main` remains PR #13.
 
-## Current delivery checkpoint — 2026-12-05 UTC
+## Current lifecycle checkpoint —2026-12-05 UTC
+
+PR30 supplies the durable bootstrap→local gate→qualified Docker bridge. [Evidence](evidence/RG-006-J.md), [contract](contracts/docker-epoch-binding-v1.md), LLD18 §28 and the [per-agent log](SCRUM-WORK-LOG.md) record scope. Run47533335446 passed91 CTest groups twice,65 sanitizer groups,49 Python tests and12 matching generated files. The frozen four-role native fixture passed all six checks with independent exact terminal evidence and owned cleanup.
+
+The fixture is not production startup: its bootstrap files are created after harness starts. Production durable-before-Start registration, start joining, global fencing/successor authority, manifest ACTIVE/service readiness and Release A acceptance remain open. Native qualification now precedes full clean builds for faster failure feedback; all prior checks remain. Qualified CI took13m27s; no70% efficiency claim is made.
+
+## Historical adapter checkpoint — 2026-12-05 UTC
 
 PR29 supplies the trusted synthetic-context adapter/backend component on the qualified RPC/core. [Evidence](evidence/RG-009-A.md), [contract](contracts/adapter-forwarding-v1.md), LLD17 §27 and the [per-agent log](SCRUM-WORK-LOG.md) define scope. Run47461465835 passed90 CTest groups twice,64 sanitizer groups,37 Python tests and12 generated-file matches. Full lifecycle/fencing, runtime provenance and ReleaseA acceptance remain open.
 

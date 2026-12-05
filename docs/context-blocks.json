@@ -16,22 +16,22 @@
     "local_checkout_note": "Observed path contains documentation only; no .git metadata, source tree, or build output was present.",
     "implementation_branch": "feature/distributed-rateguard",
     "implementation_base_branch": "main",
-    "latest_component_base": "bd69bd19648b4960546c1710fd5a8080866e8ac0",
-    "latest_component_source": "f7a7b16742a4ac85ad95f5b9ae28f6c409495e7a",
-    "latest_component_review_branch": "feature/RG-009-trusted-adapter"
+    "latest_component_base": "d75a2e909c7c389566606914bae9df62d6123f7c",
+    "latest_component_source": "20c145d3dfe514b962299bdd97a4d0bc90768ef6",
+    "latest_component_review_branch": "feature/RG-006-docker-epoch-lifecycle"
   },
   "document_revisions": {
     "PRD": 8,
     "SRD": 5,
     "HLD": 5,
-    "LLD": 17
+    "LLD": 18
   },
   "state": {
-    "documents": "reviewed_specifications_revision_8_5_5_17",
-    "implementation": "trusted_adapter_component_verified_full_runtime_acceptance_pending",
+    "documents": "reviewed_specifications_revision_8_5_5_18",
+    "implementation": "docker_epoch_binding_component_verified_full_lifecycle_pending",
     "benchmarks": "not_run",
     "model_checking": "not_run",
-    "note": "PR29 merged as6951a1c368ee36dc52442a792b03f1279b74d3ff after exact-source run47461465835, independent scoped acceptance and nine-document readback. Code/build/tests remain identical to sourcef7a7b16742a4ac85ad95f5b9ae28f6c409495e7a. Full lifecycle/fencing, runtime provenance/oracle joins and release gates remain open; only finalPR13 is open, targeting main."
+    "note": "PR30 qualifies the durable bootstrap to Docker epoch binding at source20c145d3dfe514b962299bdd97a4d0bc90768ef6 on run47533335446. Frozen four-role native closure passed; production launch/start coordination, global fencing/successor authority, manifest ACTIVE/service readiness and release acceptance remain open. Final PR13-to-main stays unmerged."
   },
   "constraints": [
     "Single Docker Linux VM/shared verified CLOCK_MONOTONIC provenance.",
@@ -227,7 +227,8 @@
       "LLD12 records accepted RG-011-A1 as a pure model/golden development input; RG-011-A2 runtime provenance/comparison and full Release-B replay remain unimplemented. No production reuse of the oracle is allowed.",
       "LLD13 §23 records read-only inventory/exact-name diagnostics verified on run46207373697; no launch/fencing/reset authority or BootstrapV1 migration.",
       "LLD15 §25 records PR27 exact-source component qualification, real internal IPC authentication, precommit resources and concrete AuthorityEngine lifecycle; external service, full fencing and release gates remain pending.",
-      "LLD17 §27 records concrete trusted adapter/backend classes and lock ownership. Forwarding CAS serializes with BeginDrain; public caller deadlines remain distinct from the internal20ms authority cap. Exact-source component CI passed run47461465835; full runtime/story acceptance remains open."
+      "LLD17 §27 records concrete trusted adapter/backend classes and lock ownership. Forwarding CAS serializes with BeginDrain; public caller deadlines remain distinct from the internal20ms authority cap. Exact-source component CI passed run47461465835; full runtime/story acceptance remains open.",
+      "LLD18 §28 records immutable DockerEpochBinding and durable owner/candidate checks before/after Inspect. Qualified native four-role fixture passed run47533335446 with owned cleanup. Synthetic bootstrap storage follows harness starts; this is not production durable-before-Start, full fencing or successor authorization."
     ],
     "latest_rg006_runtime_ownership": {
       "status": "component_verified_merged_to_feature",
@@ -912,13 +913,186 @@
       "evidence": "docs/evidence/RG-009-A.md",
       "contract": "docs/contracts/adapter-forwarding-v1.md",
       "verification_json": "docs/evidence/RG-009-A/verification.json"
+    },
+    "latest_rg006j": {
+      "schema_version": 1,
+      "component": "RG-006-J",
+      "status": "component_verified_independent_acceptance_passed",
+      "pull_request": 30,
+      "branch": "feature/RG-006-docker-epoch-lifecycle",
+      "tested_source": "20c145d3dfe514b962299bdd97a4d0bc90768ef6",
+      "tested_base": "d75a2e909c7c389566606914bae9df62d6123f7c",
+      "run": 47533335446,
+      "job": 145715198049,
+      "full_story_done": false,
+      "source_hash_check": {
+        "source": "20c145d3dfe514b962299bdd97a4d0bc90768ef6",
+        "checked": 8,
+        "mismatches": []
+      },
+      "excluded_runs": [
+        {
+          "run": 47475766987,
+          "source": "98c4355a8a963bf3b948a4fbe9b114e844a3daf3",
+          "reason": "Focused normal/sanitized bridge/RPC/adapter and witness tests passed; full builds failed GCC -Wmisleading-indentation in native probe hexadecimal helper. Fixed formatting, kept -Werror and moved native probe compilation into the early normal target bundle."
+        },
+        {
+          "run": 47476536429,
+          "source": "7fac870d6af60930f42f10ef5cdbe81e357fda90",
+          "reason": "Focused normal/sanitized groups and both clean builds passed; native harness rejected created container profile before any start. Owned cleanup succeeded. Added early selected-field profile observation to diagnose exact canonical representation."
+        },
+        {
+          "run": 47477505183,
+          "source": "84b928bd969db4fe125f54f912e3909b02f55377",
+          "reason": "Superseded/cancelled diagnostic observation snapshot; not qualification evidence."
+        },
+        {
+          "run": 47477542301,
+          "source": "67a3932878a08611eb468405ed04304ce8d4650c",
+          "reason": "Intentional diagnostic-only stop after Docker profile capture. Every requested constraint matched; identified that the reused sparse helper omitted Image and profile fields. Not a test/build acceptance run."
+        }
+      ],
+      "scope": "Durable BootstrapStore to local EpochGate process-control binding using qualified Docker evidence; one frozen four-role synthetic native fixture. No production launcher, durable-before-Start ordering, outstanding-start join, global host fencing, manifest ACTIVE/service readiness integration or successor authorization.",
+      "local_checks": {
+        "compiler": "Clang C++20 strict syntax only",
+        "sources": [
+          "bridge",
+          "independent test",
+          "native probe"
+        ],
+        "python_tests": 12,
+        "runtime": "Native runtime execution belongs to Linux CI, not the local Mac."
+      },
+      "efficiency": {
+        "requested_time_token_reduction_percent": 70,
+        "achievement": "not_verified",
+        "preserved_prior_test_selections": 12,
+        "clean_build_directories": 2,
+        "sanitizer_build_directories": 1,
+        "changes": [
+          "frozen interface and disjoint agent paths",
+          "reused existing bounded fixture helpers",
+          "focused normal/sanitized tests first",
+          "native probe compiles in early normal target after GCC warning correction",
+          "no warning/pin/deadline/leak-check reduction",
+          "Native qualification moved before two full clean builds; temporary diagnostic step removed.",
+          "Harness tests use real sparse helper schema and separate bounded profile projection."
+        ],
+        "initial_source_readiness_minutes_approx": 9,
+        "readiness_note": "Nine minutes is initial source readiness, before GCC correction; it is not end-to-end delivery or a controlled70% saving.",
+        "local_test_contract_correction": "The reused helper emits a sparse identity projection. New tests model that schema and a distinct profile projection; the original full-object mock hid the boundary mismatch.",
+        "qualified_job_seconds": 807
+      },
+      "native_acceptance_required": [
+        "all four recorded synthetic participants running",
+        "durable ready binding",
+        "local gate activation",
+        "draining",
+        "local closed",
+        "independent exact runtime and recorded-process exit evidence",
+        "actual constrained runtime profile and exact owned cleanup"
+      ],
+      "native_boundary": "All harness starts complete before probe, but bootstrap storage is created after these synthetic starts; this fixture does not test production durable-plan-before-Start ordering.",
+      "scrum_audit": {
+        "disposition": "Scope accepted; full RG006/ReleaseA remain open",
+        "source_identity_independently_verified": false,
+        "next": [
+          "production Create/Start registration and joining",
+          "global fence and durable successor authority",
+          "manifest ACTIVE and authenticated service readiness integration"
+        ]
+      },
+      "resume_started_utc": "2026-12-05T14:53:04Z",
+      "tested_merge": "3d8a05188ee9348df8d52a1609a627ce2f3e9546",
+      "tested_merge_parents": [
+        "d75a2e909c7c389566606914bae9df62d6123f7c",
+        "20c145d3dfe514b962299bdd97a4d0bc90768ef6"
+      ],
+      "expected": {
+        "normal_ctest_groups_each": 91,
+        "clean_builds": 2,
+        "python_tests": 49,
+        "matching_generated_files": 12,
+        "sanitizer_groups": 65
+      },
+      "workflow_complete": true,
+      "observed": {
+        "normal_ctest_groups_each": 91,
+        "clean_builds": 2,
+        "early_normal_groups": 3,
+        "sanitizer_groups": 65,
+        "sanitizer_distribution": [
+          3,
+          8,
+          13,
+          3,
+          8,
+          3,
+          2,
+          2,
+          3,
+          8,
+          12
+        ],
+        "python_tests": 49,
+        "matching_generated_files": 12
+      },
+      "artifact": {
+        "id": 15939440316,
+        "name": "rg001-build-manifest-47533335446-1",
+        "digest": "sha256:776e671ace967652c0af4d3b101cc596687f844578917f00a4b2d3da35bbd439"
+      },
+      "native": {
+        "summary_path": "docs/evidence/RG-006-J/native-summary.json",
+        "state": "EPOCH_GATE_CLOSED",
+        "participant_count": 4,
+        "checks": {
+          "activated": true,
+          "closed": true,
+          "draining": true,
+          "durable_ready": true,
+          "observed_exit_all": true,
+          "observed_running_all": true
+        },
+        "owned_cleanup": true,
+        "engine": "28.0.4",
+        "api": "1.48",
+        "image_id": "sha256:c847a562cd51fccc7a4a756c7afe6fba01e5249a7c8d611e7501137f4bcbb7bd",
+        "image_repo_digest": "ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391",
+        "scope": "one frozen owned four-role synthetic fixture; no successor authorization, global host proof or deployment acceptance"
+      },
+      "independent_qa": {
+        "disposition": "PASS for scoped Docker epoch bridge and harness fix",
+        "source": "20c145d3dfe514b962299bdd97a4d0bc90768ef6",
+        "run": 47533335446,
+        "verification": "Tester independently fetched completed successful exact-head PR30 run metadata. Master decoded detailed counts, native result, manifest source, artifact digest and source blobs.",
+        "full_story_acceptance": false
+      },
+      "evidence": "docs/evidence/RG-006-J.md",
+      "contract": "docs/contracts/docker-epoch-binding-v1.md",
+      "verification_json": "docs/evidence/RG-006-J/verification.json",
+      "pull_request_status": "verified_ready_for_feature_merge",
+      "documentation_checks": {
+        "relative_links": 205,
+        "fenced_blocks": 18,
+        "stories": 14,
+        "dependency_edges": 37,
+        "acceptance_ids": 42,
+        "source_revisions": {
+          "PRD": 8,
+          "SRD": 5,
+          "HLD": 5,
+          "LLD": 18
+        },
+        "errors": []
+      }
     }
   },
   "next_actions": [
-    "Compose Docker startup/activation/positive fencing using the existing core/RPC/adapter components; enforce one live adapter instance per registered participant/epoch.",
-    "Complete offered/committed/responded/forwarded/completed runtime history and independent strict-oracle provenance joins.",
-    "Run Release A million-attempt safety, seeded defects and all numerical service/capacity gates before Release B evaluation and Release C credits/assurance.",
-    "Keep per-agent logs and leave final PR13-to-main unmerged until explicit authorization."
+    "Implement production durable Create/Start coordination and unknown-Create recovery using the existing inventory/controller components; a synthetic frozen fixture is not production launch proof.",
+    "Join outstanding starts and positively fence every old participant before successor authority; compose durable manifest ACTIVE and actual authenticated service readiness.",
+    "Complete runtime offered/committed/responded/forwarded/completed provenance and independent strict-oracle joins.",
+    "Run Release A million-attempt safety, seeded defects and numerical gates before B evaluation/C credits. Keep final PR13-to-main unmerged."
   ],
   "authorization": {
     "documentation_and_merge": "Explicitly authorized by user in this task.",
@@ -989,7 +1163,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 17,
+          "revision": 18,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -1096,7 +1270,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 17,
+          "revision": 18,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -1191,7 +1365,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 17,
+          "revision": 18,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -1389,7 +1563,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 17,
+          "revision": 18,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -1644,7 +1818,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 17,
+          "revision": 18,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -1827,6 +2001,26 @@
         {
           "path": "tests/supervisor/docker_inventory_independent_test.cpp",
           "status": "implemented_component_verified"
+        },
+        {
+          "path": "src/supervisor/docker_epoch_process_controller.h",
+          "status": "implemented_component_verified"
+        },
+        {
+          "path": "src/supervisor/docker_epoch_process_controller.cpp",
+          "status": "implemented_component_verified"
+        },
+        {
+          "path": "tools/probes/docker_epoch_gate_linux_probe.cpp",
+          "status": "implemented_component_verified"
+        },
+        {
+          "path": "tools/probes/docker_epoch_gate_preflight.py",
+          "status": "implemented_component_verified"
+        },
+        {
+          "path": "tests/supervisor/docker_epoch_process_controller_independent_test.cpp",
+          "status": "implemented_component_verified"
         }
       ],
       "classes": [
@@ -1842,7 +2036,9 @@
         "BootstrapRecoveryReader",
         "ManifestStore",
         "ContainerLauncher (future)",
-        "EpochSupervisor"
+        "EpochSupervisor",
+        "DockerEpochBinding",
+        "DockerEpochProcessController"
       ],
       "code_design_notes": [
         "Use ACTIVE/DRAINING/CLOSED; preserve exact process/container inventory. Supervisor failure never adopts a running old epoch.",
@@ -1850,7 +2046,10 @@
         "Inspect/RequestStop accept exact pending or observed targets. All eight identity labels and the full canonical container ID are checked; no names, prefixes, CLI, redirect or automatic stop retry.",
         "Pending targets can provide runtime-only exit evidence. Observed targets require matching PID/start ticks and recorded shared-clock identity, plus same-boot/qualified observer context and proc ENOENT corroborated by pidfd_open ESRCH. Any ambiguity is UNKNOWN.",
         "Stop ACK and point-in-time process absence are not an epoch fence. This component does not launch, activate, join starts, recover, close an epoch, or authorize a successor.",
-        "LLD 11 §21.4 documents these boundaries; PR23 component-scope native qualification passed on run 46103748414; full RG-006 remains not accepted."
+        "LLD 11 §21.4 documents these boundaries; PR23 component-scope native qualification passed on run 46103748414; full RG-006 remains not accepted.",
+        "LLD18 §28 and docker-epoch-binding-v1 connect legacy EpochGate::IProcessController to qualified IRecoveryProcessController through a nonconstructible durable-store binding; the interfaces remain distinct.",
+        "Inspect revalidates durable ownership/candidate before and after controller evidence. Captured stop targets remain usable despite storage damage; unavailable legacy stop results remain possibly dispatched and cannot trigger automatic retry.",
+        "Native fixture is one frozen owned four-role synthetic roster. All test-harness starts complete before the probe; bootstrap files are created afterward, so the fixture does not verify durable-plan-before-Start production ordering. Local CLOSED does not join starts or authorize a successor."
       ],
       "files_to_refer": [
         {
@@ -1870,7 +2069,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 17,
+          "revision": 18,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -1903,7 +2102,7 @@
           "status": "not_run"
         }
       ],
-      "first_action": "Continue separately designed durable launch/recovery and successor-fencing integration after verified inventory diagnostics. Preserve RG006 AC01–03 and AT-09/28; list/name/404 observations grant no reset or activation authority.",
+      "first_action": "Implement production Create/Start registration and joining, then global positive fencing/successor authority and durable manifest ACTIVE/authenticated service readiness; preserve all RG006 full-story ACs.",
       "input_dependency_contracts": [
         {
           "contract": "RG-003-A",
@@ -1966,6 +2165,16 @@
         "full_story_acceptance_claimed": false,
         "run": 46207373697,
         "merge_commit": "261a0957756480c56d5de059fa4c2ec21d57f9ed"
+      },
+      "docker_epoch_binding_component": {
+        "source": "20c145d3dfe514b962299bdd97a4d0bc90768ef6",
+        "run": 47533335446,
+        "pull_request": 30,
+        "contract": "docs/contracts/docker-epoch-binding-v1.md",
+        "evidence": "docs/evidence/RG-006-J.md",
+        "native_summary": "docs/evidence/RG-006-J/native-summary.json",
+        "status": "component_verified",
+        "full_story_done": false
       }
     },
     {
@@ -2074,7 +2283,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 17,
+          "revision": 18,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -2219,7 +2428,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 17,
+          "revision": 18,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -2386,7 +2595,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 17,
+          "revision": 18,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -2526,7 +2735,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 17,
+          "revision": 18,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -2645,7 +2854,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 17,
+          "revision": 18,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -2752,7 +2961,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 17,
+          "revision": 18,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -2851,7 +3060,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 17,
+          "revision": 18,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -2949,7 +3158,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 17,
+          "revision": 18,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -3001,7 +3210,7 @@
   "sprint_plan": {
     "path": "docs/SPRINT-PLAN.md",
     "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/SPRINT-PLAN.md",
-    "status": "strict_rpc_and_trusted_adapter_components_verified_full_runtime_and_deployment_pending",
+    "status": "docker_epoch_binding_component_verified_production_lifecycle_pending",
     "estimates_unit": "active_agent_minutes",
     "baseline_total_minutes": 15250,
     "feasibility_spike_minutes": {
@@ -3017,5 +3226,5 @@
     "historical_actual_effort": "unknown_not_recorded",
     "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/SCRUM-WORK-LOG.md"
   },
-  "generated_at_utc": "2026-12-05T01:42:00Z"
+  "generated_at_utc": "2026-12-05T15:12:00Z"
 }

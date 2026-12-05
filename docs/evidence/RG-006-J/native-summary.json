@@ -1,0 +1,56 @@
+{
+  "container_ids": [
+    "9a924352212f9988f1194e84d1d2ee4c7dbc2f680d7cfbe50ee68e83088ffc39",
+    "6541dde42507e8d73ebd76761e7f374127bc799b4420ebdd0d08102db32cf515",
+    "f6d1ce7e4f8a471401922e5fc61082b94dd8c079635126ec7f2c3a0ff454667a",
+    "795f556dd53349959fcca95b36fffb7edf28680f334c4905bcf252d95a9297dd"
+  ],
+  "docker_api_version": "1.48",
+  "docker_engine_version": "28.0.4",
+  "expected_clock_identity": {
+    "boot_uuid": "e1d3c17a8638443b90f6a67a056237ae",
+    "boottime_offset_nanoseconds": 0,
+    "boottime_offset_seconds": 0,
+    "clock_id": 1,
+    "monotonic_offset_nanoseconds": 0,
+    "monotonic_offset_seconds": 0,
+    "namespace_device": 5,
+    "namespace_inode": 4026531834
+  },
+  "expected_observer_pid_namespace": {
+    "device": 5,
+    "inode": 4026531836
+  },
+  "host_uid": 1001,
+  "image_id": "sha256:c847a562cd51fccc7a4a756c7afe6fba01e5249a7c8d611e7501137f4bcbb7bd",
+  "image_repo_digest": "ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391",
+  "independent_terminal_check": "ALL_FOUR_MATCHED_EXITED_PID_ZERO_RESTART_DISABLED",
+  "owned_containers_removed": true,
+  "participant_count": 4,
+  "probe_checks": {
+    "activated": true,
+    "closed": true,
+    "draining": true,
+    "durable_ready": true,
+    "observed_exit_all": true,
+    "observed_running_all": true
+  },
+  "probe_exit_code": 0,
+  "runtime_profile": {
+    "cap_drop": [
+      "ALL"
+    ],
+    "memory_bytes": 67108864,
+    "nano_cpus": 1000000000,
+    "network": "none",
+    "pids_limit": 32,
+    "read_only": true,
+    "restart_policy": "no",
+    "security_opt": [
+      "no-new-privileges"
+    ]
+  },
+  "schema_version": 1,
+  "scope": "one frozen owned four-role synthetic fixture; no successor authorization, global host proof or deployment acceptance",
+  "state": "EPOCH_GATE_CLOSED"
+}

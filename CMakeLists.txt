@@ -1017,3 +1017,28 @@ add_test(NAME rateguard.adapter_independent
   COMMAND rateguard_adapter_independent_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/policy_v1.json")
 set_tests_properties(rateguard.adapter_independent PROPERTIES TIMEOUT 90)
+
+# RG-006-J: bind the durable epoch roster to qualified Docker process evidence.
+add_library(rateguard_docker_epoch_process_controller
+  src/supervisor/docker_epoch_process_controller.cpp)
+target_link_libraries(rateguard_docker_epoch_process_controller PUBLIC
+  rateguard_docker_process_controller rateguard_bootstrap_store)
+target_compile_options(rateguard_docker_epoch_process_controller PRIVATE
+  -Wall -Wextra -Werror -pedantic)
+add_executable(rateguard_docker_epoch_process_controller_independent_tests
+  tests/supervisor/docker_epoch_process_controller_independent_test.cpp)
+target_link_libraries(rateguard_docker_epoch_process_controller_independent_tests PRIVATE
+  rateguard_docker_epoch_process_controller)
+target_compile_options(rateguard_docker_epoch_process_controller_independent_tests PRIVATE
+  -Wall -Wextra -Werror -pedantic)
+add_test(NAME rateguard.docker_epoch_process_controller_independent
+  COMMAND rateguard_docker_epoch_process_controller_independent_tests)
+set_tests_properties(rateguard.docker_epoch_process_controller_independent PROPERTIES TIMEOUT 90)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(rateguard_docker_epoch_gate_linux_probe
+    tools/probes/docker_epoch_gate_linux_probe.cpp)
+  target_link_libraries(rateguard_docker_epoch_gate_linux_probe PRIVATE
+    rateguard_docker_epoch_process_controller rateguard_clock nlohmann_json::nlohmann_json)
+  target_compile_options(rateguard_docker_epoch_gate_linux_probe PRIVATE
+    -Wall -Wextra -Werror -pedantic)
+endif()

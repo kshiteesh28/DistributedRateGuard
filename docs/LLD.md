@@ -1,10 +1,10 @@
 # DistributedRateGuard — Low-Level Design
 
-**Revision:** 17 · **Date:** 2026-12-05 UTC · **Status:** Proposed design with component implementations; strict RPC and trusted adapter qualification have separate evidence; full runtime/deployment and release gates remain open
+**Revision:** 18 · **Date:** 2026-12-05 UTC · **Status:** Proposed design with component implementations; strict RPC and trusted adapter qualification have separate evidence; full runtime/deployment and release gates remain open
 **Current source branch:** `feature/distributed-rateguard`; layout contract on `feature/RG-006-epoch-artifact-layout`
 **Binding sources:** [PRD revision 8](PRD.md), [SRD revision 5](SRD.md)
 **Architecture input:** [proposed HLD revision 5](HLD.md), delivered with this LLD.
-**Revision input:** LLD revision 16 from feature/distributed-rateguard at bd69bd19648b4960546c1710fd5a8080866e8ac0.
+**Revision input:** LLD revision17 from feature/distributed-rateguard at d75a2e909c7c389566606914bae9df62d6123f7c.
 **Component input:** PR24 corrected source `b26d4fa4aa8e6e6a9126d83e1299217431594a5a`, branch `feature/RG-011A-strict-sequence-oracle`; selected contract [revision 2](contracts/strict-sequence-oracle-v1.md). [Exact-source component verification](evidence/RG-011-A.md) passed on run 46169772434.
 **Component input:** Docker inspect/stop and process-probe source on review branch `feature/RG-006-docker-process-control`; source `dbc1f8fbb3d5d4fc9bc4c59286e2a05e82ee021b`; [scoped component qualification](evidence/RG-006-H.md) passed on run 46103748414.
 **Selected contract input:** `docs/contracts/epoch-artifact-layout-v1.md` from `feature/RG-006-epoch-artifact-layout` (blob `9e262317fd7ea029b48723805bf7b063d1bb78c5`).
@@ -948,3 +948,22 @@ Adapter reserves Received before admission. Only a validated timely ALLOW reserv
 Finalization requires nonActive epoch and zero handlers; incomplete is a distinct result. Backend finalization is separate. Context routes cap at100,000, strings at128 bytes, RPC payload at16KiB and internal authority wait at20ms capped by caller budget. The public adapter RPC uses its caller's remaining deadline; it must not impose the internal20ms cap on the entire two-hop request. Release workloads retain their50ms caller deadline. Recorder exhaustion stops correctness evidence as incomplete under the existing run-wide1GiB cap.
 
 Independent component cases include the real mTLS admission→authority→engine path, trusted/foreign context, LIMITED, authority failure, backend failure without refund/retry, late ALLOW, drain, bounded history, concurrent CAS and the drain/transition ordering. Existing RPC test bodies are unchanged after fixture extraction. These support FR-003/005/006/009/010 and AT-04/06/07/10/11; full story ACs still require composed lifecycle/fencing, complete runtime history/oracle joins and release-level fault campaigns. No numerical release gate is inferred.
+
+## 28. Durable epoch to Docker process binding — revision 18
+
+The new [Docker epoch binding v1](contracts/docker-epoch-binding-v1.md) and [RG006-J evidence](evidence/RG-006-J.md) connect the two process-control interfaces without merging their responsibilities. PRD8/SRD5/HLD5 are unchanged. Earlier statements about a missing bridge are superseded only for this bounded component.
+
+| Class/path | Ownership and concrete contract |
+| --- | --- |
+| DockerEpochBinding · src/supervisor/docker_epoch_process_controller.{h,cpp} | Nonconstructible handoff owns an immutable candidate and bridge. Factory obtains durable ReadyCandidate, crosschecks Snapshot's candidate/domain and verifies clock/cancel. All borrowed dependencies outlive binding and gate. |
+| DockerEpochProcessController · same source | Implements legacy IProcessController using captured observed targets and a qualified IRecoveryProcessController. Exact roster membership and evidence validation precede Running/Exited conversion. Retains BootstrapStore and revalidates durable ownership/candidate before and after every Inspect. |
+| Native qualification probe · tools/probes/docker_epoch_gate_linux_probe.cpp | Persists a complete four-role observed roster and drives one local gate Activate/Drain/FenceAndClose; independently inspects exact recorded targets afterward. It never creates or starts containers. |
+| Qualification harness · tools/probes/docker_epoch_gate_preflight.py | Reuses bounded existing fixture helpers and explicitly reads the profile fields omitted by the sparse identity helper; completes all synthetic container starts before the probe boundary, verifies actual constrained profile, terminal state and owned cleanup. Not a production launcher. |
+
+Lookup is bounded by the1,024-participant cap. Inspect/stop use5s/15s finite common-clock deadlines under existing30s maximum helpers. No bridge lock is held across I/O; immutable state is shared and existing store/controller synchronization applies. Foreign participants cause no dispatch. Healthy matching provenance, cancellation and operation deadlines are checked around delegates.
+
+Running requires complete exact native live evidence. Exited requires runtime Exited/PID0 plus recorded-process absence;404, pending-only exit evidence, zombies, malformed responses and ACKs cannot satisfy it. Stops remain possible for captured containers after storage damage, but Inspect cannot return usable evidence if ownership or persisted identity is lost. No automatic stop retry is introduced; legacy unavailable results must be treated as possibly dispatched.
+
+A local ACTIVE phase does not publish a durable manifest or authenticate service readiness. A local CLOSED phase does not join outstanding starts, exclude external restart, prove global host placement, or authorize a successor epoch. Native qualification applies only to a frozen owned four-process synthetic fixture, with actual Engine/image/clock/process evidence and cleanup. Its bootstrap files are created after the harness starts these synthetic processes, so it does not test the production durable-plan-before-Start sequence. Production launch/start coordination, global fence/successor authority, manifest ACTIVE and service-readiness composition remain RG006 work; full release gates remain open.
+
+Independent tests use real RuntimeOwner/BootstrapStore files plus explicit process-controller faults, covering pre/post inspection storage loss, captured-stop availability, foreign identities, live/absent evidence shape, deadline/cancellation/provenance, uncertain/wrong ACK and gate lease/drain ordering. These support FR-001/007/008/022 and AT-08/09/28 rather than discharging them globally.
