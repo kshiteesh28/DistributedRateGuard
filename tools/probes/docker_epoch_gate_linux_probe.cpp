@@ -51,8 +51,11 @@ template<std::size_t N> std::array<std::uint8_t, N> Hex(const Json& j, const cha
   const auto s = Text(j, key, N * 2);
   Require(s.size() == N * 2);
   std::array<std::uint8_t, N> bytes{};
-  auto digit = [](char c) { if (c >= '0' && c <= '9') return c-'0';
-    if (c >= 'a' && c <= 'f') return c-'a'+10; return -1; };
+  auto digit = [](char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+  };
   for (std::size_t i = 0; i < N; ++i) {
     const auto a = digit(s[i*2]), b = digit(s[i*2+1]);
     Require(a >= 0 && b >= 0); bytes[i] = static_cast<std::uint8_t>(a*16+b);

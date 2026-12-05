@@ -68,7 +68,7 @@ jobs:
           import concurrent.futures, os, subprocess
           jobs = max(1, min(2, (os.cpu_count() or 2) // 2))
           with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-              futures = [pool.submit(subprocess.run, ["cmake", "--build", directory, "--target", "rateguard_strict_services_independent_tests", "rateguard_adapter_independent_tests", "rateguard_docker_epoch_process_controller_independent_tests", "--parallel", str(jobs)], check=True)
+              futures = [pool.submit(subprocess.run, ["cmake", "--build", directory, "--target", "rateguard_strict_services_independent_tests", "rateguard_adapter_independent_tests", "rateguard_docker_epoch_process_controller_independent_tests", *(["rateguard_docker_epoch_gate_linux_probe"] if directory == "build" else []), "--parallel", str(jobs)], check=True)
                          for directory in ("build", "build-sanitized")]
               for future in futures:
                   future.result()
