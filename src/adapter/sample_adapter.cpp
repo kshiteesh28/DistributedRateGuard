@@ -288,16 +288,24 @@ AdapterResult SampleAdapter::Handle(const TrustedRequestContext& context, MonoDe
       impl_->incomplete.store(true, std::memory_order_release);
       return Result(AdapterOutcome::IncompleteHistory, id);
     }
-    now = impl_->Now();
-    if (!now) {
-      impl_->incomplete.store(true, std::memory_order_release);
-      return Result(AdapterOutcome::IncompleteHistory, id);
-    }
-    if (!attempt.TryStart(*now, impl_->gate.phase() == supervisor::EpochPhase::Active,
-                          cancelled.load(std::memory_order_acquire) ||
-                          system_deadline <= std::chrono::system_clock::now())) {
-      impl_->incomplete.store(true, std::memory_order_release);
-      return Result(AdapterOutcome::IncompleteHistory, id);
+    {
+      auto transition_result = impl_->gate.TryAcquireActiveTransition(impl_->registry->epoch_id());
+      if (std::holds_alternative<supervisor::GateError>(transition_result)) {
+        impl_->incomplete.store(true, std::memory_order_release);
+        return Result(AdapterOutcome::IncompleteHistory, id);
+      }
+      auto transition = std::move(std::get<supervisor::ActiveTransitionGuard>(transition_result));
+      (void)transition;
+      // Only local clock/deadline/cancel checks and the CAS run under the gate
+      // mutex. Clock implementations must not reenter this gate. Drain and the
+      // ForwardStarted transition now have one serialized ordering.
+      now = impl_->Now();
+      if (!now || !attempt.TryStart(*now, true,
+              cancelled.load(std::memory_order_acquire) ||
+              system_deadline <= std::chrono::system_clock::now())) {
+        impl_->incomplete.store(true, std::memory_order_release);
+        return Result(AdapterOutcome::IncompleteHistory, id);
+      }
     }
     if (!impl_->Publish(std::move(forwarded), events::Stage::Forwarded, events::Outcome::Allow,
                         id, context.cost_units(), *now))

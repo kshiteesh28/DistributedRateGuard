@@ -4,6 +4,7 @@
 #include "adapter/trusted_request_context.h"
 #include "backend/protected_backend.h"
 
+#include <future>
 #include <optional>
 #include <type_traits>
 
@@ -156,6 +157,47 @@ void TestConcurrentForwardAttempt() {
   ad::ForwardAttempt failed(Fill<16>(0x85), ad::MonoDeadline{{200}});
   failed.Fail();
   CHECK(!failed.TryStart({100}, true, false));
+}
+
+void TestDrainSerializesWithForwardTransition(const std::string& path) {
+  RpcFixture fixture(path, true);
+  if (!fixture.engine) return;
+  ad::ForwardAttempt before_drain(Fill<16>(0x91), ad::MonoDeadline{{200}});
+  std::promise<void> entering_drain;
+  auto entering = entering_drain.get_future();
+  std::promise<sup::GateResult> completed_drain;
+  auto completed = completed_drain.get_future();
+  std::thread drainer;
+  {
+    auto transition = fixture.gate->TryAcquireActiveTransition(fixture.policy->epoch_id());
+    CHECK(std::holds_alternative<sup::ActiveTransitionGuard>(transition));
+    if (!std::holds_alternative<sup::ActiveTransitionGuard>(transition)) return;
+    drainer = std::thread([&] {
+      entering_drain.set_value();
+      completed_drain.set_value(fixture.gate->BeginDrain(
+          fixture.drain_id, sup::DrainCause::Requested));
+    });
+    entering.wait();
+    // The contender is about to enter BeginDrain. It cannot complete while
+    // the forwarding transition owns the gate mutex. A bounded future wait
+    // exercises contention without a scheduling sleep or an unbounded loop.
+    CHECK(completed.wait_for(std::chrono::milliseconds(25)) == std::future_status::timeout);
+    CHECK(before_drain.TryStart({100}, true, false));
+    CHECK(!before_drain.TryStart({100}, true, false));
+    CHECK(before_drain.state() == ad::ForwardState::ForwardStarted);
+  }
+  // Release precedes drain completion. All assertion paths after thread
+  // creation join the contender before the fixture can be destroyed.
+  CHECK(completed.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  drainer.join();
+  CHECK(std::holds_alternative<std::monostate>(completed.get()));
+  {
+    auto after_drain = fixture.gate->TryAcquireActiveTransition(fixture.policy->epoch_id());
+    CHECK(std::holds_alternative<sup::GateError>(after_drain));
+  }
+  ad::ForwardAttempt denied(Fill<16>(0x92), ad::MonoDeadline{{200}});
+  CHECK(!denied.TryStart({100}, fixture.gate->phase() == sup::EpochPhase::Active, false));
+  CHECK(denied.state() == ad::ForwardState::Failed);
 }
 
 void TestRealAllowLimitedAndHistory(const std::string& path) {
@@ -415,6 +457,7 @@ int main(int argc, char** argv) {
     return 2;
   }
   TestConcurrentForwardAttempt();
+  TestDrainSerializesWithForwardTransition(argv[1]);
   TestRealAllowLimitedAndHistory(argv[1]);
   TestTrustedContexts(argv[1]);
   TestBackendFailureNoRefundOrRetry(argv[1]);
