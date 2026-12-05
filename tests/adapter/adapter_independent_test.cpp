@@ -101,6 +101,13 @@ std::uint64_t Version(RpcFixture& fixture) {
   return value ? value->version : 0;
 }
 
+std::uint64_t Balance(RpcFixture& fixture) {
+  const auto image = fixture.witness_state->ExpectedImage("zeta");
+  const auto* value = std::get_if<w::BucketImage>(&image);
+  CHECK(value != nullptr);
+  return value ? value->balance_subunits : 0;
+}
+
 std::vector<ev::EventV1> Events(RpcFixture& fixture, ev::Stage stage) {
   auto snapshot = fixture.recorder->ExportSnapshotV1();
   auto* value = std::get_if<ev::EventSnapshotV1>(&snapshot);
@@ -221,11 +228,15 @@ void TestRealAllowLimitedAndHistory(const std::string& path) {
     CHECK(std::find(ids.begin(), ids.end(), result.attempt_id) == ids.end());
     ids.push_back(result.attempt_id);
   }
+  const auto before_limited_balance = Balance(fixture);
+  CHECK(before_limited_balance == 0 && Version(fixture) == before + 3);
   const auto limited = Handle(*adapter, *context, backend);
   CHECK(limited.outcome == ad::AdapterOutcome::Limited && limited.http_status == 429);
   CHECK(!limited.backend_invoked && backend.completed_count() == 3);
   CHECK(limited.retry_delay_ns == 666'666'667ULL);
-  CHECK(Version(fixture) == before + 3);
+  // LIMITED is a durable decision with its own version, but spends no quota.
+  CHECK(Version(fixture) == before + 4);
+  CHECK(Balance(fixture) == before_limited_balance);
   const auto forwarded = Events(fixture, ev::Stage::Forwarded);
   const auto completed = Events(fixture, ev::Stage::Completed);
   CHECK(forwarded.size() == 3 && completed.size() == 3);
@@ -313,15 +324,21 @@ void TestBackendFailureNoRefundOrRetry(const std::string& path) {
   FailingBackend failure;
   be::CountingBackend backend(clock);
   const auto before = Version(fixture);
+  const auto initial_balance = Balance(fixture);
   const auto result = Handle(*adapter, *context, failure);
   CHECK(result.outcome == ad::AdapterOutcome::BackendFailure);
   CHECK(result.http_status == 502 && result.backend_invoked && failure.calls == 1);
   CHECK(Version(fixture) == before + 1);
+  CHECK(initial_balance == 6'000'000'000ULL);
+  CHECK(Balance(fixture) == initial_balance - 2'000'000'000ULL);
   CHECK(Handle(*adapter, *context, backend).outcome == ad::AdapterOutcome::Forwarded);
   CHECK(Handle(*adapter, *context, backend).outcome == ad::AdapterOutcome::Forwarded);
+  const auto before_limited_balance = Balance(fixture);
+  CHECK(before_limited_balance == 0 && Version(fixture) == before + 3);
   CHECK(Handle(*adapter, *context, backend).outcome == ad::AdapterOutcome::Limited);
   CHECK(failure.calls == 1 && backend.completed_count() == 2);
-  CHECK(Version(fixture) == before + 3);
+  CHECK(Version(fixture) == before + 4);
+  CHECK(Balance(fixture) == before_limited_balance);
   CHECK(Events(fixture, ev::Stage::Forwarded).size() == 3);
 }
 
