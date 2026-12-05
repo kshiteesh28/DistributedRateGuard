@@ -31,7 +31,7 @@
     "implementation": "docker_epoch_binding_component_verified_full_lifecycle_pending",
     "benchmarks": "not_run",
     "model_checking": "not_run",
-    "note": "PR30 qualifies the durable bootstrap to Docker epoch binding at source20c145d3dfe514b962299bdd97a4d0bc90768ef6 on run47533335446. Frozen four-role native closure passed; production launch/start coordination, global fencing/successor authority, manifest ACTIVE/service readiness and release acceptance remain open. Final PR13-to-main stays unmerged."
+    "note": "PR30 merged as69e0954464aec1b23eb7230fef0a38ad2a3ca313 after exact-source run47533335446, scoped independent QA and ten-document readback. Code/build/tests remain identical to source20c145d3dfe514b962299bdd97a4d0bc90768ef6. Native closure applies to one frozen four-role fixture; production launch/start coordination, full fencing/successor authority, manifest ACTIVE/service readiness and release acceptance remain open. Only finalPR13 is open; main is unchanged."
   },
   "constraints": [
     "Single Docker Linux VM/shared verified CLOCK_MONOTONIC provenance.",
@@ -1068,10 +1068,6 @@
         "verification": "Tester independently fetched completed successful exact-head PR30 run metadata. Master decoded detailed counts, native result, manifest source, artifact digest and source blobs.",
         "full_story_acceptance": false
       },
-      "evidence": "docs/evidence/RG-006-J.md",
-      "contract": "docs/contracts/docker-epoch-binding-v1.md",
-      "verification_json": "docs/evidence/RG-006-J/verification.json",
-      "pull_request_status": "verified_ready_for_feature_merge",
       "documentation_checks": {
         "relative_links": 205,
         "fenced_blocks": 18,
@@ -1084,8 +1080,15 @@
           "HLD": 5,
           "LLD": 18
         },
-        "errors": []
-      }
+        "errors": [],
+        "readbacks": 10,
+        "post_test_comparison": "Only ten documentation files differ from tested source; verified before and after feature merge."
+      },
+      "merge_commit": "69e0954464aec1b23eb7230fef0a38ad2a3ca313",
+      "pull_request_status": "merged_to_feature",
+      "evidence": "docs/evidence/RG-006-J.md",
+      "contract": "docs/contracts/docker-epoch-binding-v1.md",
+      "verification_json": "docs/evidence/RG-006-J/verification.json"
     }
   },
   "next_actions": [
