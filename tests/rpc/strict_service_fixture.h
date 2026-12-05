@@ -69,13 +69,13 @@ int failures = 0;
   ++failures; } } while (false)
 
 template <std::size_t N>
-std::array<std::uint8_t, N> Fill(std::uint8_t value) {
+inline std::array<std::uint8_t, N> Fill(std::uint8_t value) {
   std::array<std::uint8_t, N> result{};
   result.fill(value);
   return result;
 }
 
-std::string Hex(std::span<const std::uint8_t> bytes) {
+inline std::string Hex(std::span<const std::uint8_t> bytes) {
   constexpr char digits[] = "0123456789abcdef";
   std::string result;
   result.reserve(bytes.size() * 2);
@@ -86,13 +86,13 @@ std::string Hex(std::span<const std::uint8_t> bytes) {
   return result;
 }
 
-std::string ReadFile(const std::string& path) {
+inline std::string ReadFile(const std::string& path) {
   std::ifstream input(path, std::ios::binary);
   if (!input) return {};
   return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
 }
 
-pol::Digest32 RootDigest(std::string_view pem) {
+inline pol::Digest32 RootDigest(std::string_view pem) {
   BIO* raw = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
   if (raw == nullptr) return {};
   std::unique_ptr<BIO, decltype(&BIO_free)> bio(raw, BIO_free);
@@ -302,7 +302,7 @@ class DirectWitness final : public rateguard::authority::IStateWitness {
   unsigned abort_calls_{0};
 };
 
-rateguard::supervisor::Participant ParticipantFor(
+inline rateguard::supervisor::Participant ParticipantFor(
     rateguard::supervisor::ParticipantRole role, std::uint32_t slot,
     std::string name, const std::array<std::uint8_t, 16>& incarnation,
     std::uint64_t pid, const rateguard::platform::ClockIdentity& clock) {
@@ -310,14 +310,14 @@ rateguard::supervisor::Participant ParticipantFor(
       {std::string(64, static_cast<char>('a' + (pid % 6))), pid, pid + 1000}, clock};
 }
 
-std::shared_ptr<grpc::experimental::CertificateProviderInterface> Provider(
+inline std::shared_ptr<grpc::experimental::CertificateProviderInterface> Provider(
     const std::string& root, const sec::test::EphemeralIdentity& identity) {
   std::vector<IdentityKeyCertPair> pairs{{identity.private_key_pem,
                                            identity.certificate_pem}};
   return std::make_shared<StaticDataCertificateProvider>(root, pairs);
 }
 
-std::shared_ptr<grpc::ServerCredentials> ServerCredentials(
+inline std::shared_ptr<grpc::ServerCredentials> ServerCredentials(
     const std::string& root,
     const sec::test::EphemeralIdentity& identity,
     std::shared_ptr<const sec::PeerRegistry> peer_registry) {
