@@ -1,10 +1,10 @@
 # DistributedRateGuard — Low-Level Design
 
-**Revision:** 16 · **Date:** 2026-12-04 UTC · **Status:** Proposed design with component source; PR26 strict witness/journal verified and PR27 strict core/local IPC source present; exact-source qualification recorded in RG008-A; full runtime/service and release gates remain open
+**Revision:** 17 · **Date:** 2026-12-05 UTC · **Status:** Proposed design with component implementations; strict RPC and trusted adapter qualification have separate evidence; full runtime/deployment and release gates remain open
 **Current source branch:** `feature/distributed-rateguard`; layout contract on `feature/RG-006-epoch-artifact-layout`
 **Binding sources:** [PRD revision 8](PRD.md), [SRD revision 5](SRD.md)
 **Architecture input:** [proposed HLD revision 5](HLD.md), delivered with this LLD.
-**Revision input:** LLD revision 15 from feature/distributed-rateguard at 460646d4edc531b1b76e18223c8dc7fdce193eb8.
+**Revision input:** LLD revision 16 from feature/distributed-rateguard at bd69bd19648b4960546c1710fd5a8080866e8ac0.
 **Component input:** PR24 corrected source `b26d4fa4aa8e6e6a9126d83e1299217431594a5a`, branch `feature/RG-011A-strict-sequence-oracle`; selected contract [revision 2](contracts/strict-sequence-oracle-v1.md). [Exact-source component verification](evidence/RG-011-A.md) passed on run 46169772434.
 **Component input:** Docker inspect/stop and process-probe source on review branch `feature/RG-006-docker-process-control`; source `dbc1f8fbb3d5d4fc9bc4c59286e2a05e82ee021b`; [scoped component qualification](evidence/RG-006-H.md) passed on run 46103748414.
 **Selected contract input:** `docs/contracts/epoch-artifact-layout-v1.md` from `feature/RG-006-epoch-artifact-layout` (blob `9e262317fd7ea029b48723805bf7b063d1bb78c5`).
@@ -38,7 +38,7 @@ Public means a process boundary; internal means a C++ library boundary. Rows lab
 | `src/supervisor/bootstrap_recovery_reader.h/.cpp` | Internal read-only diagnostic scan; recovery-mode RuntimeOwner, BootstrapInventory and ManifestCodec | Bounded scan contract covers recorded intents and optional manifest-store artifacts, including pending identities; bootstrap/optional-manifest reader component code is present; full orchestration pending |
 | `src/supervisor/epoch_gate.h` | Internal lifecycle gate and legacy `IProcessController` interface | Fixed single-epoch candidate, commit leases, generic stop/inspect seam and local phase; component-verified, not durable successor authorization; not implemented by the PR23 recovery controller |
 | `src/supervisor/manifest_store.h/.cpp` | Internal POSIX manifest store | Prepared/Active/Draining/Closed manifest snapshots and recovery-only existing open; component-verified, not launch or exit proof |
-| `adapter/` | Public sample API; admission client | Forwarding attempt state; FR-006 |
+| `src/adapter/`, `src/backend/` | Trusted embedding API; pinned admission client, epoch gate, bounded events | Opaque context proof, bounded handler IDs and forward CAS; FR-003/005/006/009; see §27 |
 | `src/events/` | Internal; bounded recorder/export | Event buffers and bounded aggregate metrics; FR-009 |
 | `tools/loadgen/`, `tools/report/` | Offline CLI; traces and manifest | Schedule, paired samples, gate calculations; FR-013/019 |
 | `tools/replay/` | Offline CLI; independent arithmetic/model | Comparison output; FR-011/012 |
@@ -926,3 +926,25 @@ Replica producer index equals its fixed slot. Registry/client/gate/provenance/pr
 PinnedPeerRpcClient::ValidateAfterCall revalidates invocation-bound credentials for replica→authority responses; adapter-only ValidateBeforeForward remains intact. PrepareConnection and its concrete authority-client wrapper establish pinned TLS without a quota RPC under a finite startup deadline. They recheck credentials and confer no epoch readiness, ALLOW or forwarding permission. Timed checks retain20ms waits with no automatic spend retry. The fixture asserts zero witness calls during setup.
 
 Independent tests exercise actual mTLS across both service hops and real quota/state/journal components. The test-only direct witness bridge does not replace supervisor IPC in production. Full process activation/fencing, offered/commit/respond/forward provenance, seeded end-to-end faults, million-attempt safety and numerical release gates remain open. These component results support applicable FR-001/002/003/005/006/008/009/010 and AT-04/06/07/09/10/11 obligations without closing them globally. Next implement the trusted adapter forwarding gate, then runtime composition/evidence; Release B/C order remains binding.
+
+## 27. Trusted adapter forwarding — revision 17
+
+This section supersedes earlier proposed `adapter/` paths and statements that adapter code is wholly future work. [Adapter forwarding v1](contracts/adapter-forwarding-v1.md) defines the concrete component contract; [RG009-A evidence](evidence/RG-009-A.md) separately records qualification. PRD8/SRD5/HLD5 are unchanged. Full runtime and release acceptance remain open.
+
+| Class/source | Ownership, construction and synchronization |
+| --- | --- |
+| SyntheticRequestContextResolver / TrustedRequestContext · src/adapter/trusted_request_context.{h,cpp} | Resolver owns an immutable sorted map of trusted synthetic subject/route keys. Only it constructs copyable context proofs owning the exact registry, adapter URI and policy-derived tenant/operation/cost. Resolution never inserts or allocates. Equal digests do not substitute for pointer-identical registry ownership. Trusted upstream authentication belongs to the embedding server; no public HTTP ingress is supplied. |
+| ForwardAttempt · src/adapter/forward_attempt.{h,cpp} | Stack-owned ID/deadline and atomic Pending/ForwardStarted/Expired/Failed state. One CAS wins; terminal attempts cannot restart. No crash replay or distributed exactly-once guarantee. |
+| SampleAdapter · src/adapter/sample_adapter.{h,cpp} | Owns pinned client, registry, Adapter producer and bounded handler/counter lifecycle. Borrows gate/clocks; backend outlives each synchronous call. Create validates role, URI, slot/incarnation, epoch/digest, participant inventory, producer and provenance. Context proof is rechecked before dispatch. |
+| ActiveTransitionGuard · src/supervisor/epoch_gate.h | Move-only lock-owning guard validates the expected active epoch and serializes final clock/deadline/cancel checks plus forwarding CAS with BeginDrain. No RPC, logging, event publication, backend invocation or reentrant gate call is allowed while held. A separate CommitLease remains held through backend invocation so fencing cannot overtake in-flight work. |
+| IProtectedBackend / CountingBackend · src/backend/protected_backend.{h,cpp} | Backend owns Completed and the optional Backend producer. Sample operation atomically increments a counter after capacity/deadline checks; it is not a network service. Embedding owner quiesces calls before sealing. No admission refund or backend retry. |
+
+Attempt identity is big-endian adapter-participant ordinal64 plus non-wrapping instance counter64. Exactly one adapter instance per registered participant per epoch is a startup dependency; this component cannot enforce process-wide uniqueness or restore a counter after restart. Same-epoch participant reuse is prohibited by the embedding/supervisor contract.
+
+Handle permits at most1,024 active handlers and makes one finite pinned CheckAdmission call. Mode/epoch/digest/attempt/outcome/retry shape and invocation-bound certificate checks precede forwarding. Transport success, a late ALLOW or an uncertain result is insufficient. LIMITED maps to429; UNAVAILABLE/OVERLOADED to503; other suggested embedding codes are specified in the contract. No HTTP response is actually sent by this library.
+
+Adapter reserves Received before admission. Only a validated timely ALLOW reserves Forwarded; the final guarded CAS and successful Forwarded publication precede the sole backend invocation. No synthetic Forwarded event is emitted for a denial. Failure or an abandoned reservation marks history incomplete and never triggers a refund. Recorded Forwarded means the local invocation boundary, not backend completion or proof of recovery after a crash.
+
+Finalization requires nonActive epoch and zero handlers; incomplete is a distinct result. Backend finalization is separate. Context routes cap at100,000, strings at128 bytes, RPC payload at16KiB and internal authority wait at20ms capped by caller budget. The public adapter RPC uses its caller's remaining deadline; it must not impose the internal20ms cap on the entire two-hop request. Release workloads retain their50ms caller deadline. Recorder exhaustion stops correctness evidence as incomplete under the existing run-wide1GiB cap.
+
+Independent component cases include the real mTLS admission→authority→engine path, trusted/foreign context, LIMITED, authority failure, backend failure without refund/retry, late ALLOW, drain, bounded history, concurrent CAS and the drain/transition ordering. Existing RPC test bodies are unchanged after fixture extraction. These support FR-003/005/006/009/010 and AT-04/06/07/10/11; full story ACs still require composed lifecycle/fencing, complete runtime history/oracle joins and release-level fault campaigns. No numerical release gate is inferred.

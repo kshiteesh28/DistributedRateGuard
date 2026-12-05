@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "generated_date": "2026-12-04",
+  "generated_date": "2026-12-05",
   "recheck_mutable_state": true,
   "objective": "Implement DistributedRateGuard releases A/B/C from the reviewed contracts, with independent acceptance evidence for every story.",
   "repository": {
@@ -16,22 +16,22 @@
     "local_checkout_note": "Observed path contains documentation only; no .git metadata, source tree, or build output was present.",
     "implementation_branch": "feature/distributed-rateguard",
     "implementation_base_branch": "main",
-    "latest_component_base": "460646d4edc531b1b76e18223c8dc7fdce193eb8",
-    "latest_component_source": "234fff8a344d60b20cf792eee7b7929696fe04e2",
-    "latest_component_review_branch": "feature/RG-008-authenticated-strict-rpc"
+    "latest_component_base": "bd69bd19648b4960546c1710fd5a8080866e8ac0",
+    "latest_component_source": "f7a7b16742a4ac85ad95f5b9ae28f6c409495e7a",
+    "latest_component_review_branch": "feature/RG-009-trusted-adapter"
   },
   "document_revisions": {
     "PRD": 8,
     "SRD": 5,
     "HLD": 5,
-    "LLD": 16
+    "LLD": 17
   },
   "state": {
-    "documents": "reviewed_specifications_revision_8_5_5_16",
-    "implementation": "authenticated_strict_rpc_components_verified_runtime_acceptance_pending",
+    "documents": "reviewed_specifications_revision_8_5_5_17",
+    "implementation": "trusted_adapter_component_verified_full_runtime_acceptance_pending",
     "benchmarks": "not_run",
     "model_checking": "not_run",
-    "note": "PR28 merged as ea02a204e8666d712699ef28f76881d5b4d2e214 after exact-source run47128305393 and scoped independent acceptance. Code matches tested source234fff8a344d60b20cf792eee7b7929696fe04e2; later differences are documentation only. Adapter, full runtime and release acceptance remain pending; main/PR13 unmerged."
+    "note": "PR29 qualifies trusted adapter/backend forwarding at sourcef7a7b16742a4ac85ad95f5b9ae28f6c409495e7a on run47461465835. Full lifecycle/fencing, runtime provenance/oracle joins and release gates remain open; PR13-to-main stays unmerged."
   },
   "constraints": [
     "Single Docker Linux VM/shared verified CLOCK_MONOTONIC provenance.",
@@ -226,7 +226,8 @@
       "LLD 12 adds the PR24 StrictSequenceOracle boundary, distinct from future ReplayModel/CLI; exact-source CI passed run46169772434 and no runtime provenance or release gate is claimed.",
       "LLD12 records accepted RG-011-A1 as a pure model/golden development input; RG-011-A2 runtime provenance/comparison and full Release-B replay remain unimplemented. No production reuse of the oracle is allowed.",
       "LLD13 §23 records read-only inventory/exact-name diagnostics verified on run46207373697; no launch/fencing/reset authority or BootstrapV1 migration.",
-      "LLD15 §25 records PR27 exact-source component qualification, real internal IPC authentication, precommit resources and concrete AuthorityEngine lifecycle; external service, full fencing and release gates remain pending."
+      "LLD15 §25 records PR27 exact-source component qualification, real internal IPC authentication, precommit resources and concrete AuthorityEngine lifecycle; external service, full fencing and release gates remain pending.",
+      "LLD17 §27 records concrete trusted adapter/backend classes and lock ownership. Forwarding CAS serializes with BeginDrain; public caller deadlines remain distinct from the internal20ms authority cap. Exact-source component CI passed run47461465835; full runtime/story acceptance remains open."
     ],
     "latest_rg006_runtime_ownership": {
       "status": "component_verified_merged_to_feature",
@@ -771,11 +772,148 @@
         "errors": [],
         "readbacks": 9
       }
+    },
+    "latest_rg009a": {
+      "schema_version": 1,
+      "component": "RG-009-A",
+      "status": "component_verified_independent_acceptance_passed",
+      "pull_request": 29,
+      "branch": "feature/RG-009-trusted-adapter",
+      "tested_source": "f7a7b16742a4ac85ad95f5b9ae28f6c409495e7a",
+      "tested_base": "bd69bd19648b4960546c1710fd5a8080866e8ac0",
+      "tested_merge": "556b2dc239a62f7fef93cd1f66b865ad1570c7b4",
+      "tested_merge_parents": [
+        "bd69bd19648b4960546c1710fd5a8080866e8ac0",
+        "f7a7b16742a4ac85ad95f5b9ae28f6c409495e7a"
+      ],
+      "run": 47461465835,
+      "job": 145487781371,
+      "scope": "Trusted in-process sample adapter and protected backend components on the qualified strict RPC path; no HTTP listener, composed Docker lifecycle, global process fencing, full runtime oracle joins or release acceptance.",
+      "full_story_done": false,
+      "source_hash_check": {
+        "source": "f7a7b16742a4ac85ad95f5b9ae28f6c409495e7a",
+        "checked": 14,
+        "mismatches": []
+      },
+      "excluded_runs": [
+        {
+          "run": 47459923675,
+          "source": "4e7ff6306c24eb313b7f61e7c1e668b412e7ba6b",
+          "reason": "Cancelled/superseded by shared-fixture inline correction; not acceptance evidence."
+        },
+        {
+          "run": 47459998193,
+          "source": "a5d3bd25293b80593155aeef02445f09efd0f750",
+          "reason": "Failed two independent test version assertions after LIMITED. LIMITED advances durable state version without a quota debit. Tests corrected to check both version and unchanged balance."
+        },
+        {
+          "run": 47460398389,
+          "source": "9ff3ca8e988b38d63ce689c5234e7c77152ff6d2",
+          "reason": "Superseded/cancelled by the LIMITED version/balance test correction; not acceptance evidence."
+        },
+        {
+          "run": 47460658909,
+          "source": "dd3306740bdf0403ea3efd7ff02662ba07e095cb",
+          "reason": "Normal focused tests passed, sanitized adapter ALLOW expectations failed. Review identified an erroneous adapter-wide20ms cap; SRD D6 caps the internal authority wait only. Added failure diagnostics and a caller-budget regression while preserving the internal cap."
+        }
+      ],
+      "efficiency": {
+        "requested_time_token_reduction_percent": 70,
+        "time_token_achievement": "70_percent_time_reduction_not_met_tokens_unmeasured",
+        "old_build_directories": 11,
+        "new_build_directories": 3,
+        "old_sanitizer_trees": 9,
+        "new_sanitizer_trees": 1,
+        "preserved_test_selections": 12,
+        "new_sanitizer_options_total": 13,
+        "changes": [
+          "frozen interfaces and disjoint paths with fresh focused agents",
+          "reuse qualified real mTLS/core fixture; original RPC test bodies unchanged",
+          "share instrumented dependencies across all sanitizer lanes",
+          "retain two independent clean builds and per-lane logs",
+          "retain warning-as-error, ASan leak checks and all existing selected checks"
+        ],
+        "public_deadline_correction": "The20ms cap remains solely on internal authority waits; public caller deadlines were not replaced with that cap.",
+        "current_job_seconds": 784,
+        "previous_job_seconds": 1055,
+        "elapsed_comparison_note": "Different component increments with retained checks; observed job durations do not establish a70% overall time/token saving. Token usage is not measured.",
+        "observed_ci_job_reduction_percent": 25.7,
+        "turn_started_utc": "2026-12-05 00:59:33 UTC"
+      },
+      "independent_cases": [
+        "real mTLS adapter→admission→authority→engine ALLOW, LIMITED and authority-down UNAVAILABLE",
+        "immutable context, unknown/spoofed context, foreign registry proof and startup replica-binding rejection",
+        "backend failure is invoked once, spends configured cost, never refunds or retries",
+        "actual authority/admission ALLOW arriving late or after local drain cannot invoke backend",
+        "bounded Adapter history exhaustion blocks forwarding and preserves incomplete evidence",
+        "32 concurrent ForwardAttempt contenders yield one winner; terminal attempts cannot restart",
+        "ActiveTransitionGuard blocks completed drain until release; completed drain rejects new forwarding guards",
+        "wire UNAVAILABLE and OVERLOADED map separately from LIMITED, consume only Received slots",
+        "a25ms scripted replica ALLOW is forwarded under a50ms public caller budget; internal authority cap unchanged"
+      ],
+      "early_qualification": {
+        "normal_focused_groups": 2,
+        "sanitized_focused_groups": 2,
+        "witness_sanitizer_groups": 8,
+        "status": "passed_step_metadata_full_workflow_pending"
+      },
+      "observed": {
+        "normal_ctest_groups_each": 90,
+        "clean_builds": 2,
+        "early_normal_groups": 2,
+        "python_tests": 37,
+        "matching_generated_files": 12,
+        "sanitizer_groups": 64,
+        "sanitizer_distribution": [
+          2,
+          8,
+          13,
+          3,
+          8,
+          3,
+          2,
+          2,
+          3,
+          8,
+          12
+        ]
+      },
+      "artifact": {
+        "id": 15907229694,
+        "name": "rg001-build-manifest-47461465835-1",
+        "digest": "sha256:348eded0a1fd1af03547624ece0caab550c9625267f0bec0e30669e8ba582b7d"
+      },
+      "workflow_complete": true,
+      "independent_qa": {
+        "disposition": "PASS for scoped adapter component integration",
+        "source": "f7a7b16742a4ac85ad95f5b9ae28f6c409495e7a",
+        "run": 47461465835,
+        "verification": "Tester independently fetched completed successful exact-head run metadata. Master decoded detailed counts, manifest identity, artifact digest and source hashes.",
+        "full_story_acceptance": false
+      },
+      "evidence": "docs/evidence/RG-009-A.md",
+      "contract": "docs/contracts/adapter-forwarding-v1.md",
+      "verification_json": "docs/evidence/RG-009-A/verification.json",
+      "pull_request_status": "verified_ready_for_feature_merge",
+      "documentation_checks": {
+        "relative_links": 197,
+        "fenced_blocks": 18,
+        "stories": 14,
+        "dependency_edges": 37,
+        "acceptance_ids": 42,
+        "source_revisions": {
+          "PRD": 8,
+          "SRD": 5,
+          "HLD": 5,
+          "LLD": 17
+        },
+        "errors": []
+      }
     }
   },
   "next_actions": [
-    "Implement the trusted adapter forwarding gate using the qualified RG008-B RPC input; require timely validated ALLOW and an active epoch.",
-    "Compose Docker startup/activation/positive fencing and complete runtime event/commit provenance with the independent oracle.",
+    "Compose Docker startup/activation/positive fencing using the existing core/RPC/adapter components; enforce one live adapter instance per registered participant/epoch.",
+    "Complete offered/committed/responded/forwarded/completed runtime history and independent strict-oracle provenance joins.",
     "Run Release A million-attempt safety, seeded defects and all numerical service/capacity gates before Release B evaluation and Release C credits/assurance.",
     "Keep per-agent logs and leave final PR13-to-main unmerged until explicit authorization."
   ],
@@ -848,7 +986,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 16,
+          "revision": 17,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -955,7 +1093,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 16,
+          "revision": 17,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -1050,7 +1188,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 16,
+          "revision": 17,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -1248,7 +1386,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 16,
+          "revision": 17,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -1503,7 +1641,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 16,
+          "revision": 17,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -1729,7 +1867,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 16,
+          "revision": 17,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -1933,7 +2071,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 16,
+          "revision": 17,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -2078,7 +2216,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 16,
+          "revision": 17,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -2245,7 +2383,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 16,
+          "revision": 17,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -2319,7 +2457,7 @@
       "story_url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/STORIES.md#rg-009",
       "link_type": "repository_story",
       "release": "A",
-      "status": "planned_not_implemented",
+      "status": "component_verified_full_runtime_acceptance_pending",
       "depends_on": [
         "RG-004",
         "RG-006",
@@ -2335,21 +2473,37 @@
       ],
       "planned_files": [
         {
-          "path": "adapter/forward_attempt.h",
-          "status": "proposed_not_present"
+          "path": "src/adapter/forward_attempt.h",
+          "status": "component_source_present"
         },
         {
-          "path": "adapter/sample_adapter.h",
-          "status": "proposed_not_present"
+          "path": "src/adapter/sample_adapter.h",
+          "status": "component_source_present"
+        },
+        {
+          "path": "src/adapter/trusted_request_context.h",
+          "status": "component_source_present"
+        },
+        {
+          "path": "src/backend/protected_backend.h",
+          "status": "component_source_present"
         }
       ],
       "classes": [
         "ForwardAttempt",
-        "SampleAdapter"
+        "SampleAdapter",
+        "SyntheticRequestContextResolver",
+        "TrustedRequestContext",
+        "IProtectedBackend",
+        "CountingBackend",
+        "ActiveTransitionGuard"
       ],
       "code_design_notes": [
         "One Pending→ForwardStarted CAS; timely ALLOW and locally ACTIVE epoch required. No automatic backend retries or pending replay after adapter crash.",
-        "Use LLD sections 16 and 17 for exact sequencing and class ownership; evidence must be independent of production decision logic."
+        "Use LLD sections 16 and 17 for exact sequencing and class ownership; evidence must be independent of production decision logic.",
+        "LLD17 §27 and adapter-forwarding-v1 define concrete construction/lifetime/event contracts. A narrow ActiveTransitionGuard serializes the final local forwarding CAS with BeginDrain; no RPC/event/backend work occurs under its mutex.",
+        "TrustedRequestContext comes only from an immutable synthetic map installed by the trusted embedding server. A raw client header must never supply that trusted key. No public HTTP authentication or listener is included.",
+        "Attempt IDs use sorted adapter-participant ordinal64 plus nonwrapping instance counter64; exactly one instance per registered participant per epoch is a supervisor/embedding startup dependency, not process fencing implemented by this class."
       ],
       "files_to_refer": [
         {
@@ -2369,7 +2523,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 16,
+          "revision": 17,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -2381,7 +2535,7 @@
             "AT-06",
             "AT-07"
           ],
-          "status": "not_run"
+          "status": "component_scenarios_passed_full_runtime_acceptance_pending"
         },
         {
           "id": "RG-009-AC02",
@@ -2389,7 +2543,7 @@
           "evidence_ids": [
             "AT-07"
           ],
-          "status": "not_run"
+          "status": "component_scenarios_passed_full_runtime_acceptance_pending"
         },
         {
           "id": "RG-009-AC03",
@@ -2398,10 +2552,10 @@
             "AT-07",
             "AT-10"
           ],
-          "status": "not_run"
+          "status": "component_scenarios_passed_full_runtime_acceptance_pending"
         }
       ],
-      "first_action": "Implement trusted adapter forwarding with the qualified RPC component; do not wait for full RG008 story closure or waive its integrated acceptance gates.",
+      "first_action": "Compose the qualified adapter with Docker lifecycle/positive fencing and complete runtime history/oracle evidence; do not waive full RG009 acceptance.",
       "input_dependency_contracts": [
         {
           "contract": "RG-008-B",
@@ -2411,7 +2565,14 @@
           "evidence": "docs/evidence/RG-008-B.md",
           "scope": "Development input only; full RG008/ReleaseA acceptance is not waived."
         }
-      ]
+      ],
+      "component_evidence": {
+        "source": "f7a7b16742a4ac85ad95f5b9ae28f6c409495e7a",
+        "run": 47461465835,
+        "evidence": "docs/evidence/RG-009-A.md",
+        "acceptance": "independent_QA_component_pass",
+        "full_story_done": false
+      }
     },
     {
       "id": "RG-010",
@@ -2481,7 +2642,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 16,
+          "revision": 17,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -2588,7 +2749,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 16,
+          "revision": 17,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -2687,7 +2848,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 16,
+          "revision": 17,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -2785,7 +2946,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 16,
+          "revision": 17,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
         }
       ],
@@ -2837,7 +2998,7 @@
   "sprint_plan": {
     "path": "docs/SPRINT-PLAN.md",
     "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/SPRINT-PLAN.md",
-    "status": "strict_core_ipc_component_verified_full_runtime_and_deployment_pending",
+    "status": "strict_rpc_and_trusted_adapter_components_verified_full_runtime_and_deployment_pending",
     "estimates_unit": "active_agent_minutes",
     "baseline_total_minutes": 15250,
     "feasibility_spike_minutes": {
@@ -2853,5 +3014,5 @@
     "historical_actual_effort": "unknown_not_recorded",
     "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/SCRUM-WORK-LOG.md"
   },
-  "generated_at_utc": "2026-12-04T01:19:05Z"
+  "generated_at_utc": "2026-12-05T01:42:00Z"
 }
