@@ -30,6 +30,36 @@ jobs:
       - name: Check out source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
 
+      - name: Observe constrained Docker profile before compilation (diagnostic only)
+        run: |
+          python3 - <<'PYPROFILE'
+          import json, os, re, secrets, subprocess
+          name = "rg-profile-" + secrets.token_hex(16)
+          label = "io.rateguard.profile-observation=" + name
+          def docker(*args):
+              return subprocess.check_output(["docker", "-H", "unix:///var/run/docker.sock", *args], timeout=60)
+          cid = None
+          try:
+              docker("pull", "ubuntu:24.04")
+              cid = docker("create", "--name", name, "--label", label, "--restart=no", "--cap-drop=ALL",
+                           "--security-opt=no-new-privileges", "--read-only", "--network=none", "--pids-limit=32",
+                           "--memory=64m", "--cpus=1", "ubuntu:24.04", "sleep", "infinity").decode().strip()
+              if not re.fullmatch(r"[0-9a-f]{64}", cid):
+                  raise SystemExit("invalid diagnostic container ID")
+              item = json.loads(docker("inspect", cid))[0]
+              h = item["HostConfig"]
+              print("DOCKER_PROFILE_OBSERVATION=" + json.dumps({k: h.get(k) for k in
+                    ("RestartPolicy", "ReadonlyRootfs", "NetworkMode", "Memory", "NanoCpus", "PidsLimit", "CapDrop", "SecurityOpt")}, sort_keys=True))
+          finally:
+              try:
+                  item = json.loads(docker("inspect", cid or name))[0]
+                  if item.get("Name") == "/" + name and item.get("Config", {}).get("Labels", {}).get("io.rateguard.profile-observation") == name:
+                      docker("rm", "--force", item["Id"])
+              except subprocess.CalledProcessError:
+                  if cid:
+                      raise
+          PYPROFILE
+
       - name: Install pinned CMake and Ninja
         uses: lukka/get-cmake@56d043d188c3612951d8755da8f4b709ec951ad6
         with:
