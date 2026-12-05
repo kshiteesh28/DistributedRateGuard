@@ -240,11 +240,22 @@ AdapterResult SampleAdapter::Handle(const TrustedRequestContext& context, MonoDe
     SetBytes(request.mutable_attempt_id(), id);
     SetBytes(request.mutable_epoch_id(), impl_->registry->epoch_id());
     SetBytes(request.mutable_policy_digest(), impl_->registry->policy_digest());
-    // Clamp transport wait to the caller's monotonic budget without extending
-    // the separately supplied system deadline. No application retry is made.
-    const auto remaining = std::min<std::uint64_t>(deadline.at.value - now->value, 20'000'000ULL);
-    const auto rpc_deadline = std::min(system_deadline,
-        std::chrono::system_clock::now() + std::chrono::nanoseconds(remaining));
+    now = impl_->Now();
+    if (!now) return terminal(AdapterOutcome::Unavailable);
+    if (cancelled.load(std::memory_order_acquire)) return terminal(AdapterOutcome::Cancelled);
+    if (now->value >= deadline.at.value) return terminal(AdapterOutcome::DeadlineExceeded);
+    // The public adapter retains the caller's budget across both hops. The
+    // separate replica-to-authority client owns the 20 ms internal wait cap.
+    // Bound the unsigned nanosecond budget before any signed conversion, then
+    // cap the addition by the remaining system duration to avoid overflow.
+    const auto system_now = std::chrono::system_clock::now();
+    if (system_deadline <= system_now) return terminal(AdapterOutcome::DeadlineExceeded);
+    const auto remaining = std::min<std::uint64_t>(deadline.at.value - now->value,
+        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()));
+    const auto monotonic_budget = std::chrono::duration_cast<std::chrono::system_clock::duration>(
+        std::chrono::nanoseconds(static_cast<std::int64_t>(remaining)));
+    const auto transport_budget = std::min(monotonic_budget, system_deadline - system_now);
+    const auto rpc_deadline = system_now + transport_budget;
     auto call = impl_->client.CheckAdmission(request, rpc_deadline);
     if (std::holds_alternative<security::NotSent>(call)) return terminal(AdapterOutcome::Unavailable);
     const auto& invocation = std::get<security::Invoked<rateguard::v1::AdmissionDecision>>(call);

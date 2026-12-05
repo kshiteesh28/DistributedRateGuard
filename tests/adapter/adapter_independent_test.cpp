@@ -120,6 +120,33 @@ std::vector<ev::EventV1> Events(RpcFixture& fixture, ev::Stage stage) {
   return result;
 }
 
+void DiagnoseAllowFailure(RpcFixture& fixture, const ad::AdapterResult& result,
+                          unsigned iteration, std::int64_t elapsed_us) {
+  std::cerr << "ADAPTER_ALLOW_DIAG iteration=" << iteration
+            << " outcome=" << static_cast<unsigned>(result.outcome)
+            << " http_status=" << result.http_status
+            << " backend_invoked=" << result.backend_invoked
+            << " elapsed_us=" << elapsed_us
+            << " state_version=" << Version(fixture)
+            << " state_balance_subunits=" << Balance(fixture)
+            << " core_draining=" << fixture.engine->draining()
+            << " gate_phase=" << static_cast<unsigned>(fixture.gate->phase())
+            << " witness_validate=" << fixture.witness_port->validate_calls()
+            << " witness_commit=" << fixture.witness_port->commit_calls();
+  for (const auto stage : {ev::Stage::StrictDecision, ev::Stage::Responded,
+                          ev::Stage::Received, ev::Stage::Forwarded, ev::Stage::Completed}) {
+    std::cerr << " stage" << static_cast<unsigned>(stage) << "_outcomes=[";
+    bool first = true;
+    for (const auto& event : Events(fixture, stage)) {
+      if (!first) std::cerr << ',';
+      first = false;
+      std::cerr << static_cast<unsigned>(event.outcome);
+    }
+    std::cerr << ']';
+  }
+  std::cerr << '\n';
+}
+
 void CheckAdapterReservations(RpcFixture& fixture, std::uint64_t expected) {
   auto snapshot = fixture.recorder->ExportSnapshotV1();
   auto* value = std::get_if<ev::EventSnapshotV1>(&snapshot);
@@ -221,7 +248,13 @@ void TestRealAllowLimitedAndHistory(const std::string& path) {
   const auto before = Version(fixture);
   std::vector<ev::AttemptId> ids;
   for (unsigned i = 0; i < 3; ++i) {
+    const auto started = std::chrono::steady_clock::now();
     auto result = Handle(*adapter, *context, backend);
+    if (result.outcome != ad::AdapterOutcome::Forwarded ||
+        result.http_status != 200 || !result.backend_invoked)
+      DiagnoseAllowFailure(fixture, result, i,
+          std::chrono::duration_cast<std::chrono::microseconds>(
+              std::chrono::steady_clock::now() - started).count());
     CHECK(result.outcome == ad::AdapterOutcome::Forwarded);
     CHECK(result.http_status == 200 && result.backend_invoked);
     CHECK(backend.completed_count() == i + 1);
@@ -416,23 +449,67 @@ void TestBoundedHistoryFailsClosed(const std::string& path) {
   CHECK(Events(fixture, ev::Stage::Forwarded).empty());
 }
 
-// Supplemental wire-outcome test: a real mTLS replica endpoint supplies the
-// two non-ALLOW outcomes deterministically. Core charging is covered above.
+// Supplemental wire tests: a real mTLS replica endpoint supplies exact
+// envelopes and a controlled response delay. Core charging is covered above.
 class NonAllowService final : public rg::AdmissionService::Service {
  public:
   grpc::Status CheckAdmission(grpc::ServerContext*, const rg::CheckAdmissionRequest* request,
                              rg::AdmissionDecision* response) override {
+    ++calls;
+    const auto delay = delay_ms.load(std::memory_order_acquire);
+    if (delay != 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
     response->set_outcome(outcome.load(std::memory_order_acquire));
     response->set_mode(rg::ADMISSION_MODE_STRICT);
     response->set_attempt_id(request->attempt_id());
     response->set_epoch_id(request->epoch_id());
     response->set_policy_digest(request->policy_digest());
-    ++calls;
     return grpc::Status::OK;
   }
   std::atomic<rg::DecisionOutcome> outcome{rg::DECISION_OUTCOME_UNAVAILABLE};
+  std::atomic<unsigned> delay_ms{0};
   std::atomic<unsigned> calls{0};
 };
+
+void TestPublicDeadlineDoesNotUseInternalAuthorityCap(const std::string& path) {
+  RpcFixture fixture(path, true);
+  if (!fixture.engine) return;
+  NonAllowService service;
+  service.outcome = rg::DECISION_OUTCOME_ALLOW;
+  service.delay_ms = 25;
+  int port = 0;
+  grpc::ServerBuilder builder;
+  rateguard::rpc::ConfigureStrictRpcServerLimits(builder);
+  builder.AddListeningPort("127.0.0.1:0", ServerCredentials(
+      fixture.pki.root_certificate_pem(), *fixture.replica, fixture.registry->peer_pins()), &port);
+  builder.RegisterService(&service);
+  auto server = builder.BuildAndStart();
+  CHECK(server != nullptr && port > 0);
+  if (!server) return;
+  AdapterClock clock;
+  auto adapter = MakeAdapter(fixture, port, clock);
+  auto context = Context(fixture);
+  if (adapter && context) {
+    be::CountingBackend backend(clock, std::move(fixture.backend_producer));
+    const std::atomic_bool cancelled{false};
+    const auto started = std::chrono::steady_clock::now();
+    // The public caller has 50 ms. Only replica-to-authority waits have the
+    // separate 20 ms cap; this valid replica response arrives after 25 ms.
+    const auto result = adapter->Handle(*context, ad::MonoDeadline{{50'000'100ULL}},
+        std::chrono::system_clock::now() + std::chrono::milliseconds(50), cancelled, backend);
+    if (result.outcome != ad::AdapterOutcome::Forwarded ||
+        result.http_status != 200 || !result.backend_invoked)
+      DiagnoseAllowFailure(fixture, result, 0,
+          std::chrono::duration_cast<std::chrono::microseconds>(
+              std::chrono::steady_clock::now() - started).count());
+    CHECK(result.outcome == ad::AdapterOutcome::Forwarded && result.http_status == 200);
+    CHECK(result.backend_invoked && backend.completed_count() == 1 && service.calls == 1);
+    CHECK(Events(fixture, ev::Stage::Forwarded).size() == 1);
+    CHECK(Events(fixture, ev::Stage::Completed).size() == 1);
+    CheckAdapterReservations(fixture, 2);
+  }
+  server->Shutdown();
+  server->Wait();
+}
 
 void TestUnavailableOverloadedMapping(const std::string& path) {
   RpcFixture fixture(path, true, 2);
@@ -483,5 +560,6 @@ int main(int argc, char** argv) {
   TestLateAllowAndDrain(argv[1], true);
   TestBoundedHistoryFailsClosed(argv[1]);
   TestUnavailableOverloadedMapping(argv[1]);
+  TestPublicDeadlineDoesNotUseInternalAuthorityCap(argv[1]);
   return failures == 0 ? 0 : 1;
 }
