@@ -11,6 +11,8 @@
 #include <string>
 #include <utility>
 #include <variant>
+#include <fcntl.h>
+#include <unistd.h>
 
 namespace rateguard::supervisor {
 
@@ -79,6 +81,19 @@ using RuntimeOwnerOpenResult =
 using RuntimeOwnerCheck = std::variant<std::monostate, RuntimeOwnerError>;
 using DuplicateFdResult = std::variant<int, RuntimeOwnerError>;
 
+// Narrow witness artifact access. This view conveys no bootstrap, successor,
+// ownership-lock, or lifecycle transition capability.
+class IWitnessArtifactOwner {
+ public:
+  virtual ~IWitnessArtifactOwner() = default;
+  [[nodiscard]] virtual RuntimeOwnerMode mode() const noexcept = 0;
+  [[nodiscard]] virtual const RuntimeDomainId& domain_id() const noexcept = 0;
+  [[nodiscard]] virtual RuntimeOwnerCheck ValidateOwnership() const noexcept = 0;
+  [[nodiscard]] virtual DuplicateFdResult DuplicateEpochFd(const EpochId&,const PolicyDigest&) const noexcept = 0;
+  [[nodiscard]] virtual std::string EpochPath(const EpochId&) const = 0;
+  [[nodiscard]] virtual bool AllowsEpoch(const EpochId&,const PolicyDigest&) const noexcept { return true; }
+};
+
 namespace detail {
 struct RuntimeOwnerState;
 }
@@ -108,11 +123,11 @@ class InitialEpochClaim {
 
 using InitialClaimResult = std::variant<InitialEpochClaim, RuntimeOwnerError>;
 
-class RuntimeOwner {
+class RuntimeOwner : public IWitnessArtifactOwner {
  public:
   RuntimeOwner(const RuntimeOwner&) = delete;
   RuntimeOwner& operator=(const RuntimeOwner&) = delete;
-  ~RuntimeOwner();
+  ~RuntimeOwner() override;
 
   // Must be an absolute, new path. EEXIST never initializes an existing root.
   [[nodiscard]] static RuntimeOwnerOpenResult CreateNew(
@@ -125,17 +140,40 @@ class RuntimeOwner {
       const std::string& absolute_root, const RuntimeDomainId& expected_domain_id,
       IRuntimeOwnerIo* test_io = nullptr) noexcept;
 
-  [[nodiscard]] RuntimeOwnerMode mode() const noexcept;
-  [[nodiscard]] const RuntimeDomainId& domain_id() const noexcept;
+  [[nodiscard]] RuntimeOwnerMode mode() const noexcept override;
+  [[nodiscard]] const RuntimeDomainId& domain_id() const noexcept override;
   [[nodiscard]] const std::string& root_path() const noexcept;
-  [[nodiscard]] RuntimeOwnerCheck ValidateOwnership() const noexcept;
+  [[nodiscard]] RuntimeOwnerCheck ValidateOwnership() const noexcept override;
   // Caller owns the returned CLOEXEC descriptor and must close it.
   [[nodiscard]] DuplicateFdResult DuplicateRootFd() const noexcept;
+  [[nodiscard]] std::string EpochPath(const EpochId& epoch) const override {
+    static constexpr char digits[]="0123456789abcdef";
+    std::string path=root_path()+"/epoch-";
+    for(auto byte:epoch){path+=digits[byte>>4];path+=digits[byte&15];}
+    return path;
+  }
+  [[nodiscard]] DuplicateFdResult DuplicateEpochFd(const EpochId& epoch,const PolicyDigest&) const noexcept override {
+    try {
+      auto root=DuplicateRootFd();
+      auto* fd=std::get_if<int>(&root);
+      if(!fd) return std::get<RuntimeOwnerError>(root);
+      const auto path=EpochPath(epoch);
+      const auto name=path.substr(path.find_last_of('/')+1);
+      const int child=::openat(*fd,name.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+      ::close(*fd);
+      if(child<0) return RuntimeOwnerError::IoFailure;
+      return child;
+    } catch(...) {return RuntimeOwnerError::AllocationFailure;}
+  }
   // A new root can issue exactly one in-process bootstrap claim. This only
   // proves fresh-root ownership, not that a process has launched safely.
   [[nodiscard]] InitialClaimResult ClaimInitialEpoch(const EpochId& epoch_id) noexcept;
 
  private:
+  friend class EpochSupervisor;
+  // Only the production coordinator may call this after durable journal
+  // closure, joined launches and the complete monotonic container fence.
+  [[nodiscard]] InitialClaimResult ClaimFencedSuccessor(const EpochId&) noexcept;
   explicit RuntimeOwner(std::shared_ptr<detail::RuntimeOwnerState> state) noexcept
       : state_(std::move(state)) {}
   std::shared_ptr<detail::RuntimeOwnerState> state_;

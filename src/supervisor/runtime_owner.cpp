@@ -680,6 +680,17 @@ InitialClaimResult RuntimeOwner::ClaimInitialEpoch(const EpochId& epoch_id) noex
   return InitialEpochClaim(state_, epoch_id);
 }
 
+InitialClaimResult RuntimeOwner::ClaimFencedSuccessor(const EpochId& epoch_id) noexcept {
+  if (::getpid() != state_->owner_pid) return RuntimeOwnerError::OwnerProcessChanged;
+  if (AllZero(epoch_id)) return RuntimeOwnerError::InvalidEpochId;
+  const auto checked = CheckState(*state_, state_->test_io);
+  if (checked) return *checked;
+  std::lock_guard lock(state_->claim_mutex);
+  if (state_->claim_in_progress) return RuntimeOwnerError::Busy;
+  if (const auto previous = Latched(*state_)) return *previous;
+  return InitialEpochClaim(state_, epoch_id);
+}
+
 RuntimeOwnerCheck InitialEpochClaim::ValidateOwnership() const noexcept {
   if (!state_) return RuntimeOwnerError::RecoveryRequired;
   const auto error = CheckState(*state_, state_->test_io);

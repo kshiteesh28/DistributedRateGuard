@@ -820,6 +820,45 @@ BootstrapRecoveryReadResult BootstrapRecoveryReader::Read(
       if (ctx.stop) break;
       if (!entry.stat_ok) AddRootIssue(ctx, RecoveryIssueCode::RootEntryStatFailed);
       if (entry.name == kLockName || entry.name == kAnchorName) continue;
+      if (entry.name == kLaunchJournalTemp) {
+        AddRootIssue(ctx, RecoveryIssueCode::LaunchJournalTemporaryPresent);
+        continue;
+      }
+      if (entry.name == kLaunchJournalFile) {
+        if (!entry.stat_ok || !IsOwnedIntentFile(entry.st) ||
+            static_cast<std::uint64_t>(entry.st.st_size) > kMaxLaunchJournalBytes) {
+          AddRootIssue(ctx, RecoveryIssueCode::InvalidLaunchJournal);
+          continue;
+        }
+        const auto size=static_cast<std::size_t>(entry.st.st_size);
+        if(size>kMaxRecoveryAggregateBytes-ctx.bytes_reserved) {
+          AddRootIssue(ctx,RecoveryIssueCode::AggregateByteLimit);ctx.stop=true;break;
+        }
+        ctx.bytes_reserved+=size;
+        UniqueFd journal(::openat(root.get(),kLaunchJournalFile,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC));
+        struct stat opened{},after{},path{};
+        std::string bytes;
+        if(journal.get()<0||::fstat(journal.get(),&opened)!=0||Identity(opened)!=Identity(entry.st)||
+           !ReadAll(journal.get(),bytes,size)) {
+          AddRootIssue(ctx,RecoveryIssueCode::InvalidLaunchJournal);continue;
+        }
+        auto decoded=DecodeLaunchJournalV1(bytes);
+        if(!std::holds_alternative<LaunchJournalSnapshot>(decoded)) {
+          AddRootIssue(ctx,RecoveryIssueCode::InvalidLaunchJournal);continue;
+        }
+        auto data=std::get<LaunchJournalSnapshot>(std::move(decoded));
+        if(data.domain!=owner.domain_id()) {AddRootIssue(ctx,RecoveryIssueCode::DomainMismatch);continue;}
+        std::size_t retained=0;for(const auto& epoch:data.epochs)retained+=epoch.records.size();
+        if(retained>kMaxRecoveryAggregateParticipants-ctx.participants_retained) {
+          AddRootIssue(ctx,RecoveryIssueCode::AggregateParticipantLimit);ctx.stop=true;break;
+        }
+        ctx.participants_retained+=retained;
+        snapshot->launch_journal=std::make_shared<const LaunchJournalSnapshot>(std::move(data));
+        if(::fstat(journal.get(),&after)!=0||::fstatat(root.get(),kLaunchJournalFile,&path,AT_SYMLINK_NOFOLLOW)!=0||
+           Identity(after)!=Identity(opened)||Identity(path)!=Identity(opened))
+          AddRootIssue(ctx,RecoveryIssueCode::LaunchJournalChanged);
+        continue;
+      }
       if (!entry.name.starts_with(kEpochDirectoryPrefix)) {
         AddRootIssue(ctx, RecoveryIssueCode::UnexpectedRootEntry);
         continue;
