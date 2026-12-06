@@ -1,8 +1,10 @@
 #include "tools/runtime_trace_runner.h"
-#include <cassert>
+#include <stdexcept>
 #include <sstream>
 #include <atomic>
 #include <algorithm>
+
+void Check(bool value) { if (!value) throw std::runtime_error("trace runner check failed"); }
 
 int main() {
   using namespace rateguard::evaluation;
@@ -17,14 +19,14 @@ int main() {
     const auto receipt = now();
     return TraceResult{receipt, now(), "ALLOW", std::nullopt, "00000000000000000000000000000001"};
   }, now, observations);
-  assert(result.complete && result.scheduled == 20 && result.delivered == 20 && result.missed == 0 && calls == 20);
+  Check(result.complete && result.scheduled == 20 && result.delivered == 20 && result.missed == 0 && calls == 20);
   const auto output = observations.str();
-  assert(std::count(output.begin(), output.end(), '\n') == 20);
+  Check(std::count(output.begin(), output.end(), '\n') == 20);
   rows[1].ordinal = 0;
   bool invalid = false;
   try { (void)RunTrace(rows, 4, [](const TraceRow&) { return TraceResult{}; }, now, observations); }
   catch (const std::invalid_argument&) { invalid = true; }
-  assert(invalid);
+  Check(invalid);
   rows.clear();
   for (std::uint64_t i = 0; i < 1030; ++i)
     rows.push_back({i * 2, 0, 1, 0, 50'000'000, "tenant", "op", true});
@@ -35,7 +37,7 @@ int main() {
     std::this_thread::sleep_for(std::chrono::milliseconds(55));
     return TraceResult{receipt, now(), "TIMEOUT", std::nullopt, "00000000000000000000000000000001"};
   }, now, overloaded, 0, [&](const TraceRow&) { ++offered; });
-  assert(overload.scheduled == 1030 && overload.delivered + overload.missed == 1030 && overload.missed > 0 && offered == 1030);
+  Check(overload.scheduled == 1030 && overload.delivered + overload.missed == 1030 && overload.missed > 0 && offered == 1030);
   const auto overloaded_output = overloaded.str();
-  assert(std::count(overloaded_output.begin(), overloaded_output.end(), '\n') == 1030);
+  Check(std::count(overloaded_output.begin(), overloaded_output.end(), '\n') == 1030);
 }

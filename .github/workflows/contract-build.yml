@@ -79,6 +79,11 @@ jobs:
           cmake --build build-sanitized --target rateguard_journal_writer_tests rateguard_witness_state_tests rateguard_witness_independent_tests rateguard_witness_state_independent_tests rateguard_authority_engine_tests rateguard_strict_witness_independent_tests rateguard_witness_ipc_independent_tests rateguard_witness_ipc_linux_independent_tests --parallel 2
           ctest --test-dir build-sanitized --output-on-failure --no-tests=error --output-log build-sanitized/witness-tests.log -R '^rateguard\.(witness_(journal|state|independent|state_independent|ipc_independent|ipc_linux_independent)|authority_engine|strict_witness_independent)$'
 
+      - name: Run actual supervisor-owned strict service smoke
+        run: |
+          python3 tools/runtime/build_image.py --build-dir "$(realpath build)" --output build/runtime-image.json
+          python3 tools/runtime/release_a.py --build-dir "$(realpath build)" --output-dir "$GITHUB_WORKSPACE/build/runtime-smoke" --workload smoke --replicas 3 --image-manifest "$GITHUB_WORKSPACE/build/runtime-image.json"
+
       - name: Observe constrained Docker time capabilities (not service deployment)
         if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
         run: |
@@ -273,11 +278,26 @@ jobs:
           PYDRAFT
 
       - name: Preserve the observed build manifest
+        if: ${{ always() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: rg001-build-manifest-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             build/draft-feedback.json
+            build/runtime-image.json
+            build/runtime-smoke/result.json
+            build/runtime-smoke/supervisor-result.json
+            build/runtime-smoke/failure-cleanup.json
+            build/runtime-smoke/host-observation.json
+            build/runtime-smoke/history-report.json
+            build/runtime-smoke/history-command-result.json
+            build/runtime-smoke/closed-manifest.json
+            build/runtime-smoke/acceptance-manifest.json
+            build/runtime-smoke/run-location.json
+            build/runtime-smoke/schedule.json
+            build/runtime-smoke/histories/**/*.ndjson
+            build/runtime-smoke/observations.ndjson
+            build/runtime-smoke/witness-journal.v1
             build/build-manifest.json
             build/native-trusted-time.json
             build/docker-time-preflight.json

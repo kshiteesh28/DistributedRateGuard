@@ -99,3 +99,10 @@ Completion remains evidence-based: all 14 story ACs, runtime safety/provenance a
 A → Production lifecycle: durable Create/Start registration and joins, global fence/successor authorization, manifest ACTIVE and authenticated service readiness.
 B → Composed Release A runtime: real admission/authority/backend execution, complete participant/commit/event provenance and strict oracle joins; UNKNOWN or incomplete evidence blocks safety PASS.
 C → Remaining full-story and Release B/C work: replay/measurement/credits and their specified gates, then exact-source integrated qualification and AC-by-AC acceptance for all 14 stories. Preserve the existing dependencies and numerical release criteria.
+
+## Completion integration failures (2026-12-06)
+
+- Draft run 47693806935 rejected ambiguous GCC indentation in the new journal codec. The follow-up uses explicit braces throughout the affected control paths; `-Werror` remains enabled.
+- Draft run 47694771852 collected independent compiler failures in one pass with Ninja `-k 0`: lifecycle lacked its recovery-reader link dependency, and the scheduler test used `assert` under `NDEBUG`, disabling checks and causing unused-variable errors. The lifecycle now links its direct dependency; the test uses explicit throwing checks that execute in release builds. Both normal and sanitizer failures remain excluded from acceptance.
+- Independent tester review caught differing probe/native JSON clock types and a smoke trace horizon exceeding the native 90-second limit. Validated clock normalization and the 4,500-attempt cap have portable regression tests. These tests do not establish successful Docker execution.
+- CI now preserves selected failure artifacts with `always()`. Private keys, certificate provisioning directories and raw configuration mounts are excluded. Draft smoke and focused green results never replace the complete retained qualification lanes.
