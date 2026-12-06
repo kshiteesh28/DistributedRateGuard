@@ -96,7 +96,7 @@ bool ClockMatches(platform::IClock& clock, const platform::ClockIdentity& expect
   } catch (...) { return false; }
 }
 
-bool OwnerValid(const RuntimeOwner& owner, const RuntimeDomainId& domain) noexcept {
+bool OwnerValid(const IWitnessArtifactOwner& owner, const RuntimeDomainId& domain) noexcept {
   if (owner.mode() != RuntimeOwnerMode::Fresh || owner.domain_id() != domain) return false;
   return std::holds_alternative<std::monostate>(owner.ValidateOwnership());
 }
@@ -176,7 +176,7 @@ bool ValidStrictCommit(const JournalHeader& header,
   } catch (...) { return false; }
 }
 
-bool RevalidatePaths(const RuntimeOwner& owner, int root_fd, int epoch_fd,
+bool RevalidatePaths(const IWitnessArtifactOwner& owner, int root_fd, int epoch_fd,
                      const std::string& epoch_name, int journal_fd,
                      const std::string& journal_name,
                      const RuntimeDomainId& domain,
@@ -186,6 +186,18 @@ bool RevalidatePaths(const RuntimeOwner& owner, int root_fd, int epoch_fd,
   if (!OwnerValid(owner, domain)) return false;
   struct stat root_fd_stat{}, root_path_stat{}, epoch_fd_stat{}, epoch_path_stat{};
   struct stat journal_fd_stat{}, journal_path_stat{};
+  if(root_fd < 0) {
+    auto duplicate=owner.DuplicateEpochFd(epoch_layout_v1::ParseEpochDirectoryName(epoch_name).value_or(EpochId{}),{});
+    auto* current=std::get_if<int>(&duplicate);
+    if(!current) return false;
+    const bool ok=::fstat(epoch_fd,&epoch_fd_stat)==0 && ::fstat(*current,&epoch_path_stat)==0 &&
+      ::fstat(journal_fd,&journal_fd_stat)==0 && ::fstatat(epoch_fd,journal_name.c_str(),&journal_path_stat,AT_SYMLINK_NOFOLLOW)==0 &&
+      SameIdentity(epoch_fd_stat,epoch_path_stat) && SameIdentity(epoch_fd_stat,epoch_identity) &&
+      SameIdentity(journal_fd_stat,journal_path_stat) && SameIdentity(journal_fd_stat,journal_identity) &&
+      IsPrivateDirectory(epoch_fd_stat) && IsPrivateJournal(journal_fd_stat);
+    ::close(*current);
+    return ok;
+  }
   if (::fstat(root_fd, &root_fd_stat) != 0 || ::fstatat(root_fd, ".", &root_path_stat, AT_SYMLINK_NOFOLLOW) != 0 ||
       ::fstat(epoch_fd, &epoch_fd_stat) != 0 ||
       ::fstatat(root_fd, epoch_name.c_str(), &epoch_path_stat, AT_SYMLINK_NOFOLLOW) != 0 ||
@@ -252,7 +264,7 @@ struct JournalWriterState final {
       Digest record_hash) noexcept {
     return DurableAck(std::move(identity), index, record_hash);
   }
-  const RuntimeOwner* owner{};  // borrowed; owner must outlive the writer
+  const IWitnessArtifactOwner* owner{};  // borrowed; owner must outlive the writer
   platform::IClock* clock{};     // borrowed; clock must outlive the writer
   IJournalIo* test_io{};         // borrowed; test hook must outlive the writer
   JournalHeader header{};
@@ -534,7 +546,7 @@ JournalWriter::~JournalWriter() {
 }
 
 Result<std::unique_ptr<JournalWriter>> JournalWriter::CreateNew(
-    const RuntimeOwner& owner, const GenesisSeed& seed, platform::IClock& clock,
+    const IWitnessArtifactOwner& owner, const GenesisSeed& seed, platform::IClock& clock,
     IJournalIo* test_io, JournalWriterLimits limits) noexcept {
   bool journal_created = false;
   bool journal_synced = false;
@@ -542,7 +554,7 @@ Result<std::unique_ptr<JournalWriter>> JournalWriter::CreateNew(
   if (limits.max_journal_bytes < kFileHeaderBytes || limits.max_journal_bytes > kMaxJournalBytes ||
       limits.max_pending_records == 0 || limits.max_pending_records > kMaxPendingRecords)
     return Error::ResourceLimit;
-  if (owner.mode() != RuntimeOwnerMode::Fresh || !OwnerValid(owner, seed.binding().domain_id) ||
+  if (!owner.AllowsEpoch(seed.binding().epoch_id, seed.binding().policy_digest) || owner.mode() != RuntimeOwnerMode::Fresh || !OwnerValid(owner, seed.binding().domain_id) ||
       seed.binding().domain_id != owner.domain_id() || !seed.policy() ||
       seed.policy()->mode() != policy::Mode::Strict ||
       seed.policy()->epoch_id() != seed.binding().epoch_id ||
@@ -577,21 +589,25 @@ Result<std::unique_ptr<JournalWriter>> JournalWriter::CreateNew(
   auto writer = std::unique_ptr<JournalWriter>(new JournalWriter(state));
   state->worker = std::thread([state] { WorkerLoop(state); });
 
-  auto root_dup_result = owner.DuplicateRootFd();
+  auto* native_owner=dynamic_cast<const RuntimeOwner*>(&owner);
+  auto root_dup_result = native_owner ? native_owner->DuplicateRootFd() : DuplicateFdResult{RuntimeOwnerError::InvalidRoot};
   const auto* root_dup = std::get_if<int>(&root_dup_result);
-  if (!root_dup || *root_dup < 0) return Error::OwnershipFailure;
-  Fd root_fd(*root_dup);
+  if (native_owner && (!root_dup || *root_dup < 0)) return Error::OwnershipFailure;
+  Fd root_fd(root_dup ? *root_dup : -1);
   struct stat root_stat{};
-  if (::fstat(root_fd.get(), &root_stat) != 0 || !IsPrivateDirectory(root_stat)) return Error::InvalidDirectory;
+  if (native_owner && (::fstat(root_fd.get(), &root_stat) != 0 || !IsPrivateDirectory(root_stat))) return Error::InvalidDirectory;
   const StatIdentity original_root_identity = IdentityOf(root_stat);
 
-  const int epoch_raw = ::openat(root_fd.get(), epoch_name.c_str(),
-      O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+  auto delegated_epoch=owner.DuplicateEpochFd(seed.binding().epoch_id,seed.binding().policy_digest);
+  const auto* delegated_fd=std::get_if<int>(&delegated_epoch);
+  const int epoch_raw = native_owner ? ::openat(root_fd.get(), epoch_name.c_str(),
+      O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK) : (delegated_fd ? *delegated_fd : -1);
+  if(native_owner && delegated_fd) ::close(*delegated_fd);
   if (epoch_raw < 0) return errno == ENOENT ? Error::InvalidDirectory : Error::OwnershipFailure;
   Fd epoch_fd(epoch_raw);
   struct stat epoch_stat{}, epoch_path_stat{};
   if (::fstat(epoch_fd.get(), &epoch_stat) != 0 || !IsPrivateDirectory(epoch_stat) ||
-      ::fstatat(root_fd.get(), epoch_name.c_str(), &epoch_path_stat, AT_SYMLINK_NOFOLLOW) != 0 ||
+      (native_owner ? ::fstatat(root_fd.get(), epoch_name.c_str(), &epoch_path_stat, AT_SYMLINK_NOFOLLOW) : ::fstat(epoch_fd.get(),&epoch_path_stat)) != 0 ||
       !SameIdentity(epoch_stat, epoch_path_stat)) return Error::InvalidDirectory;
   const StatIdentity original_epoch_identity = IdentityOf(epoch_stat);
 
@@ -621,11 +637,11 @@ Result<std::unique_ptr<JournalWriter>> JournalWriter::CreateNew(
   platform::MonoNanos actual_now{};
   if (!OwnerValid(owner, seed.binding().domain_id) || !ClockMatches(clock, seed.clock_identity()) ||
       !ClockNow(clock, actual_now) || actual_now.value < seed.header().genesis_ns ||
-      ::fstat(root_fd.get(), &root_stat) != 0 || ::fstat(epoch_fd.get(), &epoch_stat) != 0 ||
+      (native_owner && ::fstat(root_fd.get(), &root_stat) != 0) || ::fstat(epoch_fd.get(), &epoch_stat) != 0 ||
       ::fstat(journal_fd.get(), &journal_stat) != 0 ||
-      ::fstatat(root_fd.get(), epoch_name.c_str(), &epoch_path_stat, AT_SYMLINK_NOFOLLOW) != 0 ||
+      (native_owner ? ::fstatat(root_fd.get(), epoch_name.c_str(), &epoch_path_stat, AT_SYMLINK_NOFOLLOW) : ::fstat(epoch_fd.get(),&epoch_path_stat)) != 0 ||
       ::fstatat(epoch_fd.get(), kJournalFileName, &journal_path_stat, AT_SYMLINK_NOFOLLOW) != 0 ||
-      !SameIdentity(root_stat, original_root_identity) || !SameIdentity(epoch_stat, original_epoch_identity) ||
+      (native_owner && !SameIdentity(root_stat, original_root_identity)) || !SameIdentity(epoch_stat, original_epoch_identity) ||
       !SameIdentity(journal_stat, original_journal_identity) ||
       !SameIdentity(epoch_stat, epoch_path_stat) || !SameIdentity(journal_stat, journal_path_stat))
     return Error::DurabilityUncertain;
