@@ -1,4 +1,5 @@
 #include "runtime/participant_readiness.h"
+#include "runtime/control_connect.h"
 #include "runtime/runtime_config.h"
 #include "runtime/witness_delegation.h"
 #include "runtime/service_runtime.h"
@@ -24,8 +25,8 @@ namespace rateguard::runtime {
       endpoint=&e;
     }
     if(!endpoint||endpoint->socket_path.size()>=sizeof(sockaddr_un::sun_path))throw std::runtime_error("control_endpoint");
-    int fd=::socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);
-    if(fd<0)throw std::runtime_error("control_socket");
+    int fd=ConnectControlSocket(endpoint->socket_path);
+    if(fd<0)throw std::runtime_error("control_connect");
     struct Close{
       int fd;
       ~Close(){
@@ -42,12 +43,6 @@ namespace rateguard::runtime {
     ;
     ::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
     ::setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout));
-    sockaddr_un address{
-    }
-    ;
-    address.sun_family=AF_UNIX;
-    std::memcpy(address.sun_path,endpoint->socket_path.c_str(),endpoint->socket_path.size()+1);
-    if(::connect(fd,reinterpret_cast<sockaddr*>(&address),sizeof(address))!=0)throw std::runtime_error("control_connect");
     struct ucred peer{
     }
     ;

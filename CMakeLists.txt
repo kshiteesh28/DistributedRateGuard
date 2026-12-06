@@ -1119,3 +1119,15 @@ add_test(NAME rateguard.runtime_deployment_tools
   COMMAND "${Python3_EXECUTABLE}" -m unittest discover -s tests/runtime -p "test_*.py" -v)
 set_tests_properties(rateguard.runtime_deployment_tools PROPERTIES
   WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 60)
+
+# Actual local control startup races; checks stay enabled in release builds.
+add_executable(rateguard_control_connect_tests tests/runtime/control_connect_test.cpp)
+target_include_directories(rateguard_control_connect_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(rateguard_control_connect_tests PRIVATE Threads::Threads)
+target_compile_options(rateguard_control_connect_tests PRIVATE -Wall -Wextra -Werror -pedantic)
+if(RATEGUARD_SANITIZE_RUNTIME)
+  target_compile_options(rateguard_control_connect_tests PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+  target_link_options(rateguard_control_connect_tests PRIVATE -fsanitize=address,undefined)
+endif()
+add_test(NAME rateguard.control_connect COMMAND rateguard_control_connect_tests)
+set_tests_properties(rateguard.control_connect PROPERTIES TIMEOUT 15)

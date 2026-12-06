@@ -155,7 +155,10 @@ void ActivationAndSuccessor(){Fixture f;Check(Ok(f.Start()),"production coordina
 void UnknownCreate(){Fixture f;f.world.unknown_create=true;Check(!Ok(f.Start()),"lost Create response unavailable");Check(!f.readiness.enabled&&f.world.starts==0,"unknown Create never autostarts");
  Check(f.journal->Snapshot().epochs.back().phase==LaunchEpochPhase::Closed,"exact-name orphan reconciled and fenced");Check(f.world.deletes==1,"only exact owned orphan removed");}
 void UnknownStartWithoutPid(){Fixture f;f.world.unknown_start=true;f.world.bad_identity=true;Check(!Ok(f.Start()),"lost Start unavailable");
- Check(f.journal->Snapshot().epochs.back().phase==LaunchEpochPhase::Draining&&f.world.deletes==0,"unknown Start without recorded PID blocks fence");
+ Check(f.journal->Snapshot().epochs.back().phase==LaunchEpochPhase::Draining,"unknown Start without recorded PID blocks closure");
+ const auto pending=std::find_if(f.world.items.begin(),f.world.items.end(),[](const auto& item){return item.second.running;});
+ Check(pending!=f.world.items.end()&&!pending->second.removed,"unknown running Start is not removed without identity evidence");
+ Check(f.world.deletes==2,"known never-started ingress containers may be safely removed during partial fencing");
  Check(!Ok(f.supervisor->StartSuccessor(f.plan,Bytes<16>(80))),"unfenced budget cannot reset");f.Reopen();Check(!Ok(f.supervisor->Recover(Bytes<16>(81))),"crash cannot erase unknown Start");}
 void UnknownDelete(){Fixture f;Check(Ok(f.Start()),"start for delete uncertainty");f.world.unknown_delete=true;Check(!Ok(f.supervisor->Drain(Bytes<16>(82))),"unknown removal blocks");
  Check(f.journal->Snapshot().epochs.back().phase==LaunchEpochPhase::Draining,"no false durable close");}

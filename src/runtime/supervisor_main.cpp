@@ -100,9 +100,18 @@ int main(int argc,char**argv){
   std::signal(SIGINT,Signal);std::signal(SIGTERM,Signal);
   const auto timeout=options.contains("--timeout-seconds")?U64(options.at("--timeout-seconds")):100;Need(timeout>0&&timeout<=100,"run_timeout_bound");
   bool success=true;
-  if(run){success=readiness.RunAdapters();const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(timeout);while(success&&!stopped&&!readiness.WorkloadFinished()){
-    if(std::chrono::steady_clock::now()>=end){success=false;break;}std::this_thread::sleep_for(std::chrono::milliseconds(20));}}
-  else {while(!stopped)std::this_thread::sleep_for(std::chrono::milliseconds(20));}
+  const auto active_gate=supervisor.gate();
+  if(!active_gate)success=false;
+  if(run&&success)success=readiness.RunAdapters();
+  const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(timeout);
+  while(success&&!stopped){
+   // Any missing/uncertain participant or integrity failure ends this epoch.
+   // A control timeout is not exit evidence; Drain still performs exact fencing.
+   if(!readiness.Ready(active_gate->candidate())){success=false;break;}
+   if(run&&readiness.WorkloadFinished())break;
+   if(run&&std::chrono::steady_clock::now()>=end){success=false;break;}
+   std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
   auto closed=supervisor.Drain(parsed->operation);Need(std::holds_alternative<std::monostate>(closed),"drain_blocked_unknown_or_unfenced");Need(success,"workload_failed");std::cout<<"{\"status\":\"closed\"}\n";return 0;
  }catch(const std::exception&e){std::cerr<<"supervisor: "<<e.what()<<'\n';return 1;}
 }

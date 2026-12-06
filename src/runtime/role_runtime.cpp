@@ -4,6 +4,7 @@
 #include "runtime/bounded_output.h"
 #include "tools/runtime_trace_runner.h"
 #include <fstream>
+#include <iostream>
 #include <mutex>
 #include "authority/authority_service.h"
 #include "authority/local_witness_client.h"
@@ -34,7 +35,11 @@ namespace rateguard::runtime {
   namespace {
     template<class T,class V> T Take(V&& v,const char* label){
       auto* p=std::get_if<T>(&v);
-      if(!p)throw std::runtime_error(label);
+      if(!p){
+        // Call sites provide fixed diagnostic labels, never parser/key text.
+        std::cerr << nlohmann::json{{"runtime_error",label}}.dump() << '\n';
+        throw std::runtime_error(label);
+      }
       return std::move(*p);
     }
     platform::MonoNanos Now(platform::IClock& clock){
@@ -641,6 +646,7 @@ namespace rateguard::runtime {
         else response=runtime.Command(command);
       }
       catch(...){
+        std::cerr << "{\"runtime_error\":\"control_command_rejected\"}\n";
         response={
           {
             "state","REJECTED"
