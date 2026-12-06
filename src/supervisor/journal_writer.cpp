@@ -180,6 +180,7 @@ bool RevalidatePaths(const IWitnessArtifactOwner& owner, int root_fd, int epoch_
                      const std::string& epoch_name, int journal_fd,
                      const std::string& journal_name,
                      const RuntimeDomainId& domain,
+                     const PolicyDigest& policy_digest,
                      const StatIdentity& root_identity,
                      const StatIdentity& epoch_identity,
                      const StatIdentity& journal_identity) noexcept {
@@ -187,7 +188,7 @@ bool RevalidatePaths(const IWitnessArtifactOwner& owner, int root_fd, int epoch_
   struct stat root_fd_stat{}, root_path_stat{}, epoch_fd_stat{}, epoch_path_stat{};
   struct stat journal_fd_stat{}, journal_path_stat{};
   if(root_fd < 0) {
-    auto duplicate=owner.DuplicateEpochFd(epoch_layout_v1::ParseEpochDirectoryName(epoch_name).value_or(EpochId{}),{});
+    auto duplicate=owner.DuplicateEpochFd(epoch_layout_v1::ParseEpochDirectoryName(epoch_name).value_or(EpochId{}),policy_digest);
     auto* current=std::get_if<int>(&duplicate);
     if(!current) return false;
     const bool ok=::fstat(epoch_fd,&epoch_fd_stat)==0 && ::fstat(*current,&epoch_path_stat)==0 &&
@@ -380,7 +381,7 @@ void WorkerLoop(std::shared_ptr<detail::JournalWriterState> state) noexcept {
           failure = Error::DurabilityUncertain;
         } else if (!RevalidatePaths(*state->owner, state->root_fd.get(), state->epoch_fd.get(),
                                     state->epoch_name, state->journal_fd.get(), state->journal_name,
-                                    state->header.binding.domain_id,
+                                    state->header.binding.domain_id, state->header.binding.policy_digest,
                                     state->root_identity, state->epoch_identity, state->journal_identity)) {
           failure = Error::OwnershipFailure;
         } else if (!ValidateJournalContents(state->journal_fd.get(), state->bytes_written,
@@ -493,7 +494,7 @@ void WorkerLoop(std::shared_ptr<detail::JournalWriterState> state) noexcept {
                 platform::MonoNanos final_now{};
                 const bool paths_ok = RevalidatePaths(*state->owner, state->root_fd.get(), state->epoch_fd.get(),
                                     state->epoch_name, state->journal_fd.get(), state->journal_name,
-                                    state->header.binding.domain_id, state->root_identity, state->epoch_identity,
+                                    state->header.binding.domain_id, state->header.binding.policy_digest, state->root_identity, state->epoch_identity,
                                     state->journal_identity);
                 if (!paths_ok) {
                   std::lock_guard lock(state->mutex);
@@ -508,7 +509,7 @@ void WorkerLoop(std::shared_ptr<detail::JournalWriterState> state) noexcept {
                     final_now.value < pending->deadline.value &&
                     RevalidatePaths(*state->owner, state->root_fd.get(), state->epoch_fd.get(),
                                     state->epoch_name, state->journal_fd.get(), state->journal_name,
-                                    state->header.binding.domain_id, state->root_identity, state->epoch_identity,
+                                    state->header.binding.domain_id, state->header.binding.policy_digest, state->root_identity, state->epoch_identity,
                                     state->journal_identity);
                 if (!final_ok || Fault(state->test_io, JournalIoPoint::AfterRecordSyncBeforeAck)) {
                   state->draining.store(true, std::memory_order_release);

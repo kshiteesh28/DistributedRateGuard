@@ -227,7 +227,15 @@ WitnessServerError WitnessServer::Start() noexcept {
        !std::holds_alternative<std::monostate>(state_->owner->ValidateOwnership()))return WitnessServerError::OwnershipFailure;
     Fd sock(::socket(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC|SOCK_NONBLOCK,0));if(sock.get()<0)return WitnessServerError::SocketFailure;
     int passcred=1;if(::setsockopt(sock.get(),SOL_SOCKET,SO_PASSCRED,&passcred,sizeof(passcred))!=0)return WitnessServerError::SocketFailure;
-    sockaddr_un address{};address.sun_family=AF_UNIX;std::memcpy(address.sun_path,state_->socket_path.c_str(),state_->socket_path.size()+1);
+    // The delegated epoch descriptor is the sole writable artifact capability.
+    // The canonical runtime-root mount is intentionally read-only in workers.
+    // Bind through that descriptor; clients still resolve the same socket inode
+    // through the canonical, read-only pathname.
+    const auto bind_path="/proc/self/fd/"+std::to_string(state_->epoch_fd.get())+"/witness.sock";
+    sockaddr_un address{};
+    if(bind_path.size()>=sizeof(address.sun_path))return WitnessServerError::InvalidConfiguration;
+    address.sun_family=AF_UNIX;
+    std::memcpy(address.sun_path,bind_path.c_str(),bind_path.size()+1);
     if(::bind(sock.get(),reinterpret_cast<sockaddr*>(&address),sizeof(address))!=0)return WitnessServerError::SocketFailure;
     state_->socket_bound=true;
     struct stat path{};if(::fstatat(state_->epoch_fd.get(),"witness.sock",&path,AT_SYMLINK_NOFOLLOW)!=0||!S_ISSOCK(path.st_mode))

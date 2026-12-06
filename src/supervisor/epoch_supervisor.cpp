@@ -124,7 +124,13 @@ LaunchStatus EpochSupervisor::StartSuccessor(const LaunchPlan&plan,const Operati
   // successor claim. Removed IDs may not be silently reintroduced.
   if(!Ok(launcher_.Reconcile(snap.epochs.size()-1)))return LaunchError::FenceUnknown;
   if(journal_.recovery_only()&&!recovered_)return LaunchError::RecoveryRequired;
-  for(const auto&e:snap.epochs)for(const auto&r:e.records)if(r.phase!=LaunchRecordPhase::Removed&&r.phase!=LaunchRecordPhase::Registered&&r.phase!=LaunchRecordPhase::CreateKnownUnsent)return LaunchError::FenceUnknown;
+  for(const auto&e:snap.epochs) {
+   for(const auto&r:e.records) {
+    if(r.phase!=LaunchRecordPhase::Removed&&r.phase!=LaunchRecordPhase::Registered&&r.phase!=LaunchRecordPhase::CreateKnownUnsent) {
+     return LaunchError::FenceUnknown;
+    }
+   }
+  }
   if(std::any_of(snap.epochs.begin(),snap.epochs.end(),[&](const auto&e){return e.metadata.epoch_id==plan.epoch.epoch_id;}))return LaunchError::InvalidPlan;
   auto claim=owner_.ClaimFencedSuccessor(plan.epoch.epoch_id);
   if(!std::holds_alternative<InitialEpochClaim>(claim))return LaunchError::OwnerLost;

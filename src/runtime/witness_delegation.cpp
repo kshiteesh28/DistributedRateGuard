@@ -129,8 +129,8 @@ namespace rateguard::runtime {
     }
     ;
   }
-  supervisor::DuplicateFdResult DelegatedWitnessOwner::DuplicateEpochFd(const supervisor::EpochId& epoch,const supervisor::PolicyDigest&) const noexcept{
-    if(epoch!=epoch_)return supervisor::RuntimeOwnerError::InvalidEpochId;
+  supervisor::DuplicateFdResult DelegatedWitnessOwner::DuplicateEpochFd(const supervisor::EpochId& epoch,const supervisor::PolicyDigest& digest) const noexcept{
+    if(!AllowsEpoch(epoch,digest))return supervisor::RuntimeOwnerError::InvalidEpochId;
     auto check=ValidateOwnership();
     if(auto* error=std::get_if<supervisor::RuntimeOwnerError>(&check))return *error;
     int fd=::fcntl(fd_,F_DUPFD_CLOEXEC,3);

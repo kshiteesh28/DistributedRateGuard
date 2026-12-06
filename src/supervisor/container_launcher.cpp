@@ -58,7 +58,10 @@ std::optional<Json> Parse(const UnixHttpResponse&r){
   if(depth>static_cast<int>(kDockerMaxJsonDepth))bad=true;
   if(ev==Json::parse_event_t::object_start)keys.emplace_back();
   if(ev==Json::parse_event_t::key&&(!keys.back().insert(v.get<std::string>()).second))bad=true;
-  if(ev==Json::parse_event_t::object_end&&!keys.empty())keys.pop_back();return !bad;
+  if(ev==Json::parse_event_t::object_end&&!keys.empty()) {
+   keys.pop_back();
+  }
+  return !bad;
  };
  try{auto j=Json::parse(r.body.begin(),r.body.end(),cb,false);if(bad||j.is_discarded()||!j.is_object())return std::nullopt;return j;}catch(...){return std::nullopt;}
 }
@@ -74,7 +77,10 @@ class NativeIdentityReader final:public ILaunchIdentityReader{
    UniqueFd fd(open(path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC));if(fd.get()<0)return LaunchError::IdentityUnavailable;
    std::string bytes;bytes.reserve(4096);char buf[4096];
    for(;;){const auto n=read(fd.get(),buf,sizeof(buf));if(n<0){if(errno==EINTR)continue;return LaunchError::IdentityUnavailable;}if(n==0)break;
-    if(bytes.size()+static_cast<std::size_t>(n)>platform::detail::kLinuxProcStatMaxBytes)return LaunchError::IdentityUnavailable;bytes.append(buf,static_cast<std::size_t>(n));}
+    if(bytes.size()+static_cast<std::size_t>(n)>platform::detail::kLinuxProcStatMaxBytes) {
+     return LaunchError::IdentityUnavailable;
+    }
+    bytes.append(buf,static_cast<std::size_t>(n));}
    auto parsed=platform::detail::ParseLinuxProcStat(bytes);if(!std::holds_alternative<platform::detail::ParsedProcStat>(parsed))return LaunchError::IdentityUnavailable;
    const auto& stat=std::get<platform::detail::ParsedProcStat>(parsed);if(stat.pid!=pid)return LaunchError::IdentityUnavailable;
    auto check=probe_->Check({pid,stat.start_ticks,c},d.at,cancel);const auto* obs=std::get_if<platform::LinuxProcessObservation>(&check);
@@ -204,8 +210,14 @@ LaunchStatus ContainerLauncher::Reconcile(std::size_t index) noexcept {
    !inv->issues.empty()||inv->issues_truncated||inv->records_omitted_count)return LaunchError::FenceUnknown;
   snapshot=journal_.Snapshot();
   for(const auto& actual:inv->records){bool found=false;
-   for(const auto& old:snapshot.epochs)for(const auto&r:old.records)if(r.phase!=LaunchRecordPhase::Removed&&!r.container_id.empty()&&
-    actual.create_name==r.create_name&&Matches(actual.binding,Binding(old,r)))found=true;
+   for(const auto& old:snapshot.epochs) {
+    for(const auto&r:old.records) {
+     if(r.phase!=LaunchRecordPhase::Removed&&!r.container_id.empty()&&
+      actual.create_name==r.create_name&&Matches(actual.binding,Binding(old,r))) {
+      found=true;
+     }
+    }
+   }
    if(!found)return LaunchError::FenceUnknown;}
   return std::monostate{};
  }catch(...){return LaunchError::FenceUnknown;}

@@ -1109,3 +1109,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 set_tests_properties(rateguard.acceptance_tools PROPERTIES
   ENVIRONMENT "RATEGUARD_HISTORY_READER=$<TARGET_FILE:rateguard_history_inspect>")
+
+add_test(NAME rateguard.runtime_deployment_tools
+  COMMAND "${Python3_EXECUTABLE}" -m unittest discover -s tests/runtime -p "test_*.py" -v)
+set_tests_properties(rateguard.runtime_deployment_tools PROPERTIES
+  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 60)

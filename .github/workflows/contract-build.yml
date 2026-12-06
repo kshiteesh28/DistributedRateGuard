@@ -69,13 +69,13 @@ jobs:
           import concurrent.futures, os, subprocess
           jobs = max(1, min(2, (os.cpu_count() or 2) // 2))
           with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-              futures = [pool.submit(subprocess.run, ["cmake", "--build", directory, "--target", "rateguard_strict_services_independent_tests", "rateguard_adapter_independent_tests", "rateguard_docker_epoch_process_controller_independent_tests", "rateguard_supervisor", "rateguard_role", "rateguard_authority_role", "rateguard_replica_role", "rateguard_adapter_role", "rateguard_witness_role", "rateguard_epoch_supervisor_lifecycle_tests", "rateguard_runtime_trace_runner_tests", "rateguard_unix_http_json_body_linux_tests", "rateguard_history_inspect", *(["rateguard_docker_epoch_gate_linux_probe", "rateguard_docker_controller_linux_probe", "trusted_wall_clock_probe", "rateguard_clock_linux_smoke"] if directory == "build" else []), "--parallel", str(jobs)], check=True)
+              futures = [pool.submit(subprocess.run, ["cmake", "--build", directory, "--target", "rateguard_strict_services_independent_tests", "rateguard_adapter_independent_tests", "rateguard_docker_epoch_process_controller_independent_tests", "rateguard_supervisor", "rateguard_role", "rateguard_authority_role", "rateguard_replica_role", "rateguard_adapter_role", "rateguard_witness_role", "rateguard_epoch_supervisor_lifecycle_tests", "rateguard_runtime_trace_runner_tests", "rateguard_unix_http_json_body_linux_tests", "rateguard_history_inspect", *(["rateguard_docker_epoch_gate_linux_probe", "rateguard_docker_controller_linux_probe", "trusted_wall_clock_probe", "rateguard_clock_linux_smoke"] if directory == "build" else []), "--parallel", str(jobs), "--", "-k", "0"], check=True)
                          for directory in ("build", "build-sanitized")]
               for future in futures:
                   future.result()
           PY
-          ctest --test-dir build --output-on-failure --no-tests=error --output-log build/strict-rpc-early.log -R '^rateguard\.(strict_services_independent|adapter_independent|docker_epoch_process_controller_independent|epoch_supervisor_lifecycle|runtime_trace_runner|unix_http_json_body_linux|acceptance_tools)$'
-          ctest --test-dir build-sanitized --output-on-failure --no-tests=error --output-log build-sanitized/strict-rpc-tests.log -R '^rateguard\.(strict_services_independent|adapter_independent|docker_epoch_process_controller_independent|epoch_supervisor_lifecycle|runtime_trace_runner|unix_http_json_body_linux|acceptance_tools)$'
+          ctest --test-dir build --output-on-failure --no-tests=error --output-log build/strict-rpc-early.log -R '^rateguard\.(strict_services_independent|adapter_independent|docker_epoch_process_controller_independent|epoch_supervisor_lifecycle|runtime_trace_runner|unix_http_json_body_linux|acceptance_tools|runtime_deployment_tools)$'
+          ctest --test-dir build-sanitized --output-on-failure --no-tests=error --output-log build-sanitized/strict-rpc-tests.log -R '^rateguard\.(strict_services_independent|adapter_independent|docker_epoch_process_controller_independent|epoch_supervisor_lifecycle|runtime_trace_runner|unix_http_json_body_linux|acceptance_tools|runtime_deployment_tools)$'
           cmake --build build-sanitized --target rateguard_journal_writer_tests rateguard_witness_state_tests rateguard_witness_independent_tests rateguard_witness_state_independent_tests rateguard_authority_engine_tests rateguard_strict_witness_independent_tests rateguard_witness_ipc_independent_tests rateguard_witness_ipc_linux_independent_tests --parallel 2
           ctest --test-dir build-sanitized --output-on-failure --no-tests=error --output-log build-sanitized/witness-tests.log -R '^rateguard\.(witness_(journal|state|independent|state_independent|ipc_independent|ipc_linux_independent)|authority_engine|strict_witness_independent)$'
 
@@ -118,7 +118,7 @@ jobs:
           import concurrent.futures, os, subprocess
           jobs = max(1, min(2, (os.cpu_count() or 2) // 2))
           with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-              futures = [pool.submit(subprocess.run, ["cmake", "--build", directory, "--parallel", str(jobs)], check=True)
+              futures = [pool.submit(subprocess.run, ["cmake", "--build", directory, "--parallel", str(jobs), "--", "-k", "0"], check=True)
                          for directory in ("build", "build-clean")]
               for future in futures:
                   future.result()

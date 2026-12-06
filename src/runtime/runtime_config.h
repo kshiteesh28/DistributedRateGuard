@@ -58,9 +58,9 @@ namespace rateguard::runtime {
       throw std::runtime_error("invalid_hex");
     }
     ;
-    for(std::size_t i=0;
-    i<N;
-    ++i)out[i]=static_cast<std::uint8_t>(digit(s[2*i])*16+digit(s[2*i+1]));
+    for(std::size_t i=0;i<N;++i) {
+      out[i]=static_cast<std::uint8_t>(digit(s[2*i])*16+digit(s[2*i+1]));
+    }
     return out;
   }
 }

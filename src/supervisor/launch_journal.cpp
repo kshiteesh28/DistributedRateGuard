@@ -69,8 +69,14 @@ struct Writer {
 };
 struct Reader {
   std::string_view s; std::size_t pos{};
-  std::uint64_t U(unsigned width=8) { if(width>s.size()-pos)throw Bad{}; std::uint64_t n=0;
-    for(unsigned i=0;i<width;++i)n=(n<<8)|static_cast<unsigned char>(s[pos++]); return n; }
+  std::uint64_t U(unsigned width=8) {
+    if(width>s.size()-pos) { throw Bad{}; }
+    std::uint64_t n=0;
+    for(unsigned i=0;i<width;++i) {
+      n=(n<<8)|static_cast<unsigned char>(s[pos++]);
+    }
+    return n;
+  }
   void A(auto& a) { for(auto& b:a)b=static_cast<std::uint8_t>(U(1)); }
   std::string S(std::size_t max) { const auto n=U(4); if(n>max||n>s.size()-pos)throw Bad{};
     std::string out(s.substr(pos,n));pos+=n; return out; }

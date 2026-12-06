@@ -7,6 +7,7 @@
 #include <unistd.h>
 #include <cstring>
 #include <stdexcept>
+#include <iostream>
 namespace rateguard::runtime {
   RuntimeParticipantReadiness::RuntimeParticipantReadiness(supervisor::RuntimeOwner& owner,platform::IClock& clock,platform::IRecordedProcessProbe& probe,std::vector<ControlEndpoint> endpoints):owner_(owner),clock_(clock),probe_(probe),endpoints_(std::move(endpoints)){
   }
@@ -187,6 +188,7 @@ namespace rateguard::runtime {
       auto* now=std::get_if<platform::MonoNanos>(&result);
       if(!now)return false;
       auto start=now->value+2000000000ULL;
+      std::cout << nlohmann::json{{"status","workload_start"},{"start_ns",start}}.dump() << '\n' << std::flush;
       for(const auto& p:candidate_->participants)if(p.role==supervisor::ParticipantRole::Adapter)Call(p,{
         {
           "command","RUN"
