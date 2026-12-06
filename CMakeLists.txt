@@ -1042,3 +1042,70 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_compile_options(rateguard_docker_epoch_gate_linux_probe PRIVATE
     -Wall -Wextra -Werror -pedantic)
 endif()
+
+# Complete release-A lifecycle and actual role processes (proposed until gates pass).
+add_library(rateguard_lifecycle
+  src/supervisor/launch_journal.cpp
+  src/supervisor/container_launcher.cpp
+  src/supervisor/epoch_supervisor.cpp)
+target_link_libraries(rateguard_lifecycle PUBLIC
+  rateguard_docker_epoch_process_controller rateguard_manifest_store
+  nlohmann_json::nlohmann_json OpenSSL::Crypto)
+target_compile_options(rateguard_lifecycle PRIVATE -Wall -Wextra -Werror -pedantic)
+add_executable(rateguard_epoch_supervisor_lifecycle_tests
+  tests/supervisor/epoch_supervisor_lifecycle_test.cpp)
+target_link_libraries(rateguard_epoch_supervisor_lifecycle_tests PRIVATE rateguard_lifecycle)
+target_compile_options(rateguard_epoch_supervisor_lifecycle_tests PRIVATE
+  -Wall -Wextra -Werror -pedantic)
+add_test(NAME rateguard.epoch_supervisor_lifecycle
+  COMMAND rateguard_epoch_supervisor_lifecycle_tests)
+set_tests_properties(rateguard.epoch_supervisor_lifecycle PROPERTIES TIMEOUT 90)
+
+add_library(rateguard_runtime
+  src/runtime/runtime_config.cpp
+  src/runtime/history_export.cpp
+  src/runtime/supervisor_witness.cpp
+  src/runtime/witness_delegation.cpp
+  src/runtime/participant_readiness.cpp
+  src/runtime/role_runtime.cpp)
+target_link_libraries(rateguard_runtime PUBLIC rateguard_lifecycle
+  rateguard_sample_adapter rateguard_witness_ipc rateguard_clock nlohmann_json::nlohmann_json)
+target_include_directories(rateguard_runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_options(rateguard_runtime PRIVATE -Wall -Wextra -Werror -pedantic)
+add_executable(rateguard_role src/runtime/role_main.cpp)
+target_link_libraries(rateguard_role PRIVATE rateguard_runtime)
+target_compile_options(rateguard_role PRIVATE -Wall -Wextra -Werror -pedantic)
+foreach(role IN ITEMS authority replica adapter witness)
+  add_executable(rateguard_${role}_role src/runtime/role_main.cpp)
+  target_link_libraries(rateguard_${role}_role PRIVATE rateguard_runtime)
+  target_compile_options(rateguard_${role}_role PRIVATE -Wall -Wextra -Werror -pedantic)
+  set_target_properties(rateguard_${role}_role PROPERTIES OUTPUT_NAME "rateguard-${role}")
+endforeach()
+add_executable(rateguard_supervisor src/runtime/supervisor_main.cpp)
+target_link_libraries(rateguard_supervisor PRIVATE rateguard_runtime)
+target_compile_options(rateguard_supervisor PRIVATE -Wall -Wextra -Werror -pedantic)
+
+add_executable(rateguard_runtime_trace_runner_tests
+  tests/evaluation/runtime_trace_runner_test.cpp)
+target_include_directories(rateguard_runtime_trace_runner_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(rateguard_runtime_trace_runner_tests PRIVATE Threads::Threads)
+target_compile_options(rateguard_runtime_trace_runner_tests PRIVATE
+  -Wall -Wextra -Werror -pedantic)
+add_test(NAME rateguard.runtime_trace_runner COMMAND rateguard_runtime_trace_runner_tests)
+set_tests_properties(rateguard.runtime_trace_runner PROPERTIES TIMEOUT 30)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_test(NAME rateguard.acceptance_tools
+  COMMAND "${Python3_EXECUTABLE}" -m unittest discover -s tests/evaluation -p "test_*.py" -v)
+set_tests_properties(rateguard.acceptance_tools PROPERTIES
+  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 60)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(rateguard_unix_http_json_body_linux_tests
+    tests/supervisor/unix_http_json_body_linux_test.cpp)
+  target_link_libraries(rateguard_unix_http_json_body_linux_tests PRIVATE rateguard_unix_http_transport)
+  target_compile_options(rateguard_unix_http_json_body_linux_tests PRIVATE -Wall -Wextra -Werror -pedantic)
+  add_test(NAME rateguard.unix_http_json_body_linux COMMAND rateguard_unix_http_json_body_linux_tests)
+  set_tests_properties(rateguard.unix_http_json_body_linux PROPERTIES TIMEOUT 30)
+endif()
+set_tests_properties(rateguard.acceptance_tools PROPERTIES
+  ENVIRONMENT "RATEGUARD_HISTORY_READER=$<TARGET_FILE:rateguard_history_inspect>")

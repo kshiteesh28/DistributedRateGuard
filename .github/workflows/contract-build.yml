@@ -6,6 +6,7 @@ name: contract-build
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "CMakeLists.txt"
       - "cmake/**"
@@ -25,7 +26,7 @@ jobs:
   contract:
     name: C++20 protobuf/gRPC contract build
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - name: Check out source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -68,17 +69,18 @@ jobs:
           import concurrent.futures, os, subprocess
           jobs = max(1, min(2, (os.cpu_count() or 2) // 2))
           with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-              futures = [pool.submit(subprocess.run, ["cmake", "--build", directory, "--target", "rateguard_strict_services_independent_tests", "rateguard_adapter_independent_tests", "rateguard_docker_epoch_process_controller_independent_tests", *(["rateguard_docker_epoch_gate_linux_probe", "rateguard_docker_controller_linux_probe", "trusted_wall_clock_probe", "rateguard_clock_linux_smoke"] if directory == "build" else []), "--parallel", str(jobs)], check=True)
+              futures = [pool.submit(subprocess.run, ["cmake", "--build", directory, "--target", "rateguard_strict_services_independent_tests", "rateguard_adapter_independent_tests", "rateguard_docker_epoch_process_controller_independent_tests", "rateguard_supervisor", "rateguard_role", "rateguard_authority_role", "rateguard_replica_role", "rateguard_adapter_role", "rateguard_witness_role", "rateguard_epoch_supervisor_lifecycle_tests", "rateguard_runtime_trace_runner_tests", "rateguard_unix_http_json_body_linux_tests", "rateguard_history_inspect", *(["rateguard_docker_epoch_gate_linux_probe", "rateguard_docker_controller_linux_probe", "trusted_wall_clock_probe", "rateguard_clock_linux_smoke"] if directory == "build" else []), "--parallel", str(jobs)], check=True)
                          for directory in ("build", "build-sanitized")]
               for future in futures:
                   future.result()
           PY
-          ctest --test-dir build --output-on-failure --no-tests=error --output-log build/strict-rpc-early.log -R '^rateguard\.(strict_services_independent|adapter_independent|docker_epoch_process_controller_independent)$'
-          ctest --test-dir build-sanitized --output-on-failure --no-tests=error --output-log build-sanitized/strict-rpc-tests.log -R '^rateguard\.(strict_services_independent|adapter_independent|docker_epoch_process_controller_independent)$'
+          ctest --test-dir build --output-on-failure --no-tests=error --output-log build/strict-rpc-early.log -R '^rateguard\.(strict_services_independent|adapter_independent|docker_epoch_process_controller_independent|epoch_supervisor_lifecycle|runtime_trace_runner|unix_http_json_body_linux|acceptance_tools)$'
+          ctest --test-dir build-sanitized --output-on-failure --no-tests=error --output-log build-sanitized/strict-rpc-tests.log -R '^rateguard\.(strict_services_independent|adapter_independent|docker_epoch_process_controller_independent|epoch_supervisor_lifecycle|runtime_trace_runner|unix_http_json_body_linux|acceptance_tools)$'
           cmake --build build-sanitized --target rateguard_journal_writer_tests rateguard_witness_state_tests rateguard_witness_independent_tests rateguard_witness_state_independent_tests rateguard_authority_engine_tests rateguard_strict_witness_independent_tests rateguard_witness_ipc_independent_tests rateguard_witness_ipc_linux_independent_tests --parallel 2
           ctest --test-dir build-sanitized --output-on-failure --no-tests=error --output-log build-sanitized/witness-tests.log -R '^rateguard\.(witness_(journal|state|independent|state_independent|ipc_independent|ipc_linux_independent)|authority_engine|strict_witness_independent)$'
 
       - name: Observe constrained Docker time capabilities (not service deployment)
+        if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
         run: |
           python3 tools/probes/docker_time_preflight.py \
             --wall-probe "$(realpath build/trusted_wall_clock_probe)" \
@@ -87,6 +89,7 @@ jobs:
           cat build/docker-time-preflight.json | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Qualify local Docker inspect and stop (component only)
+        if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
         run: |
           set +e
           python3 tools/probes/docker_controller_preflight.py --probe "$(realpath build/rateguard_docker_controller_linux_probe)" --clock-observation build/docker-time-preflight.json --output build/docker-controller-preflight.json
@@ -99,6 +102,7 @@ jobs:
           exit "$rg_control_status"
 
       - name: Qualify frozen four-process Docker epoch gate (component only)
+        if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
         run: |
           python3 tools/probes/docker_epoch_gate_preflight.py \
             --probe "$(realpath build/rateguard_docker_epoch_gate_linux_probe)" \
@@ -107,6 +111,7 @@ jobs:
           cat build/docker-epoch-gate-preflight.json | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Build two independent clean directories concurrently
+        if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
         run: |
           cmake -S . -B build-clean -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DRATEGUARD_FETCH_GRPC=OFF -DRATEGUARD_REQUIRE_PRODUCT_CONTRACTS=ON
           python3 - <<'PY'
@@ -120,9 +125,11 @@ jobs:
           PY
 
       - name: Run contract tests
+        if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
         run: ctest --test-dir build --output-on-failure
 
       - name: Reproduce contracts from a second clean build directory
+        if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
         run: |
           ctest --test-dir build-clean --output-on-failure
           python3 - <<'PY'
@@ -138,6 +145,7 @@ jobs:
           PY
 
       - name: Check bounded Docker transport and control under sanitizers
+        if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
         env:
           ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
@@ -146,6 +154,7 @@ jobs:
           ctest --test-dir build-sanitized --output-on-failure --no-tests=error --output-log build-sanitized/lane-1.log -R '^rateguard[.](http1_parser(_(allocation_)?independent)?|unix_http_transport_(linux|independent)|unix_http_fault_independent|linux_process_probe(_independent)?|docker_process_controller(_independent)?|docker_probe_fixture_parser|docker_inventory(_independent)?)$'
 
       - name: Check independent strict sequence oracle under sanitizers
+        if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
         env:
           ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
@@ -154,6 +163,7 @@ jobs:
           ctest --test-dir build-sanitized --output-on-failure --no-tests=error --output-log build-sanitized/lane-2.log -R '^rateguard[.]strict_sequence_oracle(_independent|_resource)?$'
 
       - name: Check bootstrap inventory and persistence under sanitizers
+        if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
         env:
           ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
@@ -162,6 +172,7 @@ jobs:
           ctest --test-dir build-sanitized --output-on-failure --no-tests=error --output-log build-sanitized/lane-3.log -R '^rateguard[.](bootstrap_(inventory|store|recovery_reader)(_independent)?|epoch_artifact_(layout|integration_independent))$'
 
       - name: Check durable manifest components under sanitizers
+        if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
         env:
           ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
@@ -170,6 +181,7 @@ jobs:
           ctest --test-dir build-sanitized --output-on-failure --no-tests=error --output-log build-sanitized/lane-4.log -R '^rateguard[.]manifest_(codec|store|store_independent)$'
 
       - name: Check configured runtime ownership under sanitizers
+        if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
         env:
           ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
@@ -178,6 +190,7 @@ jobs:
           ctest --test-dir build-sanitized --output-on-failure --no-tests=error --output-log build-sanitized/lane-5.log -R '^rateguard[.]runtime_owner(_independent)?$'
 
       - name: Check local supervisor lifecycle under sanitizers
+        if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
         env:
           ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
@@ -186,6 +199,7 @@ jobs:
           ctest --test-dir build-sanitized --output-on-failure --no-tests=error --output-log build-sanitized/lane-6.log -R '^rateguard[.]epoch_gate(_independent)?$'
 
       - name: Check clock and test fixtures under address/undefined sanitizers
+        if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
         env:
           ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
@@ -194,6 +208,7 @@ jobs:
           ctest --test-dir build-sanitized --output-on-failure --no-tests=error --output-log build-sanitized/lane-7.log -R '^rateguard[.]clock($|_independent$|_linux$)'
 
       - name: Check history components under sanitizers
+        if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
         env:
           ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
@@ -202,6 +217,7 @@ jobs:
           ctest --test-dir build-sanitized --output-on-failure --no-tests=error --output-log build-sanitized/lane-8.log -R '^rateguard[.](event_recorder|history_export|history_validator|history_reader|aggregate_metrics|history_file_publisher|strict_reconciliation|history_inspector)$'
 
       - name: Check security fixtures and trusted UTC under sanitizers
+        if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
         env:
           ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
@@ -210,6 +226,7 @@ jobs:
           ctest --test-dir build-sanitized --output-on-failure --no-tests=error --output-log build-sanitized/security-tests.log -R '^rateguard[.](mtls_compatibility|trusted_wall_clock|trusted_wall_clock_independent|certificate_registry|certificate_registry_profile|certificate_registry_independent|peer_authenticator|authorization|peer_authorization_rpc|client_call_guard|pinned_client_contract|pinned_client_rpc)$'
 
       - name: Observe pinned SDK TLS session qualification (production cache disabled)
+        if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
         run: |
           python3 tools/tests/pinned_client_test_runner.py \
             --binary "$(realpath build/rateguard_pinned_client_rpc_tests)" \
@@ -217,6 +234,7 @@ jobs:
             --qualify --output build/b3-session-qualification.json
 
       - name: Observe native trusted UTC source (not deployment acceptance)
+        if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
         run: |
           python3 - <<'PY'
           import json, pathlib, subprocess
@@ -232,6 +250,7 @@ jobs:
           PY
 
       - name: Capture observed build manifest
+        if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
         run: |
           python3 tools/capture_build_manifest.py \
             --source-root . \
@@ -242,13 +261,23 @@ jobs:
           cat build/build-manifest.json | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Verify exact observed toolchain against the frozen lock
+        if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
         run: python3 tools/verify_build_manifest.py --lock build-lock.json --manifest build/build-manifest.json
+
+      - name: Record draft feedback scope
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
+        run: |
+          python3 - <<'PYDRAFT'
+          import json, pathlib
+          pathlib.Path("build/draft-feedback.json").write_text(json.dumps({"status":"DRAFT_FEEDBACK_ONLY","full_release_qualification":False,"remaining":"two clean builds, native deployment, all retained sanitizer/release gates"})+"\n")
+          PYDRAFT
 
       - name: Preserve the observed build manifest
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: rg001-build-manifest-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
+            build/draft-feedback.json
             build/build-manifest.json
             build/native-trusted-time.json
             build/docker-time-preflight.json
