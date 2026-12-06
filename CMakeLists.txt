@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 17713)
-Total output lines: 1117
-
 cmake_minimum_required(VERSION 3.31.6)
 project(DistributedRateGuard VERSION 0.1.0 LANGUAGES CXX)
 
@@ -507,7 +504,102 @@ target_link_libraries(rateguard_epoch_gate_tests PRIVATE rateguard_epoch_gate)
 target_compile_options(rateguard_epoch_gate_tests PRIVATE -Wall -Wextra -Werror -pedantic)
 add_test(NAME rateguard.epoch_gate COMMAND rateguard_epoch_gate_tests)
 set_tests_properties(rateguard.epoch_gate PROPERTIES TIMEOUT 30)
-…1713 tokens truncated…gration.py"
+
+add_executable(rateguard_epoch_gate_independent_tests tests/supervisor/epoch_gate_independent_test.cpp)
+target_link_libraries(rateguard_epoch_gate_independent_tests PRIVATE rateguard_epoch_gate)
+target_compile_options(rateguard_epoch_gate_independent_tests PRIVATE -Wall -Wextra -Werror -pedantic)
+add_test(NAME rateguard.epoch_gate_independent COMMAND rateguard_epoch_gate_independent_tests)
+set_tests_properties(rateguard.epoch_gate_independent PROPERTIES TIMEOUT 30)
+
+# RG-006 bounded canonical persistence codec.
+option(RATEGUARD_SANITIZE_MANIFEST "Instrument manifest components with ASan and UBSan" OFF)
+add_library(rateguard_manifest_codec src/supervisor/manifest_codec.cpp)
+target_include_directories(rateguard_manifest_codec PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(rateguard_manifest_codec PRIVATE nlohmann_json::nlohmann_json OpenSSL::Crypto)
+target_link_libraries(rateguard_manifest_codec PUBLIC Threads::Threads)
+target_compile_options(rateguard_manifest_codec PRIVATE -Wall -Wextra -Werror -pedantic)
+if(RATEGUARD_SANITIZE_MANIFEST)
+  target_compile_options(rateguard_manifest_codec PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
+  target_link_options(rateguard_manifest_codec PUBLIC -fsanitize=address,undefined)
+endif()
+
+add_library(rateguard_manifest_store src/supervisor/manifest_store.cpp)
+target_link_libraries(rateguard_manifest_store PUBLIC rateguard_manifest_codec)
+target_compile_options(rateguard_manifest_store PRIVATE -Wall -Wextra -Werror -pedantic)
+
+add_executable(rateguard_manifest_codec_tests tests/supervisor/manifest_codec_test.cpp)
+target_link_libraries(rateguard_manifest_codec_tests PRIVATE rateguard_manifest_codec)
+target_compile_options(rateguard_manifest_codec_tests PRIVATE -Wall -Wextra -Werror -pedantic)
+add_test(NAME rateguard.manifest_codec COMMAND rateguard_manifest_codec_tests)
+set_tests_properties(rateguard.manifest_codec PROPERTIES TIMEOUT 60)
+
+add_executable(rateguard_manifest_store_tests tests/supervisor/manifest_store_test.cpp)
+target_link_libraries(rateguard_manifest_store_tests PRIVATE rateguard_manifest_store)
+target_compile_options(rateguard_manifest_store_tests PRIVATE -Wall -Wextra -Werror -pedantic)
+add_test(NAME rateguard.manifest_store COMMAND rateguard_manifest_store_tests)
+add_executable(rateguard_manifest_store_independent_tests tests/supervisor/manifest_store_independent_test.cpp)
+target_link_libraries(rateguard_manifest_store_independent_tests PRIVATE rateguard_manifest_store)
+target_compile_options(rateguard_manifest_store_independent_tests PRIVATE -Wall -Wextra -Werror -pedantic)
+add_test(NAME rateguard.manifest_store_independent COMMAND rateguard_manifest_store_independent_tests)
+set_tests_properties(rateguard.manifest_store rateguard.manifest_store_independent PROPERTIES TIMEOUT 90)
+
+# RG-006 supervisor ownership across epoch directories under the configured root.
+option(RATEGUARD_SANITIZE_RUNTIME "Instrument runtime ownership with ASan and UBSan" OFF)
+add_library(rateguard_runtime_owner src/supervisor/runtime_owner.cpp)
+target_include_directories(rateguard_runtime_owner PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(rateguard_runtime_owner PRIVATE nlohmann_json::nlohmann_json OpenSSL::Crypto)
+target_link_libraries(rateguard_runtime_owner PUBLIC Threads::Threads)
+target_compile_options(rateguard_runtime_owner PRIVATE -Wall -Wextra -Werror -pedantic)
+if(RATEGUARD_SANITIZE_RUNTIME)
+  target_compile_options(rateguard_runtime_owner PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
+  target_link_options(rateguard_runtime_owner PUBLIC -fsanitize=address,undefined)
+endif()
+
+add_executable(rateguard_runtime_owner_tests tests/supervisor/runtime_owner_test.cpp)
+target_link_libraries(rateguard_runtime_owner_tests PRIVATE rateguard_runtime_owner)
+target_compile_options(rateguard_runtime_owner_tests PRIVATE -Wall -Wextra -Werror -pedantic)
+add_test(NAME rateguard.runtime_owner COMMAND rateguard_runtime_owner_tests)
+add_executable(rateguard_runtime_owner_independent_tests tests/supervisor/runtime_owner_independent_test.cpp)
+target_link_libraries(rateguard_runtime_owner_independent_tests PRIVATE rateguard_runtime_owner)
+target_compile_options(rateguard_runtime_owner_independent_tests PRIVATE -Wall -Wextra -Werror -pedantic)
+add_test(NAME rateguard.runtime_owner_independent COMMAND rateguard_runtime_owner_independent_tests)
+set_tests_properties(rateguard.runtime_owner rateguard.runtime_owner_independent PROPERTIES TIMEOUT 90)
+
+# RG-005 component checks. Use std::thread for the last-slot contention case.
+option(RATEGUARD_SANITIZE_HISTORY "Instrument history component tests with ASan and UBSan" OFF)
+function(add_history_test target source name)
+  add_executable(${target} ${source})
+  target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_link_libraries(${target} PRIVATE Threads::Threads)
+  target_compile_options(${target} PRIVATE -Wall -Wextra -Werror -pedantic)
+  if(RATEGUARD_SANITIZE_HISTORY)
+    target_compile_options(${target} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(${target} PRIVATE -fsanitize=address,undefined)
+  endif()
+  add_test(NAME rateguard.${name} COMMAND ${target})
+endfunction()
+add_history_test(rateguard_event_recorder_tests tests/event_recorder_test.cpp event_recorder)
+add_history_test(rateguard_history_export_tests tests/history_export_test.cpp history_export)
+add_history_test(rateguard_history_validator_tests tests/history_validator_test.cpp history_validator)
+add_history_test(rateguard_history_reader_tests tests/history_reader_test.cpp history_reader)
+add_history_test(rateguard_aggregate_metrics_tests tests/aggregate_metrics_test.cpp aggregate_metrics)
+add_history_test(rateguard_history_file_publisher_tests tests/history_file_publisher_test.cpp history_file_publisher)
+add_history_test(rateguard_strict_reconciliation_tests tests/strict_reconciliation_test.cpp strict_reconciliation)
+
+# RG-005 offline structural inspection with an independently supplied plan.
+add_executable(rateguard_history_inspect tools/history/inspect_main.cpp)
+target_include_directories(rateguard_history_inspect PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(rateguard_history_inspect PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(rateguard_history_inspect PRIVATE -Wall -Wextra -Werror -pedantic)
+if(RATEGUARD_SANITIZE_HISTORY)
+  target_compile_options(rateguard_history_inspect PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+  target_link_options(rateguard_history_inspect PRIVATE -fsanitize=address,undefined)
+endif()
+
+add_test(NAME rateguard.history_inspector
+  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/history_inspector_integration.py"
     "$<TARGET_FILE:rateguard_history_inspect>")
 set_tests_properties(rateguard.history_inspector PROPERTIES TIMEOUT 60)
 
@@ -952,13 +1044,17 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 # Complete release-A lifecycle and actual role processes (proposed until gates pass).
+add_library(rateguard_launch_journal src/supervisor/launch_journal.cpp)
+target_link_libraries(rateguard_launch_journal PUBLIC
+  rateguard_runtime_owner rateguard_bootstrap_inventory OpenSSL::Crypto)
+target_compile_options(rateguard_launch_journal PRIVATE -Wall -Wextra -Werror -pedantic)
+target_link_libraries(rateguard_bootstrap_recovery_reader PUBLIC rateguard_launch_journal)
 add_library(rateguard_lifecycle
-  src/supervisor/launch_journal.cpp
   src/supervisor/container_launcher.cpp
   src/supervisor/epoch_supervisor.cpp)
 target_link_libraries(rateguard_lifecycle PUBLIC
   rateguard_docker_epoch_process_controller rateguard_manifest_store
-  rateguard_bootstrap_recovery_reader
+  rateguard_bootstrap_recovery_reader rateguard_launch_journal
   nlohmann_json::nlohmann_json OpenSSL::Crypto)
 target_compile_options(rateguard_lifecycle PRIVATE -Wall -Wextra -Werror -pedantic)
 add_executable(rateguard_epoch_supervisor_lifecycle_tests
