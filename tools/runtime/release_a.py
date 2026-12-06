@@ -27,6 +27,7 @@ sys.path.insert(0, str(TOOLS))
 from policy_v1_oracle import digest
 from probes.docker_time_preflight import run_capture, _parse_clock_sample, _drain
 from loadgen.trace import canonical, performance, service, policy_tenants, summarize
+from runtime.correctness import correctness_trace, correctness_tenants
 
 GLOBAL_BUDGET = (1 << 30) - 1
 CLOCK_KEYS = ('boot_uuid', 'namespace_device', 'namespace_inode',
@@ -152,6 +153,8 @@ def schedule(workload, replicas, attempts=20):
         return [dict(ordinal=i, arrival_ns=i * 20_000_000, tenant_id='smoke', operation_id='cost1',
                      cost_units=1, replica_index=i % replicas, measured=True,
                      deadline_duration_ns=50_000_000) for i in range(attempts)]
+    if workload == 'correctness':
+        return list(correctness_trace(replicas, attempts))
     return list(performance(replicas) if workload == 'performance' else service(replicas))
 
 
@@ -221,7 +224,7 @@ def assemble(output, runtime_parent, rows, replicas, image, clock, workload):
     trust = make_pki(inputs / 'pki', identities)
     tenants = ([dict(tenant_id='smoke', capacity_units='100', rate_units_per_second='100',
                      operations=[dict(operation_id='cost1', cost_units='1')])]
-               if workload == 'smoke' else policy_tenants(workload))
+               if workload == 'smoke' else correctness_tenants() if workload == 'correctness' else policy_tenants(workload))
     policy = make_policy(epoch, authority, trust, slots, adapter_names, tenants)
     policy_hash = digest(policy)
     write_json(inputs / 'policy.json', policy)
@@ -231,8 +234,8 @@ def assemble(output, runtime_parent, rows, replicas, image, clock, workload):
         for row in rows:
             stream.write(canonical(row))
     write_json(output / 'schedule.json', dict(schema_version=1, workload=workload, routing='uniform',
-               replicas=replicas, warmup_ns=0 if workload == 'smoke' else 30_000_000_000,
-               measurement_ns=0 if workload == 'smoke' else 60_000_000_000,
+               replicas=replicas, warmup_ns=30_000_000_000 if workload in ('performance', 'service') else 0,
+               measurement_ns=60_000_000_000 if workload in ('performance', 'service') else 0,
                automatic_retries=0, **summarize(rows)))
     counts, allocation = budgets(rows, replicas)
     runtime_root = runtime_parent / 'r'
@@ -290,7 +293,7 @@ def assemble(output, runtime_parent, rows, replicas, image, clock, workload):
     acceptance = dict(schema_version=1, mode='strict', domain_id=domain, epoch_id=epoch,
                       authority_incarnation=authority, policy_digest=policy_hash, policy=policy,
                       budget_bytes=GLOBAL_BUDGET, journal_budget_bytes=allocation['witness'],
-                      producers=producers, file_budgets=file_budgets, healthy_strict=True)
+                      producers=producers, file_budgets=file_budgets, healthy_strict=(workload == 'smoke'))
     return plan, acceptance, paths, runtime_root, trace
 
 
@@ -318,6 +321,7 @@ def cleanup_owned(plan, output):
                     remove_return_code=run_capture(docker + ['rm', '--force', container], timeout=15).get('return_code')))
                 break
     write_json(output / 'failure-cleanup.json', dict(scope='diagnostic_only', actions=actions))
+    return actions
 
 
 def collect(args):
@@ -329,7 +333,11 @@ def collect(args):
     try:
         require(sys.platform == 'linux' and os.geteuid() != 0, 'linux_nonroot_required')
         build = args.build_dir.resolve(strict=True)
-        image = json.loads(args.image_manifest.read_text())['image_id']
+        image_metadata = json.loads(args.image_manifest.read_text())
+        image = image_metadata['image_id']
+        source_commit = image_metadata['source_commit']
+        require(type(source_commit) is str and re.fullmatch('[0-9a-f]{40}', source_commit), 'image_source_revision_required')
+        image_manifest_hash = hashlib.sha256(args.image_manifest.read_bytes()).hexdigest()
         require(re.fullmatch(r'sha256:[0-9a-f]{64}', image), 'immutable_image_id_required')
         docker = ['docker', '--host', 'unix:///var/run/docker.sock']
         stage = 'docker_version'
@@ -359,7 +367,11 @@ def collect(args):
             '--observer-pidns-device', str(ns.st_dev), '--observer-pidns-inode', str(ns.st_ino),
             '--trace', str(trace), '--run-adapters', '--timeout-seconds', '100'], timeout=240)
         write_json(output / 'supervisor-result.json', result)
-        require(result.get('return_code') == 0 and not result.get('stdout_truncated'), 'supervisor_failed')
+        if result.get('return_code') != 0 or result.get('stdout_truncated'):
+            error = DriverError('supervisor_failed')
+            error.diagnostic = {key: result.get(key) for key in
+                ('return_code', 'timed_out', 'stderr', 'stdout', 'stdout_truncated', 'stderr_truncated')}
+            raise error
         messages = [json.loads(line) for line in result['stdout'].splitlines()]
         require(messages and messages[-1].get('status') == 'closed', 'supervisor_closure_missing')
         starts = [message['start_ns'] for message in messages if message.get('status') == 'workload_start']
@@ -376,7 +388,6 @@ def collect(args):
                 'closed_manifest_roster_mismatch')
         stage = 'history'
         manifest['attempts'] = expected_attempts(rows, starts[0])
-        write_json(output / 'acceptance-manifest.json', manifest)
         journal = root / ('epoch-' + plan['epoch_id']) / 'witness-journal.v1'
         shutil.copy2(journal, output / 'witness-journal.v1')
         shutil.copy2(root / ('epoch-' + plan['epoch_id']) / 'manifest-store/manifest.json', output / 'closed-manifest.json')
@@ -385,6 +396,7 @@ def collect(args):
             with open(output / 'histories' / f'adapter{slot:02d}' / 'observations.ndjson') as stream:
                 for line in stream:
                     row = json.loads(line)
+                    require(type(row.get('delivered')) is bool, 'observation_delivery_type')
                     ordinal = row['ordinal']
                     require(type(ordinal) is int and 0 <= ordinal < len(rows) and ordinal not in observed and rows[ordinal]['replica_index'] == slot,
                             'observation_inventory_mismatch')
@@ -392,6 +404,11 @@ def collect(args):
                         require(row.get('attempt_id') == manifest['attempts'][ordinal]['attempt_id'], 'attempt_id_mapping_mismatch')
                     observed[ordinal] = row
         require(len(observed) == len(rows), 'missing_scheduled_observations')
+        manifest['not_delivered_attempt_ids'] = [manifest['attempts'][ordinal]['attempt_id']
+            for ordinal in range(len(rows)) if not observed[ordinal]['delivered']]
+        if args.workload == 'smoke':
+            require(not manifest['not_delivered_attempt_ids'], 'healthy_smoke_missed_delivery')
+        write_json(output / 'acceptance-manifest.json', manifest)
         with open(output / 'observations.ndjson', 'xb') as stream:
             os.chmod(output / 'observations.ndjson', 0o600)
             for ordinal in range(len(rows)):
@@ -409,16 +426,17 @@ def collect(args):
         write_json(output / 'history-report.json', history_report)
         require(checked_history.get('return_code') == 0 and history_report.get('verdict') == 'PASS', 'independent_history_check_failed')
         benchmark_report = None
-        if args.workload != 'smoke':
+        if args.workload in ('performance', 'service'):
             stage = 'benchmark_report'
             from report.report import evaluate
             benchmark_report = evaluate(rows, observed.values(), args.workload, False)
             write_json(output / 'benchmark-report.json', benchmark_report)
         report = dict(schema_version=1, verdict='PASS' if benchmark_report is None else benchmark_report['verdict'],
-                      scope='docker_smoke' if args.workload == 'smoke' else 'single_benchmark_run', workload=args.workload,
+                      scope='docker_smoke' if args.workload == 'smoke' else 'single_correctness_run' if args.workload == 'correctness' else 'single_benchmark_run', workload=args.workload,
                       replicas=args.replicas, attempts=len(rows), history_verdict=history_report['verdict'],
                       performance_acceptance='NOT_EVALUATED' if benchmark_report is None else benchmark_report['verdict'],
-                      runtime_root=str(root), image_id=image)
+                      runtime_root=str(root), image_id=image, source_commit=source_commit,
+                      image_manifest_sha256=image_manifest_hash)
     except Exception as error:
         report = dict(schema_version=1, verdict='FAIL', stage=stage,
                       reason=str(error) if isinstance(error, DriverError) else type(error).__name__,
@@ -427,7 +445,7 @@ def collect(args):
             report['command_diagnostic'] = error.diagnostic
         if plan is not None:
             try:
-                cleanup_owned(plan, output)
+                report['cleanup'] = cleanup_owned(plan, output)
             except Exception as cleanup_error:
                 report['cleanup_error'] = type(cleanup_error).__name__
     write_json(output / 'result.json', report)
@@ -439,7 +457,7 @@ def main(argv=None):
     parser.add_argument('--build-dir', required=True, type=Path)
     parser.add_argument('--output-dir', required=True, type=Path)
     parser.add_argument('--image-manifest', required=True, type=Path)
-    parser.add_argument('--workload', choices=('smoke', 'performance', 'service'), default='smoke')
+    parser.add_argument('--workload', choices=('smoke', 'performance', 'service', 'correctness'), default='smoke')
     parser.add_argument('--replicas', type=int, choices=(1, 3, 8), default=3)
     parser.add_argument('--attempts', type=int, default=20)
     args = parser.parse_args(argv)

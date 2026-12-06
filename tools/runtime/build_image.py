@@ -68,9 +68,15 @@ def sha(path: Path) -> str:
     return digest.hexdigest()
 
 
-def build(build_dir: Path) -> dict:
+def build(build_dir: Path, source_commit: str | None = None) -> dict:
     if sys.platform != "linux":
         raise ValueError("Linux runtime image build required")
+    source_root = Path(__file__).resolve().parents[2]
+    observed_commit = run(["git", "-C", str(source_root), "rev-parse", "HEAD"]).strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", observed_commit) or (source_commit is not None and source_commit != observed_commit):
+        raise ValueError("runtime source revision mismatch")
+    if run(["git", "-C", str(source_root), "status", "--porcelain", "--untracked-files=no"]).strip():
+        raise ValueError("runtime source has tracked changes")
     build_dir = build_dir.resolve(strict=True)
     binaries = {role: build_dir / ("rateguard-" + role) for role in ROLES}
     deps: dict[str, str] = {}
@@ -118,7 +124,7 @@ def build(build_dir: Path) -> dict:
         observed = json.loads(run(["docker", "--host", "unix:///var/run/docker.sock", "image", "inspect", image_id]))
         if len(observed) != 1 or observed[0]["Id"] != image_id:
             raise ValueError("runtime image identity mismatch")
-        return {"schema_version": 1, "image_id": image_id, "files_sha256": records,
+        return {"schema_version": 1, "image_id": image_id, "source_commit": observed_commit, "files_sha256": records,
                 "network_build": "none", "scope": "packaging evidence, not runtime qualification"}
 
 
@@ -126,8 +132,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-dir", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--source-commit", help="must match the actual clean Git checkout")
     args = parser.parse_args()
-    result = build(args.build_dir)
+    result = build(args.build_dir, args.source_commit)
     args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
     print(json.dumps({"image_id": result["image_id"], "packaged_files": len(result["files_sha256"])}))
     return 0

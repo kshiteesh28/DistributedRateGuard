@@ -96,6 +96,7 @@ int main(int argc,char**argv){
   if(recover){auto r=supervisor.Recover(parsed->operation);Need(std::holds_alternative<std::monostate>(r),"recovery_blocked_unknown_or_unfenced");if(!options.contains("--successor")){std::cout<<"{\"status\":\"closed\"}\n";return 0;}}
   Configure(parsed->plan,root,options.contains("--trace")?options.at("--trace"):"",SelfStart(),pc.expected_observer_pid_namespace);
   auto launched=recover?supervisor.StartSuccessor(parsed->plan,parsed->operation):supervisor.StartInitial(std::move(*claim),parsed->plan,parsed->operation);
+  if(const auto* error=std::get_if<LaunchError>(&launched))std::cerr<<Json{{"launch_error",static_cast<unsigned>(*error)}}.dump()<<'\n';
   Need(std::holds_alternative<std::monostate>(launched),"launch_unavailable");std::cout<<"{\"status\":\"active\",\"epoch\":\""<<runtime::Hex(parsed->plan.epoch.epoch_id)<<"\"}\n"<<std::flush;
   std::signal(SIGINT,Signal);std::signal(SIGTERM,Signal);
   const auto timeout=options.contains("--timeout-seconds")?U64(options.at("--timeout-seconds")):100;Need(timeout>0&&timeout<=100,"run_timeout_bound");

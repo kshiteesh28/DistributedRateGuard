@@ -104,6 +104,17 @@ def fixture(directory, mutation=None):
     return manifest, {'all.ndjson': history_path}, journal_path
 
 
+def add_offer(manifest, events, timestamp=100):
+    """Add a scheduled attempt with no invented journal or delivery evidence."""
+    aid = (len(manifest['attempts']) + 1).to_bytes(16, 'big').hex()
+    manifest['attempts'].append({'attempt_id': aid, 'tenant_id': 'tenant',
+        'operation_id': 'op', 'deadline_ns': 50_000_100, 'replica_index': 0})
+    events[1].append({'type': 'event', 'owner': 1, 'index': 0,
+        'sequence': len(events[1]) + 1, 'status': 2, 'stage': 1, 'outcome': 0,
+        'attempt_id': aid, 'timestamp_ns': timestamp, 'cost_units': 1})
+    return aid
+
+
 class HistoryTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('RATEGUARD_HISTORY_READER'), 'qualified native reader is supplied by CMake/CI')
     def test_existing_native_reader_agrees_on_full_fixture(self):
@@ -155,6 +166,119 @@ class HistoryTests(unittest.TestCase):
             result = check.evaluate(*fixture(Path(path), unanswered))
             self.assertEqual(result['verdict'], 'UNKNOWN')
             self.assertEqual(result['counts']['committed_unanswered'], 1)
+
+    def test_known_generator_miss_preserves_offered_denominator(self):
+        def missed(m, e):
+            # A generator can observe its offer after the caller deadline.
+            m['not_delivered_attempt_ids'] = [add_offer(m, e, 50_000_100)]
+        with tempfile.TemporaryDirectory() as path:
+            result = check.evaluate(*fixture(Path(path), missed))
+            self.assertEqual(result['verdict'], 'PASS')
+            self.assertEqual(result['counts']['offered'], 4)
+            self.assertEqual(result['counts']['not_delivered'], 1)
+            self.assertEqual(result['counts'].get('unknown', 0), 0)
+            self.assertEqual(result['commits'], 3)
+
+    def test_undeclared_generator_silence_remains_unknown(self):
+        def silent(m, e):
+            m['healthy_strict'] = False
+            add_offer(m, e)
+        with tempfile.TemporaryDirectory() as path:
+            result = check.evaluate(*fixture(Path(path), silent))
+            self.assertEqual(result['verdict'], 'UNKNOWN')
+            self.assertEqual(result['counts']['offered'], 4)
+            self.assertEqual(result['counts']['not_delivered'], 0)
+            self.assertEqual(result['counts']['unknown'], 1)
+
+    def test_non_delivery_cannot_hide_runtime_effects(self):
+        for stage in range(2, 7):
+            def falsified(m, e):
+                aid = add_offer(m, e)
+                m['not_delivered_attempt_ids'] = [aid]
+                owner = (1, 2, 3, 4, 4, 5)[stage - 1]
+                e[owner].append({'type': 'event', 'owner': owner, 'index': 0,
+                    'sequence': len(e[owner]) + 1, 'status': 2, 'stage': stage,
+                    'outcome': 3, 'attempt_id': aid, 'timestamp_ns': 104,
+                    'cost_units': 1})
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as path:
+                with self.assertRaisesRegex(check.EvidenceError, 'non-delivery contradicted'):
+                    check.evaluate(*fixture(Path(path), falsified))
+        def committed(m, e):
+            m['not_delivered_attempt_ids'] = [m['attempts'][0]['attempt_id']]
+        with tempfile.TemporaryDirectory() as path:
+            with self.assertRaisesRegex(check.EvidenceError, 'non-delivery contradicted'):
+                check.evaluate(*fixture(Path(path), committed))
+
+    def test_non_delivery_inventory_must_be_unique_known_ids(self):
+        for invalid in ('duplicate', 'unknown', 'not-list'):
+            def declared(m, e):
+                aid = add_offer(m, e)
+                m['not_delivered_attempt_ids'] = {
+                    'duplicate': [aid, aid], 'unknown': ['ff' * 16],
+                    'not-list': aid}[invalid]
+            with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as path:
+                with self.assertRaises(check.EvidenceError):
+                    check.evaluate(*fixture(Path(path), declared))
+
+    def test_non_delivery_still_requires_complete_offer_and_producers(self):
+        def missed(m, e):
+            m['not_delivered_attempt_ids'] = [add_offer(m, e)]
+        for missing in ('offer', 'producer-seal'):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as path:
+                manifest, histories, journal = fixture(Path(path), missed)
+                rows = [json.loads(line) for line in histories['all.ndjson'].read_text().splitlines()]
+                if missing == 'producer-seal':
+                    next(r for r in rows if r['type'] == 'producer')['sealed'] = False
+                else:
+                    # Re-encoded complete evidence cannot omit the offer either.
+                    def no_offer(m, e):
+                        m['not_delivered_attempt_ids'] = [add_offer(m, e)]
+                        e[1].pop()
+                    manifest, histories, journal = fixture(Path(path), no_offer)
+                if missing == 'producer-seal':
+                    histories['all.ndjson'].write_text('\n'.join(json.dumps(r) for r in rows) + '\n')
+                with self.assertRaises(check.EvidenceError):
+                    check.evaluate(manifest, histories, journal)
+
+    def test_received_terminal_error_is_counted_with_capacity_oracle(self):
+        def errored(m, e):
+            m['healthy_strict'] = False
+            aid = add_offer(m, e)
+            e[4].append({'type': 'event', 'owner': 4, 'index': 0,
+                'sequence': len(e[4]) + 1, 'status': 2, 'stage': 4, 'outcome': 3,
+                'attempt_id': aid, 'timestamp_ns': 104, 'cost_units': 1})
+        with tempfile.TemporaryDirectory() as path:
+            result = check.evaluate(*fixture(Path(path), errored))
+            self.assertEqual(result['verdict'], 'PASS')
+            self.assertEqual(result['counts']['offered'], 4)
+            self.assertEqual(result['counts']['received'], 4)
+            self.assertEqual(result['counts']['terminal_errors'], 1)
+            self.assertEqual(result['counts']['not_delivered'], 0)
+            self.assertEqual(result['performance_acceptance'], 'NOT_EVALUATED')
+
+    def test_healthy_strict_default_still_rejects_service_failure(self):
+        def rejected(m, e):
+            aid = add_offer(m, e)
+            e[4].append({'type': 'event', 'owner': 4, 'index': 0,
+                'sequence': len(e[4]) + 1, 'status': 2, 'stage': 4, 'outcome': 3,
+                'attempt_id': aid, 'timestamp_ns': 104, 'cost_units': 1})
+        with tempfile.TemporaryDirectory() as path:
+            with self.assertRaisesRegex(check.EvidenceError, 'reject-all/service failure'):
+                check.evaluate(*fixture(Path(path), rejected))
+
+    def test_capacity_oracle_still_rejects_all_error_without_commits(self):
+        def all_error(m, e):
+            m['healthy_strict'] = False
+            for owner in (2, 3, 5):
+                e[owner].clear()
+            e[4] = [event for event in e[4] if event['stage'] == 4]
+            for sequence, event in enumerate(e[4], 1):
+                event['sequence'], event['outcome'] = sequence, 3
+        with tempfile.TemporaryDirectory() as path:
+            manifest, histories, journal = fixture(Path(path), all_error)
+            journal.write_bytes(journal.read_bytes()[:178])
+            with self.assertRaisesRegex(check.EvidenceError, 'no real commits: reject-all'):
+                check.evaluate(manifest, histories, journal)
 
     def test_interval_scan_matches_exhaustive_all_intervals(self):
         rng = random.Random(42)

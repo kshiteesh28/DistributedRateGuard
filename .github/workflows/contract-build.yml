@@ -84,6 +84,18 @@ jobs:
           python3 tools/runtime/build_image.py --build-dir "$(realpath build)" --output build/runtime-image.json
           python3 tools/runtime/release_a.py --build-dir "$(realpath build)" --output-dir "$GITHUB_WORKSPACE/build/runtime-smoke" --workload smoke --replicas 3 --image-manifest "$GITHUB_WORKSPACE/build/runtime-image.json"
 
+      - name: Check actual authority, witness and replica crash containment
+        run: |
+          for rg_target in authority witness replica
+          do
+            python3 tools/runtime/faults.py --build-dir "$(realpath build)" --output-dir "$GITHUB_WORKSPACE/build/fault-$rg_target" --image-manifest "$GITHUB_WORKSPACE/build/runtime-image.json" --source-revision "$GITHUB_SHA" --target "$rg_target" --replicas 3
+          done
+
+      - name: Check one million actual strict commits independently
+        if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+        run: |
+          python3 tools/runtime/correctness.py --build-dir "$(realpath build)" --output-dir "$GITHUB_WORKSPACE/build/strict-correctness" --image-manifest "$GITHUB_WORKSPACE/build/runtime-image.json" --source-commit "$GITHUB_SHA" --target-commits 1000000 --max-epochs 12 --attempts 100000
+
       - name: Observe constrained Docker time capabilities (not service deployment)
         if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
         run: |
@@ -277,6 +289,17 @@ jobs:
           pathlib.Path("build/draft-feedback.json").write_text(json.dumps({"status":"DRAFT_FEEDBACK_ONLY","full_release_qualification":False,"remaining":"two clean builds, native deployment, all retained sanitizer/release gates"})+"\n")
           PYDRAFT
 
+      - name: Print bounded deployment failure evidence
+        if: ${{ failure() }}
+        run: |
+          python3 - <<'PYFAIL'
+          import json, pathlib
+          for name in ("result.json", "supervisor-result.json", "failure-cleanup.json"):
+              path = pathlib.Path("build/runtime-smoke") / name
+              if path.is_file() and path.stat().st_size <= 32768:
+                  print(json.dumps({"artifact": str(path), "evidence": json.loads(path.read_text())}, sort_keys=True))
+          PYFAIL
+
       - name: Preserve the observed build manifest
         if: ${{ always() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -284,7 +307,30 @@ jobs:
           name: rg001-build-manifest-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             build/draft-feedback.json
+            build/CMakeCache.txt
+            build/CMakeFiles/CMakeConfigureLog.yaml
+            build/strict-correctness/campaign-plan.json
+            build/strict-correctness/campaign-result.json
+            build/strict-correctness/epoch-*/result.json
+            build/strict-correctness/epoch-*/history-report.json
+            build/strict-correctness/epoch-*/acceptance-manifest.json
+            build/strict-correctness/epoch-*/closed-manifest.json
+            build/strict-correctness/epoch-*/observations.ndjson
+            build/strict-correctness/epoch-*/frozen.jsonl
+            build/strict-correctness/epoch-*/histories/**/*.ndjson
+            build/strict-correctness/epoch-*/witness-journal.v1
             build/runtime-image.json
+            build/fault-*/fault-result.json
+            build/fault-*/supervisor-result.json
+            build/fault-*/failed-supervisor-result.json
+            build/fault-*/failure-cleanup.json
+            build/fault-*/campaign-input.json
+            build/fault-*/active-manifest.json
+            build/fault-*/closed-manifest.json
+            build/fault-*/frozen-containers.json
+            build/fault-*/injection.json
+            build/fault-*/engine-events.json
+            build/fault-*/fencing-observations.json
             build/runtime-smoke/result.json
             build/runtime-smoke/supervisor-result.json
             build/runtime-smoke/failure-cleanup.json

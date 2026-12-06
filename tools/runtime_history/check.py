@@ -291,6 +291,15 @@ def evaluate(manifest, history_paths, journal_path, reader_path=None):
     for attempt in attempts:
         require(any(fixed(attempt['attempt_id'], 16)), 'zero expected attempt id')
         require(number(attempt['deadline_ns']) > 0 and attempt['tenant_id'] in tenant_selectors and attempt['operation_id'] in tenant_selectors[attempt['tenant_id']], 'invalid expected selector/deadline')
+    # Trusted generator observations may declare known delivery misses. Silence
+    # in runtime exports never creates this classification on its own.
+    not_delivered_ids = manifest.get('not_delivered_attempt_ids', [])
+    require(type(not_delivered_ids) is list and len(not_delivered_ids) <= len(attempts), 'invalid non-delivery inventory')
+    for aid in not_delivered_ids:
+        fixed(aid, 16)
+        require(aid in manifest['_attempts'], 'unknown non-delivered attempt')
+    not_delivered = set(not_delivered_ids)
+    require(len(not_delivered) == len(not_delivered_ids), 'duplicate non-delivered attempt')
     inventory = manifest['producers']
     require(len({(p['owner'], p['index']) for p in inventory}) == len(inventory), 'duplicate global producer identity')
     require(set(history_paths) == {p['file'] for p in inventory}, "process history inventory mismatch")
@@ -355,7 +364,7 @@ def evaluate(manifest, history_paths, journal_path, reader_path=None):
             admitted[tenant].append((now - genesis, cost))
     for tenant, admissions in admitted.items():
         require(interval_bound(admissions, policy_number(tenants[tenant]['rate_units_per_second']), policy_number(tenants[tenant]['capacity_units'])), 'strict interval bound violation')
-    counts = Counter()
+    counts = Counter(not_delivered=0)
     unknown = 0
     for aid, attempt in manifest['_attempts'].items():
         row = stages[aid]
@@ -364,6 +373,12 @@ def evaluate(manifest, history_paths, journal_path, reader_path=None):
         cost = policy_number(next(o['cost_units'] for o in tenants[attempt['tenant_id']]['operations'] if o['operation_id'] == attempt['operation_id']))
         require(all(e['cost_units'] == cost for e in row.values()), "stage cost mismatch")
         require(row[1]['outcome'] == 0, "offer outcome")
+        if aid in not_delivered:
+            # All producer seals and the entire journal have already been
+            # validated. A known miss must have no admission or backend effect.
+            require(set(row) == {1} and aid not in committed, 'non-delivery contradicted by runtime evidence')
+            counts['not_delivered'] += 1
+            continue
         require(row[1]['timestamp_ns'] < attempt['deadline_ns'], 'offer after caller deadline')
         decision, response, received = row.get(2), row.get(3), row.get(4)
         if manifest.get('healthy_strict', True):
