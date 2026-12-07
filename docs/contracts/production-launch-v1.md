@@ -62,3 +62,13 @@ The JSON runtime config itself is specified by `src/runtime/runtime_config.h/.cp
 ## Recovered closure export
 
 An old manifest remains read-only during recovery and may retain its historical ACTIVE phase. [Recovery-close v1](recovery-close-v1.md) binds the independently fenced CLOSED launch-journal prefix to that actual retained manifest and tested publisher identity. Publication/reopen/anchor validation completes before recovery succeeds or a successor claim is minted. Offline recovery inspection is structural evidence; native exact-CID and complete inventory reconciliation remain mandatory.
+
+## Constrained supervisor placement (proposed qualification change)
+
+`tools/runtime/supervisor_container.py` prepares a dedicated supervisor container using the same immutable runtime image as its workers. This coordinator is outside the epoch's spender inventory: its labels use `io.rateguard.supervisor.*`, never `io.rateguard.domain`. Its actual host PID/start identity is sampled by the native supervisor itself; the Docker CLI PID is not a participant identity. The coordinator retains the existing runtime-root `owner.lock` for its entire native lifetime.
+
+The coordinator runs as the invoking nonroot numeric UID/GID with all capabilities dropped, no-new-privileges, a read-only root filesystem, host PID/network namespaces and restart disabled. Only the Docker socket's group is added. Read-only mounts contain the exact hash-pinned supervisor executable, root-owned machine ID and local Docker socket; private runtime-parent and output directories are writable at their original absolute paths. The runtime image includes resolved ELF dependencies for both workers and native tools. There is no unconfined profile or namespace-check bypass.
+
+A private host registration is durably written before Create; exact CID/image ownership is retained before Start is dispatched. Unknown Create/Start results are not automatically retried. Actual container ExitCode and nonrunning state determine native completion, rather than the attached Docker client's exit status. Wrapper cleanup concerns only its exact owned coordinator and cannot establish worker termination, epoch closure or successor permission.
+
+This placement addresses an observed Linux security boundary: a docker-default worker could inspect an equally confined peer's namespace metadata but received EACCES for the unconfined host coordinator. Startup still verifies native credentials, boot/time namespace and process identity; an unexpected security profile or inaccessible identity remains a readiness failure. Portable wrapper tests and the platform probe are preparation, not composed runtime qualification.

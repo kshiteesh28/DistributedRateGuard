@@ -19,6 +19,8 @@ import sys
 import tempfile
 
 ROLES = ("authority", "replica", "adapter", "witness")
+TOOLS = {"supervisor": "rateguard_supervisor", "recovery_inspect": "rateguard_recovery_inspect",
+         "clock": "rateguard_clock_linux_smoke", "reader": "rateguard_history_inspect"}
 IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}\Z")
 
 
@@ -68,6 +70,22 @@ def sha(path: Path) -> str:
     return digest.hexdigest()
 
 
+def resolve_elf_dependencies(executables: list[Path]) -> tuple[dict[str, str], str]:
+    deps: dict[str, str] = {}
+    loaders: set[str] = set()
+    for binary in executables:
+        if not binary.is_file() or not os.access(binary, os.X_OK):
+            raise ValueError("missing runtime executable")
+        loaders.add(interpreter(run(["readelf", "-l", str(binary)])))
+        for name, path in parse_ldd(run(["ldd", str(binary)])).items():
+            if name in deps and Path(deps[name]).resolve() != Path(path).resolve():
+                raise ValueError("runtime dependency conflict")
+            deps[name] = path
+    if len(loaders) != 1:
+        raise ValueError("inconsistent runtime ELF interpreters")
+    return deps, next(iter(loaders))
+
+
 def build(build_dir: Path, source_commit: str | None = None) -> dict:
     if sys.platform != "linux":
         raise ValueError("Linux runtime image build required")
@@ -79,27 +97,16 @@ def build(build_dir: Path, source_commit: str | None = None) -> dict:
         raise ValueError("runtime source has tracked changes")
     build_dir = build_dir.resolve(strict=True)
     binaries = {role: build_dir / ("rateguard-" + role) for role in ROLES}
-    deps: dict[str, str] = {}
-    loaders: set[str] = set()
-    for binary in binaries.values():
-        if not binary.is_file() or not os.access(binary, os.X_OK):
-            raise ValueError("missing runtime executable")
-        loaders.add(interpreter(run(["readelf", "-l", str(binary)])))
-        for name, path in parse_ldd(run(["ldd", str(binary)])).items():
-            if name in deps and Path(deps[name]).resolve() != Path(path).resolve():
-                raise ValueError("runtime dependency conflict")
-            deps[name] = path
-    if len(loaders) != 1:
-        raise ValueError("inconsistent runtime ELF interpreters")
+    tools = {name: build_dir / executable for name, executable in TOOLS.items()}
+    # Mounted native tools execute in the same image and need their DSOs too.
+    deps, loader = resolve_elf_dependencies([*binaries.values(), *tools.values()])
     with tempfile.TemporaryDirectory(prefix="rateguard-image-") as temporary:
         context = Path(temporary)
         root = context / "rootfs"
         (root / "usr/local/bin").mkdir(parents=True)
         (root / "opt/rateguard/lib").mkdir(parents=True)
         records = {}
-        for name, executable in {"supervisor":"rateguard_supervisor", "recovery_inspect":"rateguard_recovery_inspect",
-                                 "clock":"rateguard_clock_linux_smoke", "reader":"rateguard_history_inspect"}.items():
-            tool = build_dir / executable
+        for name, tool in tools.items():
             if not tool.is_file() or not os.access(tool, os.X_OK):
                 raise ValueError("missing runtime evidence tool")
             records["tool:" + name] = sha(tool)
@@ -113,7 +120,6 @@ def build(build_dir: Path, source_commit: str | None = None) -> dict:
                 raise ValueError("unsafe system dependency metadata")
             shutil.copy2(path, root / "opt/rateguard/lib" / name)
             records["library:" + name] = sha(path)
-        loader = next(iter(loaders))
         destination = root / loader.lstrip("/")
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(Path(loader).resolve(strict=True), destination)
