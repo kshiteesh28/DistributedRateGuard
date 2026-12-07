@@ -2,6 +2,7 @@
 #include "platform/file_io.h"
 #include "platform/linux_proc_stat_parser.h"
 #include <nlohmann/json.hpp>
+#include <iostream>
 #include <algorithm>
 #include <set>
 #include <cerrno>
@@ -121,19 +122,25 @@ LaunchStatus ContainerLauncher::CreateAll(std::size_t index) noexcept {
    if(!Ok(journal_.Validate()))return LaunchError::OwnerLost;
    auto reply=transport_->RoundTripJson(UnixHttpMethod::Post,"/v"+api_+"/containers/create?name="+record.create_name,body,std::get<ControllerDeadline>(deadline).at,cancel_);
    if(const auto*f=std::get_if<UnixHttpFailure>(&reply)){
+    std::cerr<<Json{{"launch_stage","create_transport"},{"reason",static_cast<unsigned>(f->reason)},{"possibly_sent",f->request_possibly_sent}}.dump()<<'\n';
     if(!f->request_possibly_sent){record.phase=LaunchRecordPhase::CreateKnownUnsent;saved=journal_.UpdateRecord(index,i,record);if(!Ok(saved))return saved;return LaunchError::CreateFailed;}
     return LaunchError::CreateUncertain;
    }
    const auto& response=std::get<UnixHttpResponse>(reply);
    // Every non201 after dispatch is reconciled, including a409 name conflict;
    // a server error cannot prove that no resource was created.
-   if(response.status!=201)return LaunchError::CreateUncertain;
+   if(response.status!=201){std::cerr<<Json{{"launch_stage","create_response"},{"status",response.status}}.dump()<<'\n';return LaunchError::CreateUncertain;}
    const auto j=Parse(response);if(!j||!j->contains("Id")||!(*j)["Id"].is_string())return LaunchError::CreateUncertain;
    record.container_id=(*j)["Id"].get<std::string>();if(!detail::CanonicalContainerId(record.container_id))return LaunchError::CreateUncertain;
    // Resolve the exact name and all labels before accepting a returned ID.
    auto resolution=controller_.ResolveCreateName(Intent(epoch,record),std::get<ControllerDeadline>(deadline),cancel_);
    auto* found=std::get_if<DockerCreateNameResolution>(&resolution);
-   if(!found||found->observation!=CreateNameObservation::IdentityMatched||!found->observed_binding||!Matches(*found->observed_binding,Binding(epoch,record)))return LaunchError::CreateUncertain;
+   if(!found||found->observation!=CreateNameObservation::IdentityMatched||!found->observed_binding||!Matches(*found->observed_binding,Binding(epoch,record))){
+    Json diagnostic{{"launch_stage","create_resolve"}};
+    if(const auto* failure=std::get_if<DockerControllerFailure>(&resolution))diagnostic["controller_error"]=static_cast<unsigned>(failure->code);
+    if(found){diagnostic["observation"]=static_cast<unsigned>(found->observation);if(found->issue)diagnostic["issue"]=static_cast<unsigned>(found->issue->code);}
+    std::cerr<<diagnostic.dump()<<'\n';return LaunchError::CreateUncertain;
+   }
    record.phase=LaunchRecordPhase::Created;saved=journal_.UpdateRecord(index,i,record);if(!Ok(saved))return saved;
    epoch.records[i]=record;
   }

@@ -305,9 +305,10 @@ def cleanup_owned(plan, output):
     for container in found.get('stdout', '').splitlines():
         if not re.fullmatch('[0-9a-f]{12,64}', container):
             continue
-        inspected = run_capture(docker + ['inspect', '--format', '{{json .Config.Labels}}', container])
+        inspected = run_capture(docker + ['inspect', '--format', '{"Id":{{json .Id}},"Name":{{json .Name}},"Config":{"Labels":{{json .Config.Labels}}}}', container])
         try:
-            labels = json.loads(inspected['stdout'])
+            selected_profile = json.loads(inspected['stdout'])
+            labels = selected_profile['Config']['Labels']
         except (ValueError, KeyError):
             continue
         for entry in plan['containers']:
@@ -317,7 +318,7 @@ def cleanup_owned(plan, output):
                 incarnation=entry['incarnation']).items()}
             if all(labels.get(key) == value for key, value in expected.items()):
                 logs = run_capture(docker + ['logs', '--tail', '20', container], timeout=10)
-                actions.append(dict(participant=entry['participant_id'], logs=logs.get('stderr', '')[-2048:],
+                actions.append(dict(participant=entry['participant_id'], selected_profile=selected_profile, logs=logs.get('stderr', '')[-2048:],
                     remove_return_code=run_capture(docker + ['rm', '--force', container], timeout=15).get('return_code')))
                 break
     write_json(output / 'failure-cleanup.json', dict(scope='diagnostic_only', actions=actions))
