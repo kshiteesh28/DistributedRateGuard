@@ -279,6 +279,7 @@ def collect(args):
             need(re.fullmatch('[0-9a-f]{64}', cid), 'created_container_id_invalid')
             targets[-1] = (role, cid)
             observed = inspect(cid)
+            report[role + '_created_observation'] = observed
             need(owns(observed, image, run_id, role) and constrained(observed, before['uid'], before['gid']), 'created_container_profile_or_ownership')
             if role == 'peer':
                 checked(DOCKER + ['start', cid])
