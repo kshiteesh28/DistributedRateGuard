@@ -21,7 +21,8 @@ class EpochSupervisor final {
  public:
   // Retain owner and all dependencies for this object's complete lifetime.
   EpochSupervisor(RuntimeOwner&, LaunchJournal&, ContainerLauncher&,
-                  platform::IClock&, IParticipantReadiness&, const std::atomic_bool&);
+                  platform::IClock&, IParticipantReadiness&, const std::atomic_bool&,
+                  HostBootAnchor* host_anchor = nullptr);
   // Initial claim is obtained before launch journal creation, because the fresh
   // owner refuses claims once any other root artifact exists. A recovery owner
   // must use Recover before StartSuccessor; neither adopts old serving state.
@@ -33,13 +34,15 @@ class EpochSupervisor final {
   std::shared_ptr<EpochGate> gate() const noexcept;
  private:
   LaunchStatus Start(InitialEpochClaim, const LaunchPlan&, const OperationId&) noexcept;
-  LaunchStatus DrainLocked(const OperationId&) noexcept;
+  LaunchStatus ValidateHostAnchor(const platform::ClockIdentity* expected = nullptr) noexcept;
+  LaunchStatus DrainLocked(const OperationId&, const VerifiedHostBootTransition* = nullptr) noexcept;
   RuntimeOwner& owner_;
   LaunchJournal& journal_;
   ContainerLauncher& launcher_;
   platform::IClock& clock_;
   IParticipantReadiness& readiness_;
   const std::atomic_bool& cancel_;
+  HostBootAnchor* const host_anchor_;
   mutable std::mutex mutex_;
   std::unique_ptr<BootstrapStore> bootstrap_;
   std::unique_ptr<DockerEpochBinding> binding_;

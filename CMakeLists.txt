@@ -1043,6 +1043,19 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     -Wall -Wextra -Werror -pedantic)
 endif()
 
+# Durable operational host binding; never authorizes migration or cloning.
+add_library(rateguard_host_boot_anchor src/supervisor/host_boot_anchor.cpp)
+target_link_libraries(rateguard_host_boot_anchor PUBLIC
+  rateguard_runtime_owner rateguard_bootstrap_inventory rateguard_unix_http_transport
+  rateguard_clock nlohmann_json::nlohmann_json OpenSSL::Crypto)
+target_compile_options(rateguard_host_boot_anchor PRIVATE -Wall -Wextra -Werror -pedantic)
+target_link_libraries(rateguard_bootstrap_recovery_reader PUBLIC rateguard_host_boot_anchor)
+add_executable(rateguard_host_boot_anchor_tests tests/supervisor/host_boot_anchor_test.cpp)
+target_link_libraries(rateguard_host_boot_anchor_tests PRIVATE rateguard_host_boot_anchor)
+target_compile_options(rateguard_host_boot_anchor_tests PRIVATE -Wall -Wextra -Werror -pedantic)
+add_test(NAME rateguard.host_boot_anchor COMMAND rateguard_host_boot_anchor_tests)
+set_tests_properties(rateguard.host_boot_anchor PROPERTIES TIMEOUT 60)
+
 # Complete release-A lifecycle and actual role processes (proposed until gates pass).
 add_library(rateguard_launch_journal src/supervisor/launch_journal.cpp)
 target_link_libraries(rateguard_launch_journal PUBLIC
@@ -1054,7 +1067,7 @@ add_library(rateguard_lifecycle
   src/supervisor/epoch_supervisor.cpp)
 target_link_libraries(rateguard_lifecycle PUBLIC
   rateguard_docker_epoch_process_controller rateguard_manifest_store
-  rateguard_bootstrap_recovery_reader rateguard_launch_journal
+  rateguard_bootstrap_recovery_reader rateguard_launch_journal rateguard_host_boot_anchor
   nlohmann_json::nlohmann_json OpenSSL::Crypto)
 target_compile_options(rateguard_lifecycle PRIVATE -Wall -Wextra -Werror -pedantic)
 add_executable(rateguard_epoch_supervisor_lifecycle_tests

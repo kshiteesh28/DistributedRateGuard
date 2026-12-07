@@ -21,10 +21,11 @@ DockerCreateIntentIdentity Intent(const LaunchEpoch&e,const LaunchRecord&r){
   r.spec.participant.role,r.spec.participant.slot_id,r.spec.participant.participant_id,r.spec.participant.incarnation,
   r.spec.create_operation_id,r.create_name};
 }
-bool ExitEvidence(const DockerContainerObservation& o,const LaunchRecord& r) {
+bool ExitEvidence(const DockerContainerObservation& o,const LaunchRecord& r,
+ const VerifiedHostBootTransition* reboot) {
  if(o.disposition!=DockerObservationDisposition::MatchedExited||o.reason!=DockerObservationReason::None||o.exact_container_id!=r.container_id||!o.labels_match||
     !o.restart_policy_disabled||o.state!=DockerContainerState::Exited||o.running||o.restarting||o.engine_pid!=0)return false;
- if(!r.observed)return o.exit_evidence_scope==DockerExitEvidenceScope::RuntimeOnlyPendingTarget;
+ if(reboot||!r.observed)return o.exit_evidence_scope==DockerExitEvidenceScope::RuntimeOnlyPendingTarget;
  if(o.exit_evidence_scope!=DockerExitEvidenceScope::RuntimeAndRecordedProcessAbsent||!o.process_evidence)return false;
  const auto& p=*o.process_evidence;
  return p.disposition==platform::LinuxProcessDisposition::RecordedProcessAbsent&&p.reason==platform::LinuxProcessReason::None&&
@@ -236,7 +237,29 @@ LaunchStatus ContainerLauncher::Remove(std::size_t index,std::size_t ri) noexcep
  }catch(...){return LaunchError::FenceUnknown;}
 }
 LaunchStatus ContainerLauncher::Fence(std::size_t index,const OperationId& op) noexcept {
- JoinStarts();auto reconciled=Reconcile(index);if(!Ok(reconciled))return reconciled;
+ return FenceImpl(index,op,nullptr);
+}
+LaunchStatus ContainerLauncher::FenceAfterVerifiedBootTransition(std::size_t index,
+ const OperationId& op,const VerifiedHostBootTransition& reboot) noexcept {
+ return FenceImpl(index,op,&reboot);
+}
+LaunchStatus ContainerLauncher::FenceImpl(std::size_t index,const OperationId& op,
+ const VerifiedHostBootTransition* reboot) noexcept {
+ JoinStarts();
+ try{
+  const auto snapshot=journal_.Snapshot();const auto& epoch=snapshot.epochs.at(index);
+  const auto current=clock_.Provenance();
+  if(cancel_.load()||detail::AllZero(op)||!clock_.Healthy()||!std::holds_alternative<platform::ClockIdentity>(current))return LaunchError::FenceUnknown;
+  const auto& identity=std::get<platform::ClockIdentity>(current);
+  if(reboot){
+   if(!journal_.recovery_only())return LaunchError::RecoveryRequired;
+   if(reboot->domain_id()!=snapshot.domain||reboot->domain_id()!=epoch.metadata.domain_id||reboot->old_epoch_id()!=epoch.metadata.epoch_id||
+      reboot->old_clock()!=epoch.metadata.expected_clock_identity||reboot->new_clock()!=identity||
+      reboot->old_clock().boot_uuid==reboot->new_clock().boot_uuid||detail::AllZero(reboot->anchor_hash()))return LaunchError::FenceUnknown;
+   for(const auto& r:epoch.records)if(r.observed&&r.observed->clock_identity!=reboot->old_clock())return LaunchError::FenceUnknown;
+  }else if(identity!=epoch.metadata.expected_clock_identity)return LaunchError::FenceUnknown;
+ }catch(...){return LaunchError::FenceUnknown;}
+ auto reconciled=Reconcile(index);if(!Ok(reconciled))return reconciled;
  try{
   std::lock_guard lock(starts_);auto s=journal_.Snapshot();auto e=s.epochs.at(index);
   for(unsigned group=0;group<2;++group){
@@ -246,7 +269,7 @@ LaunchStatus ContainerLauncher::Fence(std::size_t index,const OperationId& op) n
     if(ingress!=(group==0)||r.phase==LaunchRecordPhase::Removed||r.phase==LaunchRecordPhase::Registered||r.phase==LaunchRecordPhase::CreateKnownUnsent)continue;
     auto d=MakeDefaultInspectDeadline(clock_);if(!std::holds_alternative<ControllerDeadline>(d))return LaunchError::FenceUnknown;
     RecoveryContainerTarget target=PendingContainerTarget{Binding(e,r)};
-    if(!r.observed&&(r.phase==LaunchRecordPhase::StartDispatched||r.phase==LaunchRecordPhase::StartReturned)){
+    if(!reboot&&!r.observed&&(r.phase==LaunchRecordPhase::StartDispatched||r.phase==LaunchRecordPhase::StartReturned)){
      // Discover a live pending identity for stronger native exit evidence. A
      // terminal pending container remains nonserving and can only provide the
      // controller's explicit runtime-only exit scope.
@@ -254,17 +277,20 @@ LaunchStatus ContainerLauncher::Fence(std::size_t index,const OperationId& op) n
      if(!Ok(discovered))return LaunchError::FenceUnknown;
      r=journal_.Snapshot().epochs.at(index).records.at(i);
     }
-    if(r.observed)target=ObservedContainerTarget{Binding(e,r),r.observed->pid,r.observed->pid_start_ticks,r.observed->clock_identity};
+    // A boot token ends the exact historical processes but does not remove a
+    // container's Start capability. Keep its old recorded identity immutable;
+    // the pending target obtains only exact terminal runtime evidence here.
+    if(r.observed&&!reboot)target=ObservedContainerTarget{Binding(e,r),r.observed->pid,r.observed->pid_start_ticks,r.observed->clock_identity};
     auto before=controller_.Inspect(target,std::get<ControllerDeadline>(d),cancel_);auto* pre=std::get_if<DockerContainerObservation>(&before);
     const bool never_started=r.phase==LaunchRecordPhase::Created;
-    bool exited=pre&&ExitEvidence(*pre,r);
+    bool exited=pre&&ExitEvidence(*pre,r,reboot);
     const bool stopped_created=never_started&&pre&&pre->exact_container_id==r.container_id&&pre->labels_match&&pre->restart_policy_disabled&&
       pre->state==DockerContainerState::Created&&!pre->running&&!pre->restarting&&pre->engine_pid==0;
     if(!exited&&!stopped_created){auto stop_d=MakeDefaultStopDeadline(clock_);if(!std::holds_alternative<ControllerDeadline>(stop_d))return LaunchError::FenceUnknown;
      (void)controller_.RequestStop(target,op,std::get<ControllerDeadline>(stop_d),cancel_);
      d=MakeDefaultInspectDeadline(clock_);if(!std::holds_alternative<ControllerDeadline>(d))return LaunchError::FenceUnknown;
      auto after=controller_.Inspect(target,std::get<ControllerDeadline>(d),cancel_);pre=std::get_if<DockerContainerObservation>(&after);
-     exited=pre&&ExitEvidence(*pre,r);
+     exited=pre&&ExitEvidence(*pre,r,reboot);
     }
     if(!exited&&!stopped_created)return LaunchError::FenceUnknown;
     fenced.push_back(i);

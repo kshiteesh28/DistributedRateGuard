@@ -7,12 +7,26 @@
 #include <condition_variable>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <iostream>
 #include <map>
 #include <mutex>
 #include <stdexcept>
+#include <type_traits>
 #include <unistd.h>
+
+namespace rateguard::supervisor::detail {
+// Internal friend seam supplies native observations, never a constructible
+// proof or a runtime switch that treats a boot mismatch as verified.
+struct HostBootAnchorTestAccess {
+ static HostBootAnchor::OpenResult Open(RuntimeOwner& owner,platform::IClock& clock,
+  IUnixHttpTransport& transport,platform::MonoNanos deadline,const std::atomic_bool& cancel,
+  bool create,IHostBootObservation& observation) noexcept {
+  return HostBootAnchor::Open(owner,clock,transport,deadline,cancel,create,observation);
+ }
+};
+}
 
 using namespace rateguard;
 using namespace rateguard::supervisor;
@@ -27,12 +41,27 @@ struct Clock final:platform::IClock {
  platform::ClockResult<platform::ClockIdentity> Provenance()override{return id;}
  bool Healthy()const override{return true;}
 };
+static_assert(!std::is_default_constructible_v<VerifiedHostBootTransition>);
+static_assert(!std::is_constructible_v<VerifiedHostBootTransition,platform::ClockIdentity,
+ platform::ClockIdentity,RuntimeDomainId,EpochId,std::array<std::uint8_t,32>>);
+struct HostObservation final:detail::IHostBootObservation {
+ std::string machine=std::string(32,'1'),daemon=std::string(64,'2');
+ std::variant<detail::HostBootObservation,HostBootAnchorError> Observe(platform::IClock& clock,
+  IUnixHttpTransport&,platform::MonoNanos,const std::atomic_bool&) noexcept override {
+  auto id=clock.Provenance();
+  if(!std::holds_alternative<platform::ClockIdentity>(id))return HostBootAnchorError::ObservationUnavailable;
+  return detail::HostBootObservation{machine,daemon,std::get<platform::ClockIdentity>(id)};
+ }
+};
 struct Item {DockerTargetBinding binding;std::string name;bool running{},exited{},removed{};std::uint64_t pid{};};
 struct World {
  std::map<std::string,Item> items;
  LaunchJournal* journal{};std::string root;
  unsigned creates{},starts{},deletes{};
  bool unknown_create{},unknown_start{},unknown_stop{},unknown_delete{},bad_identity{};
+ bool bad_terminal{},bad_delete_confirmation{};unsigned identity_reads{};Clock* clock{};
+ std::vector<ParticipantRole> removals;
+ std::function<void()> after_delete;
  bool gate_start{},start_entered{},release_start{};std::mutex mutex;std::condition_variable cv;
 };
 DockerTargetBinding Target(const RecoveryContainerTarget&t){return std::visit([](const auto&v){return v.binding;},t);}
@@ -46,11 +75,13 @@ struct Recovery final:IRecoveryProcessController {
   if(w.unknown_stop&&i.running){o.disposition=DockerObservationDisposition::Unknown;return o;}
   o.disposition=i.running?DockerObservationDisposition::MatchedRunning:i.exited?DockerObservationDisposition::MatchedExited:DockerObservationDisposition::Unknown;
   if(const auto* observed=std::get_if<ObservedContainerTarget>(&t)){
+   if(w.clock&&observed->clock_identity!=w.clock->id){o.disposition=DockerObservationDisposition::Unknown;o.reason=DockerObservationReason::HostBootMismatch;return o;}
    platform::LinuxProcessObservation p;p.reason=platform::LinuxProcessReason::None;p.observer_pid_namespace=platform::LinuxPidNamespaceIdentity{1,2};
    if(i.running){p.disposition=platform::LinuxProcessDisposition::LiveIdentityMatched;p.observed_pid_start_ticks=observed->pid_start_ticks;p.observed_state='S';p.observed_clock_identity=observed->clock_identity;}
    else {p.disposition=platform::LinuxProcessDisposition::RecordedProcessAbsent;o.exit_evidence_scope=DockerExitEvidenceScope::RuntimeAndRecordedProcessAbsent;}
    o.process_evidence=p;
   }else if(i.exited)o.exit_evidence_scope=DockerExitEvidenceScope::RuntimeOnlyPendingTarget;
+  if(w.bad_terminal&&!i.running)o.restart_policy_disabled=false;
   return o;
  }
  DockerStopResult RequestStop(const RecoveryContainerTarget&t,const OperationId&op,ControllerDeadline,const std::atomic_bool&)noexcept override {
@@ -71,6 +102,7 @@ struct Recovery final:IRecoveryProcessController {
 struct Identity final:ILaunchIdentityReader {
  World&w;explicit Identity(World&v):w(v){}
  std::variant<ObservedBootstrapIdentity,LaunchError> Read(const PlannedParticipant&p,std::uint64_t pid,const platform::ClockIdentity&c,ControllerDeadline,const std::atomic_bool&)noexcept override {
+  ++w.identity_reads;
   if(w.bad_identity)return LaunchError::IdentityUnavailable;
   return ObservedBootstrapIdentity{p,pid,pid+1000,c};
  }
@@ -108,8 +140,8 @@ struct Transport final:IUnixHttpTransport {
      if(w.unknown_start){w.unknown_start=false;return UnixHttpFailure{UnixHttpFailureReason::SocketFailure,true};}
      return Response(204);
     }
-    if(method==UnixHttpMethod::Delete){++w.deletes;if(w.unknown_delete)return UnixHttpFailure{UnixHttpFailureReason::SocketFailure,true};Check(!item.running,"never remove running process");item.removed=true;return Response(204);}
-    if(item.removed)return Response(404);
+    if(method==UnixHttpMethod::Delete){++w.deletes;if(w.unknown_delete)return UnixHttpFailure{UnixHttpFailureReason::SocketFailure,true};Check(!item.running,"never remove running process");item.removed=true;w.removals.push_back(item.binding.role);if(w.after_delete)w.after_delete();return Response(204);}
+    if(item.removed)return Response(w.bad_delete_confirmation?200:404);
     return Response(200,{{"State",{{"Pid",item.running?item.pid:0}}}});
    }
    return Response(404);
@@ -131,21 +163,29 @@ struct Readiness final:IParticipantReadiness {
 struct Fixture {
  std::string parent,root;Clock clock;World world;Recovery recovery{world};Readiness readiness;std::atomic_bool cancel{};
  std::unique_ptr<RuntimeOwner> owner;std::optional<InitialEpochClaim> claim;std::unique_ptr<LaunchJournal> journal;
+ HostObservation host_observation;std::unique_ptr<IUnixHttpTransport> anchor_transport;
+ std::unique_ptr<HostBootAnchor> anchor;
  std::unique_ptr<ContainerLauncher> launcher;std::unique_ptr<EpochSupervisor> supervisor;LaunchPlan plan;
  Fixture(){char p[]="/tmp/rg-lifecycle-test-XXXXXX";auto* name=mkdtemp(p);Check(name,"mkdtemp");parent=name;root=parent+"/runtime";
   owner=std::move(std::get<std::unique_ptr<RuntimeOwner>>(RuntimeOwner::CreateNew(root,Bytes<16>(1))));
   claim.emplace(std::move(std::get<InitialEpochClaim>(owner->ClaimInitialEpoch(Bytes<16>(2)))));
-  journal=std::move(std::get<std::unique_ptr<LaunchJournal>>(LaunchJournal::CreateNew(*owner)));world.journal=journal.get();world.root=root;
+  journal=std::move(std::get<std::unique_ptr<LaunchJournal>>(LaunchJournal::CreateNew(*owner)));world.journal=journal.get();world.root=root;world.clock=&clock;
   plan.epoch.domain_id=Bytes<16>(1);plan.epoch.epoch_id=Bytes<16>(2);plan.epoch.authority_incarnation=Bytes<16>(3);plan.epoch.policy_digest=Bytes<32>(4);plan.epoch.expected_clock_identity=clock.id;
   const ParticipantRole roles[]={ParticipantRole::Authority,ParticipantRole::Replica,ParticipantRole::Adapter,ParticipantRole::Witness};
   const char* names[]={"authority","replica","adapter","witness"};
   for(unsigned i=0;i<4;++i){ContainerLaunchSpec s;s.participant={roles[i],0,names[i],Bytes<16>(i==0?3:i+10),{}};s.create_operation_id=Bytes<16>(i+30);s.image="rateguard/test@sha256:"+std::string(64,'a');s.control_directory=parent+"/control";s.history_directory=parent+"/history";plan.containers.push_back(s);}
   Assemble();
  }
- void Assemble(){launcher=std::make_unique<ContainerLauncher>(*journal,"1.57",clock,std::make_unique<Transport>(world),std::make_unique<Identity>(world),recovery,cancel);supervisor=std::make_unique<EpochSupervisor>(*owner,*journal,*launcher,clock,readiness,cancel);}
- void Reopen(){supervisor.reset();launcher.reset();journal.reset();claim.reset();owner.reset();owner=std::move(std::get<std::unique_ptr<RuntimeOwner>>(RuntimeOwner::OpenExisting(root,Bytes<16>(1))));journal=std::move(std::get<std::unique_ptr<LaunchJournal>>(LaunchJournal::OpenExisting(*owner)));world.journal=journal.get();Assemble();}
+ void Assemble(){launcher=std::make_unique<ContainerLauncher>(*journal,"1.57",clock,std::make_unique<Transport>(world),std::make_unique<Identity>(world),recovery,cancel);supervisor=std::make_unique<EpochSupervisor>(*owner,*journal,*launcher,clock,readiness,cancel,anchor.get());}
+ void OpenAnchor(bool create){anchor_transport=std::make_unique<Transport>(world);
+  auto opened=detail::HostBootAnchorTestAccess::Open(*owner,clock,*anchor_transport,{1'000'000},cancel,create,host_observation);
+  Check(std::holds_alternative<std::unique_ptr<HostBootAnchor>>(opened),"qualified fixture anchor");anchor=std::move(std::get<std::unique_ptr<HostBootAnchor>>(opened));}
+ void CreateAnchor(){OpenAnchor(true);supervisor.reset();launcher.reset();Assemble();}
+ void Reopen(){const bool anchored=static_cast<bool>(anchor);supervisor.reset();launcher.reset();anchor.reset();anchor_transport.reset();journal.reset();claim.reset();owner.reset();owner=std::move(std::get<std::unique_ptr<RuntimeOwner>>(RuntimeOwner::OpenExisting(root,Bytes<16>(1))));journal=std::move(std::get<std::unique_ptr<LaunchJournal>>(LaunchJournal::OpenExisting(*owner)));world.journal=journal.get();if(anchored)OpenAnchor(false);Assemble();}
+ void Reboot(){clock.id.boot_uuid=Bytes<16>(8);for(auto&[id,item]:world.items){(void)id;item.running=false;item.exited=true;}}
+ BootstrapInventory Historical(){auto dirname=std::get<std::string>(epoch_layout_v1::FormatEpochDirectoryName(plan.epoch.epoch_id));std::ifstream file(root+"/"+dirname+"/intent.json");const std::string bytes((std::istreambuf_iterator<char>(file)),{});return std::get<BootstrapInventory>(DecodeBootstrapInventoryV1(bytes));}
  LaunchStatus Start(){return supervisor->StartInitial(std::move(*claim),plan,Bytes<16>(60));}
- ~Fixture(){supervisor.reset();launcher.reset();journal.reset();claim.reset();owner.reset();std::filesystem::remove_all(parent);}
+ ~Fixture(){supervisor.reset();launcher.reset();anchor.reset();anchor_transport.reset();journal.reset();claim.reset();owner.reset();std::filesystem::remove_all(parent);}
 };
 void ActivationAndSuccessor(){Fixture f;Check(Ok(f.Start()),"production coordinator starts");Check(f.readiness.enabled&&f.supervisor->active(),"adapter enabled");
  Check(Ok(f.supervisor->Drain(Bytes<16>(61))),"complete positive fence");Check(f.world.deletes==4,"every CID removed after exact exits");
@@ -169,5 +209,48 @@ void JoinStart(){Fixture f;f.world.gate_start=true;auto start=std::async(std::la
  {std::lock_guard lock(f.world.mutex);f.world.release_start=true;}f.world.cv.notify_all();Check(Ok(start.get()),"joined Start completes");Check(Ok(drain.get()),"fence after join");}
 void ReadinessFailure(){Fixture f;f.readiness.fail_ready=true;Check(!Ok(f.Start()),"failed security readiness unavailable");Check(!f.readiness.enabled,"no adapter activation before readiness");Check(f.journal->Snapshot().epochs.back().phase==LaunchEpochPhase::Closed,"failed activation positively drains");}
 void CodecStrictness(){Fixture f;const auto bytes=std::get<std::string>(EncodeLaunchJournalV1(f.journal->Snapshot()));auto corrupt=bytes;corrupt.back()^=1;Check(std::holds_alternative<LaunchError>(DecodeLaunchJournalV1(corrupt)),"checksum corruption rejected");corrupt=bytes+"x";Check(std::holds_alternative<LaunchError>(DecodeLaunchJournalV1(corrupt)),"trailing encoding rejected");}
+void RebootWithoutAnchor(){Fixture f;Check(Ok(f.Start()),"start before unanchored reboot");f.Reboot();f.Reopen();
+ Check(!Ok(f.launcher->Fence(0,Bytes<16>(90))),"ordinary fencing cannot use another boot");
+ Check(!Ok(f.supervisor->Recover(Bytes<16>(91))),"new boot without preexisting host anchor remains unknown");
+ Check(f.world.deletes==0,"unverified boot mismatch cannot remove resources");
+ Check(!Ok(f.supervisor->StartSuccessor(f.plan,Bytes<16>(92))),"unverified reboot cannot reset allowance");}
+void SameBootClockMismatch(){Fixture f;Check(Ok(f.Start()),"start before namespace mismatch");f.clock.id.namespace_inode+=1;f.Reopen();
+ Check(!Ok(f.supervisor->Recover(Bytes<16>(92))),"same boot with another clock namespace is not reboot evidence");
+ Check(!Ok(f.launcher->Fence(0,Bytes<16>(92)))&&f.world.deletes==0,"mismatched old clock never bypasses ordinary process proof");}
+void VerifiedReboot(){Fixture f;f.CreateAnchor();Check(Ok(f.Start()),"start with preexisting anchor");const auto old=f.Historical();f.Reboot();f.Reopen();
+ Check(Ok(f.supervisor->Recover(Bytes<16>(93))),"verified same-host reboot fences exact old CIDs");
+ Check(f.journal->Snapshot().epochs.back().phase==LaunchEpochPhase::Closed&&f.world.deletes==4,"reboot requires durable removal of all CIDs");
+ Check(EncodeBootstrapInventoryV1(f.Historical())==EncodeBootstrapInventoryV1(old),"reboot never fabricates new old-epoch process identities");
+ Check(f.world.removals.size()==4&&(f.world.removals[0]==ParticipantRole::Replica||f.world.removals[0]==ParticipantRole::Adapter)&&
+  (f.world.removals[1]==ParticipantRole::Replica||f.world.removals[1]==ParticipantRole::Adapter),"ingress and replicas removed before authority or witness");
+ f.plan.epoch.epoch_id=Bytes<16>(94);f.plan.epoch.authority_incarnation=Bytes<16>(95);f.plan.containers[0].participant.incarnation=Bytes<16>(95);f.plan.epoch.expected_clock_identity=f.clock.id;
+ Check(Ok(f.supervisor->StartSuccessor(f.plan,Bytes<16>(96))),"only distinct qualified new epoch starts after reboot fence");}
+void VerifiedRebootPendingStart(){Fixture f;f.CreateAnchor();f.world.unknown_start=true;f.world.bad_identity=true;Check(!Ok(f.Start()),"pending old Start retained");
+ const auto reads=f.world.identity_reads;const auto starts=f.world.starts;f.Reboot();f.Reopen();
+ Check(Ok(f.supervisor->Recover(Bytes<16>(97))),"verified old boot fences pending Start without invented PID");
+ Check(f.world.identity_reads==reads&&f.world.starts==starts,"reboot recovery neither discovers old identity nor restarts participants");
+ Check(f.world.deletes==4,"pending-start resources all positively removed");}
+void RebootUnknownEvidence(){for(unsigned failure=0;failure<6;++failure){Fixture f;f.CreateAnchor();Check(Ok(f.Start()),"start for failed reboot fencing");f.Reboot();f.Reopen();
+ if(failure==0)f.world.unknown_delete=true;
+ if(failure==1)f.world.bad_terminal=true;
+ if(failure==2)f.world.items.begin()->second.removed=true;
+ if(failure==3)f.host_observation.machine=std::string(32,'3');
+ if(failure==4)f.world.bad_delete_confirmation=true;
+ if(failure==5)f.world.after_delete=[&]{f.host_observation.machine=std::string(32,'3');};
+ Check(!Ok(f.supervisor->Recover(Bytes<16>(98))),"uncertain deletion, runtime state, initial404, host identity or absent404 blocks reboot closure");
+ Check(f.journal->Snapshot().epochs.back().phase!=LaunchEpochPhase::Closed,"unknown reboot evidence is never CLOSED");}}
+void RebootProofBinding(){Fixture f;f.CreateAnchor();Check(Ok(f.Start()),"start for proof binding");const auto old=f.Historical();f.Reboot();f.Reopen();
+ auto verified=f.anchor->VerifyTransition(old,{1'000'000},f.cancel);Check(std::holds_alternative<VerifiedHostBootTransition>(verified),"private verifier provides boot fact");const auto proof=std::get<VerifiedHostBootTransition>(verified);
+ const auto current=f.clock.id;f.clock.id.namespace_inode+=1;
+ Check(!Ok(f.launcher->FenceAfterVerifiedBootTransition(0,Bytes<16>(99),proof)),"boot proof cannot authorize another current clock");f.clock.id=current;
+ auto other=f.plan.epoch;other.epoch_id=Bytes<16>(100);for(const auto& record:old.records())other.participants.push_back(record.planned);
+ const auto inventory=std::get<BootstrapInventory>(BootstrapInventory::Create(other));auto other_verified=f.anchor->VerifyTransition(inventory,{1'000'000},f.cancel);
+ Check(std::holds_alternative<VerifiedHostBootTransition>(other_verified),"host fact can be bound to another historical inventory");
+ Check(!Ok(f.launcher->FenceAfterVerifiedBootTransition(0,Bytes<16>(101),std::get<VerifiedHostBootTransition>(other_verified))),"proof for another old epoch cannot fence this journal epoch");
+ Check(f.world.deletes==0,"bad proof binding has no removal effects");}
+void AnchorPreflight(){
+ {Fixture f;f.CreateAnchor();f.host_observation.machine=std::string(32,'3');Check(!Ok(f.Start()),"changed host anchor blocks initial launch");Check(f.world.creates==0,"anchor checked before first Create");}
+ {Fixture f;f.CreateAnchor();Check(Ok(f.Start()),"start for successor anchor validation");Check(Ok(f.supervisor->Drain(Bytes<16>(102))),"drain before successor anchor change");f.plan.epoch.epoch_id=Bytes<16>(103);f.host_observation.machine=std::string(32,'3');
+  Check(!Ok(f.supervisor->StartSuccessor(f.plan,Bytes<16>(104))),"changed host anchor blocks successor claim");Check(f.journal->Snapshot().epochs.size()==1,"no new epoch appended after anchor loss");}}
 }
-int main(){try{ActivationAndSuccessor();UnknownCreate();UnknownStartWithoutPid();UnknownDelete();JoinStart();ReadinessFailure();CodecStrictness();std::cout<<"lifecycle coordinator tests passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(){try{ActivationAndSuccessor();UnknownCreate();UnknownStartWithoutPid();UnknownDelete();JoinStart();ReadinessFailure();CodecStrictness();RebootWithoutAnchor();SameBootClockMismatch();VerifiedReboot();VerifiedRebootPendingStart();RebootUnknownEvidence();RebootProofBinding();AnchorPreflight();std::cout<<"lifecycle coordinator tests passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}

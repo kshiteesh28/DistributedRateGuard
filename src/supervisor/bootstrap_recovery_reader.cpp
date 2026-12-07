@@ -1,4 +1,5 @@
 #include "supervisor/bootstrap_recovery_reader.h"
+#include "supervisor/host_boot_anchor.h"
 #include "supervisor/epoch_artifact_layout.h"
 
 #include "platform/file_io.h"
@@ -820,6 +821,15 @@ BootstrapRecoveryReadResult BootstrapRecoveryReader::Read(
       if (ctx.stop) break;
       if (!entry.stat_ok) AddRootIssue(ctx, RecoveryIssueCode::RootEntryStatFailed);
       if (entry.name == kLockName || entry.name == kAnchorName) continue;
+      if (entry.name == kHostBootAnchorTemp) {
+        AddRootIssue(ctx, RecoveryIssueCode::HostBootAnchorTemporaryPresent);
+        continue;
+      }
+      if (entry.name == kHostBootAnchorFile) {
+        if (!entry.stat_ok || !std::holds_alternative<std::monostate>(HostBootAnchor::ValidateStored(owner)))
+          AddRootIssue(ctx, RecoveryIssueCode::InvalidHostBootAnchor);
+        continue;
+      }
       if (entry.name == kLaunchJournalTemp) {
         AddRootIssue(ctx, RecoveryIssueCode::LaunchJournalTemporaryPresent);
         continue;

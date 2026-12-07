@@ -1,6 +1,7 @@
 #pragma once
 #include "supervisor/launch_journal.h"
 #include "supervisor/bootstrap_store.h"
+#include "supervisor/host_boot_anchor.h"
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -34,10 +35,16 @@ class ContainerLauncher final {
   LaunchStatus Reconcile(std::size_t epoch) noexcept;
   // Stops ingress/replicas first; all exact exits precede removal fences.
   LaunchStatus Fence(std::size_t epoch, const OperationId&) noexcept;
+  // Recovery only: a verified same-host reboot ends prior-boot processes,
+  // while exact terminal runtime checks and CID removal still fence Start.
+  LaunchStatus FenceAfterVerifiedBootTransition(std::size_t epoch,
+      const OperationId&, const VerifiedHostBootTransition&) noexcept;
   IRecoveryProcessController& controller() noexcept { return controller_; }
  private:
   LaunchStatus Observe(std::size_t epoch, std::size_t record, BootstrapStore*) noexcept;
   LaunchStatus Remove(std::size_t epoch, std::size_t record) noexcept;
+  LaunchStatus FenceImpl(std::size_t epoch, const OperationId&,
+      const VerifiedHostBootTransition*) noexcept;
   DockerTargetBinding Binding(const LaunchEpoch&, const LaunchRecord&) const;
   LaunchJournal& journal_;
   const std::string api_;

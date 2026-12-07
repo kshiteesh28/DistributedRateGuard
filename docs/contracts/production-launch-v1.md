@@ -1,6 +1,6 @@
 # Production launch v1
 
-The supervisor executable is `rateguard_supervisor`. It retains exclusive runtime ownership, performs real Docker HTTP Create/Start and the complete durable epoch activation/fence sequence. `runtime-closure-v1.md` records the selected safety assumptions. Role binaries are `/usr/local/bin/rateguard-{authority,replica,adapter,witness}` and receive exactly `--runtime-config /run/rateguard/runtime.json --non-serving`.
+The supervisor executable is `rateguard_supervisor`. It retains exclusive runtime ownership, performs real Docker HTTP Create/Start and the complete durable epoch activation/fence sequence. [Runtime closure](../decisions/runtime-closure-v1.md) records the selected safety assumptions. Role binaries are `/usr/local/bin/rateguard-{authority,replica,adapter,witness}` and receive exactly `--runtime-config /run/rateguard/runtime.json --non-serving`.
 
 ## Invocation
 
@@ -14,7 +14,7 @@ rateguard_supervisor --launch-plan /absolute/plan.json \
 
 The nonroot supervisor requires access to the qualified root-owned local Docker socket. The plan and runtime config files are private owned files. No image tag, clock/API version, policy or host provenance is guessed. `--run-adapters` runs the actual prepared adapter workload with a common monotonic start, waits for completion, drains every participant, and returns only after durable closure. Without that flag it serves until SIGINT/SIGTERM and then drains. A failed or unknown fence returns nonzero and retains history without a reset.
 
-Recovery uses the same runtime-root, domain, Docker and observer arguments, `--recover --launch-plan /absolute/historical-plan.json`; the historical plan supplies explicit expected clock provenance and the operation ID. It drains old actors and never adopts them into serving. A successor is explicit `--recover --successor /absolute/new-plan.json`; its epoch/incarnations must be fresh. Every old record must already have an acknowledged exact-resource removal fence and durable CLOSED. A changed boot/clock currently remains unavailable rather than inferring death or resetting allowance.
+Recovery uses the same runtime-root, domain, Docker and observer arguments, `--recover --launch-plan /absolute/current-clock-plan.json`; the trusted input plan supplies the currently qualified clock and operation ID. Historical identities are read from validated retained inventories. It drains old actors and never adopts them into serving. A successor is explicit `--recover --successor /absolute/new-plan.json`; its epoch/incarnations must be fresh. Every old record must already have an acknowledged exact-resource removal fence and durable CLOSED. A changed clock alone remains unavailable. Proposed [host-boot anchoring](host-boot-anchor-v1.md) supplies an explicit verified same-VM reboot path; its native reboot acceptance remains pending.
 
 ## Plan schema
 

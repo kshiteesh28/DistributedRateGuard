@@ -5,6 +5,7 @@
 #include "platform/linux_proc_stat_parser.h"
 #include "supervisor/epoch_supervisor.h"
 #include "supervisor/epoch_artifact_layout.h"
+#include "supervisor/host_boot_anchor.h"
 #include <nlohmann/json.hpp>
 #include <charconv>
 #include <algorithm>
@@ -54,11 +55,12 @@ void Configure(LaunchPlan&plan,const std::string&root,const std::string&trace,st
  const auto epoch=std::get<std::string>(epoch_layout_v1::FormatEpochDirectoryName(plan.epoch.epoch_id));
  for(auto&s:plan.containers){PrivateDirectory(s.control_directory);PrivateDirectory(s.history_directory);
   auto config=std::find_if(s.read_only_mounts.begin(),s.read_only_mounts.end(),[](const auto&m){return m.destination=="/run/rateguard/runtime.json";});Need(config!=s.read_only_mounts.end(),"runtime_config_mount_missing");
-  auto j=ReadJson(config->source);j["supervisor_uid"]=static_cast<std::uint32_t>(geteuid());j["supervisor_pid"]=static_cast<std::uint64_t>(getpid());j["supervisor_start_ticks"]=start;
+  const auto config_path=config->source;
+  auto j=ReadJson(config_path);j["supervisor_uid"]=static_cast<std::uint32_t>(geteuid());j["supervisor_pid"]=static_cast<std::uint64_t>(getpid());j["supervisor_start_ticks"]=start;
   j["observer_pidns_device"]=ns.device;j["observer_pidns_inode"]=ns.inode;j["manifest_file"]=root+"/"+epoch+"/manifest-store/manifest.json";
   j["journal_file"]=root+"/"+epoch+"/witness-journal.v1";j["control_socket"]="/run/rateguard/control/"+s.participant.participant_id+".sock";
   if(!trace.empty()&&s.participant.role==ParticipantRole::Adapter){j["workload_trace_file"]="/run/rateguard/workload.jsonl";s.read_only_mounts.push_back({trace,"/run/rateguard/workload.jsonl"});}
-  ReplaceConfig(config->source,j);
+  ReplaceConfig(config_path,j);
   if(std::none_of(s.read_only_mounts.begin(),s.read_only_mounts.end(),[&](const auto&m){return m.destination==root;}))s.read_only_mounts.push_back({root,root});
  }
 }
@@ -76,9 +78,9 @@ int main(int argc,char**argv){
   std::optional<ParsedPlan> parsed;if(!planpath.empty())parsed=ParsePlan(planpath);
   const auto domain=options.contains("--domain")?runtime::Unhex<16>(options.at("--domain")):parsed->plan.epoch.domain_id;
   Need(!parsed||parsed->plan.epoch.domain_id==domain,"domain_mismatch");
-  // Recovery without a successor still requires explicit historical clock
-  // provenance in a plan; no probe may self-authorize a new clock or allowance.
-  Need(parsed.has_value(),"historical_plan_required_for_clock");
+  // Recovery requires a trusted plan with the current clock identity. Historical
+  // epoch identities come from retained durable inventory, never from this plan.
+  Need(parsed.has_value(),"trusted_current_clock_plan_required");
   auto clock_result=platform::CreateLinuxClock(parsed->plan.epoch.expected_clock_identity);Need(std::holds_alternative<std::unique_ptr<platform::LinuxMonotonicClock>>(clock_result),"clock_qualification_failed");auto clock=std::move(std::get<std::unique_ptr<platform::LinuxMonotonicClock>>(clock_result));
   platform::LinuxProcessProbeConfig pc;pc.expected_observer_pid_namespace={U64(options.at("--observer-pidns-device")),U64(options.at("--observer-pidns-inode"))};
   auto probe_result=platform::CreateLinuxRecordedProcessProbe(pc,*clock);Need(std::holds_alternative<std::unique_ptr<platform::IRecordedProcessProbe>>(probe_result),"process_probe_failed");auto probe=std::move(std::get<std::unique_ptr<platform::IRecordedProcessProbe>>(probe_result));
@@ -87,12 +89,31 @@ int main(int argc,char**argv){
   auto opened=recover?LaunchJournal::OpenExisting(*owner):LaunchJournal::CreateNew(*owner);Need(std::holds_alternative<std::unique_ptr<LaunchJournal>>(opened),"launch_journal_failed");auto journal=std::move(std::get<std::unique_ptr<LaunchJournal>>(opened));
   DockerProcessControllerConfig dc{options.at("--docker-socket"),options.at("--engine-api"),pc};auto controller_result=CreateLinuxDockerProcessController(dc,*clock);Need(std::holds_alternative<std::unique_ptr<IRecoveryProcessController>>(controller_result),"docker_qualification_failed");auto controller=std::move(std::get<std::unique_ptr<IRecoveryProcessController>>(controller_result));
   auto transport_result=CreateUnixHttpTransport({dc.unix_socket_path,0,0},*clock);Need(std::holds_alternative<std::unique_ptr<IUnixHttpTransport>>(transport_result),"docker_transport_failed");auto identity_result=CreateLinuxLaunchIdentityReader(pc,*clock);Need(std::holds_alternative<std::unique_ptr<ILaunchIdentityReader>>(identity_result),"launch_identity_failed");
-  std::atomic_bool cancel{false};ContainerLauncher launcher(*journal,dc.engine_api_version,*clock,std::move(std::get<std::unique_ptr<IUnixHttpTransport>>(transport_result)),std::move(std::get<std::unique_ptr<ILaunchIdentityReader>>(identity_result)),*controller,cancel);
+  std::atomic_bool cancel{false};
+  auto& pinned_transport=*std::get<std::unique_ptr<IUnixHttpTransport>>(transport_result);
+  ContainerLauncher launcher(*journal,dc.engine_api_version,*clock,std::move(std::get<std::unique_ptr<IUnixHttpTransport>>(transport_result)),std::move(std::get<std::unique_ptr<ILaunchIdentityReader>>(identity_result)),*controller,cancel);
+  auto anchor_deadline=clock->Now();Need(std::holds_alternative<platform::MonoNanos>(anchor_deadline),"host_anchor_clock");
+  const auto deadline_value=std::get<platform::MonoNanos>(anchor_deadline).value;
+  Need(deadline_value<=UINT64_MAX-5000000000ULL,"host_anchor_deadline_overflow");
+  const platform::MonoNanos host_deadline{deadline_value+5000000000ULL};
+  std::unique_ptr<HostBootAnchor> host_anchor;
+  if(!recover){
+   auto anchored=HostBootAnchor::CreateNew(*owner,*clock,pinned_transport,host_deadline,cancel);
+   Need(std::holds_alternative<std::unique_ptr<HostBootAnchor>>(anchored),"host_anchor_create_failed");
+   host_anchor=std::move(std::get<std::unique_ptr<HostBootAnchor>>(anchored));
+  }else{
+   struct stat anchor_stat{};
+   if(lstat((root+"/"+kHostBootAnchorFile).c_str(),&anchor_stat)==0){
+    auto anchored=HostBootAnchor::OpenExisting(*owner,*clock,pinned_transport,host_deadline,cancel);
+    Need(std::holds_alternative<std::unique_ptr<HostBootAnchor>>(anchored),"host_anchor_open_failed");
+    host_anchor=std::move(std::get<std::unique_ptr<HostBootAnchor>>(anchored));
+   }else Need(errno==ENOENT,"host_anchor_stat_failed");
+  }
   std::vector<runtime::ControlEndpoint> endpoints;for(const auto&s:parsed->plan.containers){
    const auto cfg=std::find_if(s.read_only_mounts.begin(),s.read_only_mounts.end(),[](const auto&m){return m.destination=="/run/rateguard/runtime.json";});Need(cfg!=s.read_only_mounts.end(),"runtime_config_mount_missing");
    endpoints.push_back({s.participant.role,s.participant.participant_id,s.control_directory+"/"+s.participant.participant_id+".sock",cfg->source});
   }
-  runtime::RuntimeParticipantReadiness readiness(*owner,*clock,*probe,std::move(endpoints));EpochSupervisor supervisor(*owner,*journal,launcher,*clock,readiness,cancel);
+  runtime::RuntimeParticipantReadiness readiness(*owner,*clock,*probe,std::move(endpoints));EpochSupervisor supervisor(*owner,*journal,launcher,*clock,readiness,cancel,host_anchor.get());
   if(recover){auto r=supervisor.Recover(parsed->operation);Need(std::holds_alternative<std::monostate>(r),"recovery_blocked_unknown_or_unfenced");if(!options.contains("--successor")){std::cout<<"{\"status\":\"closed\"}\n";return 0;}}
   Configure(parsed->plan,root,options.contains("--trace")?options.at("--trace"):"",SelfStart(),pc.expected_observer_pid_namespace);
   auto launched=recover?supervisor.StartSuccessor(parsed->plan,parsed->operation):supervisor.StartInitial(std::move(*claim),parsed->plan,parsed->operation);
