@@ -116,6 +116,7 @@ LaunchStatus ContainerLauncher::CreateAll(std::size_t index) noexcept {
   auto epoch=snapshot.epochs[index];
   for(std::size_t i=0;i<epoch.records.size();++i){
    auto record=epoch.records[i];if(record.phase!=LaunchRecordPhase::Registered)return LaunchError::RecoveryRequired;
+   if(!ValidateDockerCreateIntentIdentity(Intent(epoch,record)))return LaunchError::InvalidPlan;
    auto deadline=MakeDefaultInspectDeadline(clock_);if(!std::holds_alternative<ControllerDeadline>(deadline))return LaunchError::CreateFailed;
    const auto body=CreateBody(epoch,record).dump();if(body.size()>kUnixHttpMaxJsonRequestBodyBytes)return LaunchError::CapacityExceeded;
    record.phase=LaunchRecordPhase::CreateDispatched;auto saved=journal_.UpdateRecord(index,i,record);if(!Ok(saved))return saved;
