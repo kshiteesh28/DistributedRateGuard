@@ -193,7 +193,8 @@ def constrained(observed, uid, gid):
             observed.get('pid_mode') == 'host' and observed.get('network') == 'none' and
             observed.get('cap_drop') == ['ALL'] and not observed.get('cap_add') and observed.get('privileged') is False and
             observed.get('restart') == 'no' and observed.get('security_opt') in
-            (['no-new-privileges'], ['no-new-privileges:true']))
+            (['no-new-privileges'], ['no-new-privileges:true'],
+             ['no-new-privileges', 'label=disable'], ['no-new-privileges:true', 'label=disable']))
 
 
 def cleanup_owned(targets, image, run_id):

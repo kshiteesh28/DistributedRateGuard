@@ -133,6 +133,9 @@ class ObserverPreflightTests(unittest.TestCase):
         profile = dict(user='1001:127', read_only=True, pid_mode='host', network='none', cap_drop=['ALL'],
                        cap_add=None, privileged=False, restart='no', security_opt=['no-new-privileges'])
         self.assertTrue(probe.constrained(profile, 1001, 127))
+        platform = dict(profile, security_opt=['no-new-privileges:true', 'label=disable'])
+        self.assertTrue(probe.constrained(platform, 1001, 127))
+        self.assertFalse(probe.constrained(dict(profile, security_opt=['apparmor=unconfined']), 1001, 127))
         for changed in (dict(profile, cap_add=['SYS_PTRACE']), dict(profile, privileged=True),
                         dict(profile, security_opt=['apparmor=unconfined']), dict(profile, read_only=False)):
             self.assertFalse(probe.constrained(changed, 1001, 127))
