@@ -97,6 +97,12 @@ def build(build_dir: Path, source_commit: str | None = None) -> dict:
         (root / "usr/local/bin").mkdir(parents=True)
         (root / "opt/rateguard/lib").mkdir(parents=True)
         records = {}
+        for name, executable in {"supervisor":"rateguard_supervisor", "recovery_inspect":"rateguard_recovery_inspect",
+                                 "clock":"rateguard_clock_linux_smoke", "reader":"rateguard_history_inspect"}.items():
+            tool = build_dir / executable
+            if not tool.is_file() or not os.access(tool, os.X_OK):
+                raise ValueError("missing runtime evidence tool")
+            records["tool:" + name] = sha(tool)
         for role, binary in binaries.items():
             shutil.copy2(binary, root / "usr/local/bin" / binary.name)
             records["binary:" + role] = sha(binary)
