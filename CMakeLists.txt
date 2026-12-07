@@ -1056,6 +1056,30 @@ target_compile_options(rateguard_host_boot_anchor_tests PRIVATE -Wall -Wextra -W
 add_test(NAME rateguard.host_boot_anchor COMMAND rateguard_host_boot_anchor_tests)
 set_tests_properties(rateguard.host_boot_anchor PROPERTIES TIMEOUT 60)
 
+# Source-bound, immutable recovery-close evidence; historical manifests stay read-only.
+execute_process(COMMAND git -C "${CMAKE_CURRENT_SOURCE_DIR}" rev-parse HEAD
+  OUTPUT_VARIABLE RATEGUARD_BUILD_SOURCE_REVISION OUTPUT_STRIP_TRAILING_WHITESPACE
+  ERROR_QUIET RESULT_VARIABLE RATEGUARD_SOURCE_GIT_RESULT)
+if(NOT RATEGUARD_SOURCE_GIT_RESULT EQUAL 0)
+  set(RATEGUARD_BUILD_SOURCE_REVISION "unrecorded")
+endif()
+add_library(rateguard_recovery_close src/supervisor/recovery_close.cpp)
+target_link_libraries(rateguard_recovery_close PUBLIC
+  rateguard_runtime_owner rateguard_launch_journal rateguard_manifest_codec
+  rateguard_bootstrap_inventory rateguard_host_boot_anchor nlohmann_json::nlohmann_json OpenSSL::Crypto)
+target_compile_definitions(rateguard_recovery_close PRIVATE
+  RATEGUARD_SOURCE_REVISION="${RATEGUARD_BUILD_SOURCE_REVISION}")
+target_compile_options(rateguard_recovery_close PRIVATE -Wall -Wextra -Werror -pedantic)
+target_link_libraries(rateguard_bootstrap_recovery_reader PUBLIC rateguard_recovery_close)
+add_executable(rateguard_recovery_close_tests tests/supervisor/recovery_close_test.cpp)
+target_link_libraries(rateguard_recovery_close_tests PRIVATE rateguard_recovery_close rateguard_bootstrap_store rateguard_manifest_store)
+target_compile_options(rateguard_recovery_close_tests PRIVATE -Wall -Wextra -Werror -pedantic)
+add_test(NAME rateguard.recovery_close COMMAND rateguard_recovery_close_tests)
+set_tests_properties(rateguard.recovery_close PROPERTIES TIMEOUT 90)
+add_executable(rateguard_recovery_inspect tools/runtime/recovery_inspect.cpp)
+target_link_libraries(rateguard_recovery_inspect PRIVATE rateguard_recovery_close)
+target_compile_options(rateguard_recovery_inspect PRIVATE -Wall -Wextra -Werror -pedantic)
+
 # Complete release-A lifecycle and actual role processes (proposed until gates pass).
 add_library(rateguard_launch_journal src/supervisor/launch_journal.cpp)
 target_link_libraries(rateguard_launch_journal PUBLIC
@@ -1067,7 +1091,7 @@ add_library(rateguard_lifecycle
   src/supervisor/epoch_supervisor.cpp)
 target_link_libraries(rateguard_lifecycle PUBLIC
   rateguard_docker_epoch_process_controller rateguard_manifest_store
-  rateguard_bootstrap_recovery_reader rateguard_launch_journal rateguard_host_boot_anchor
+  rateguard_bootstrap_recovery_reader rateguard_launch_journal rateguard_host_boot_anchor rateguard_recovery_close
   nlohmann_json::nlohmann_json OpenSSL::Crypto)
 target_compile_options(rateguard_lifecycle PRIVATE -Wall -Wextra -Werror -pedantic)
 add_executable(rateguard_epoch_supervisor_lifecycle_tests

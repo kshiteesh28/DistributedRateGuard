@@ -99,6 +99,8 @@ enum class RecoveryIssueCode : std::uint8_t {
   LaunchJournalTemporaryPresent,
   InvalidHostBootAnchor,
   HostBootAnchorTemporaryPresent,
+  InvalidRecoveryClose,
+  RecoveryCloseTemporaryPresent,
 };
 
 struct RecoveryEpochDiagnostic final {

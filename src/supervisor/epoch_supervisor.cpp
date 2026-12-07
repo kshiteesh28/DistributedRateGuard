@@ -1,6 +1,7 @@
 #include "supervisor/epoch_supervisor.h"
 #include "supervisor/epoch_artifact_layout.h"
 #include "supervisor/bootstrap_recovery_reader.h"
+#include "supervisor/recovery_close.h"
 #include <iterator>
 
 namespace rateguard::supervisor {
@@ -102,6 +103,7 @@ LaunchStatus EpochSupervisor::Drain(const OperationId&op) noexcept {std::lock_gu
 LaunchStatus EpochSupervisor::Recover(const OperationId&op) noexcept {
  std::lock_guard lock(mutex_);
  try{
+ recovered_=false;
  if(owner_.mode()!=RuntimeOwnerMode::RecoveryRequired||!journal_.recovery_only())return LaunchError::InvalidState;
  if(!Ok(journal_.Validate()))return LaunchError::CorruptJournal;
  auto scan=BootstrapRecoveryReader::Read(owner_);
@@ -148,6 +150,11 @@ LaunchStatus EpochSupervisor::Recover(const OperationId&op) noexcept {
  // historical reboot provenance, even if its launch journal is readable.
  if(!journal.epochs.empty()&&journal.epochs.back().metadata.expected_clock_identity!=current&&!last_reboot)return LaunchError::FenceUnknown;
  auto result=DrainLocked(op,last_reboot?&*last_reboot:nullptr);
+ if(Ok(result)){
+  auto deadline=MakeDefaultInspectDeadline(clock_);if(!std::holds_alternative<ControllerDeadline>(deadline))result=LaunchError::FenceUnknown;
+  else {auto published=RecoveryCloseStore::Publish(owner_,**diagnostic,journal_.Snapshot(),clock_,last_reboot?&*last_reboot:nullptr,host_anchor_,std::get<ControllerDeadline>(deadline).at,cancel_);
+   if(!std::holds_alternative<RecoveryCloseRecord>(published))result=LaunchError::StorageUncertain;}
+ }
  if(Ok(result)&&last_reboot&&!Ok(ValidateHostAnchor(&current)))result=LaunchError::FenceUnknown;
  recovered_=Ok(result);return result;
  }catch(...){return LaunchError::FenceUnknown;}
@@ -160,6 +167,7 @@ LaunchStatus EpochSupervisor::StartSuccessor(const LaunchPlan&plan,const Operati
   // successor claim. Removed IDs may not be silently reintroduced.
   if(!Ok(launcher_.Reconcile(snap.epochs.size()-1)))return LaunchError::FenceUnknown;
   if(journal_.recovery_only()&&!recovered_)return LaunchError::RecoveryRequired;
+  if(journal_.recovery_only()&&!std::holds_alternative<RecoveryCloseRecord>(RecoveryCloseStore::Read(owner_,snap.epochs.back().metadata.epoch_id)))return LaunchError::StorageUncertain;
   for(const auto&e:snap.epochs) {
    for(const auto&r:e.records) {
     if(r.phase!=LaunchRecordPhase::Removed&&r.phase!=LaunchRecordPhase::Registered&&r.phase!=LaunchRecordPhase::CreateKnownUnsent) {

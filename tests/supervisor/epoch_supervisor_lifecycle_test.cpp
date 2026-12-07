@@ -208,6 +208,10 @@ void JoinStart(){Fixture f;f.world.gate_start=true;auto start=std::async(std::la
  Check(drain.wait_for(std::chrono::milliseconds(30))==std::future_status::timeout,"fence waits for outstanding Start");
  {std::lock_guard lock(f.world.mutex);f.world.release_start=true;}f.world.cv.notify_all();Check(Ok(start.get()),"joined Start completes");Check(Ok(drain.get()),"fence after join");}
 void ReadinessFailure(){Fixture f;f.readiness.fail_ready=true;Check(!Ok(f.Start()),"failed security readiness unavailable");Check(!f.readiness.enabled,"no adapter activation before readiness");Check(f.journal->Snapshot().epochs.back().phase==LaunchEpochPhase::Closed,"failed activation positively drains");}
+void QualifiedCreateIdentity(){Fixture f;const auto& e=f.plan.epoch;const auto& s=f.plan.containers.front();
+ DockerCreateIntentIdentity identity{e.domain_id,e.epoch_id,e.authority_incarnation,e.policy_digest,s.participant.role,s.participant.slot_id,s.participant.participant_id,s.participant.incarnation,s.create_operation_id,DockerCreateName(e.domain_id,e.epoch_id,s.create_operation_id)};
+ Check(ValidateDockerCreateIntentIdentity(identity),"generated launch intent accepted by qualified controller");
+ identity.create_name[0]='d';Check(!ValidateDockerCreateIntentIdentity(identity),"foreign create-name namespace rejected before dispatch");}
 void CodecStrictness(){Fixture f;const auto bytes=std::get<std::string>(EncodeLaunchJournalV1(f.journal->Snapshot()));auto corrupt=bytes;corrupt.back()^=1;Check(std::holds_alternative<LaunchError>(DecodeLaunchJournalV1(corrupt)),"checksum corruption rejected");corrupt=bytes+"x";Check(std::holds_alternative<LaunchError>(DecodeLaunchJournalV1(corrupt)),"trailing encoding rejected");}
 void RebootWithoutAnchor(){Fixture f;Check(Ok(f.Start()),"start before unanchored reboot");f.Reboot();f.Reopen();
  Check(!Ok(f.launcher->Fence(0,Bytes<16>(90))),"ordinary fencing cannot use another boot");
@@ -253,4 +257,4 @@ void AnchorPreflight(){
  {Fixture f;f.CreateAnchor();Check(Ok(f.Start()),"start for successor anchor validation");Check(Ok(f.supervisor->Drain(Bytes<16>(102))),"drain before successor anchor change");f.plan.epoch.epoch_id=Bytes<16>(103);f.host_observation.machine=std::string(32,'3');
   Check(!Ok(f.supervisor->StartSuccessor(f.plan,Bytes<16>(104))),"changed host anchor blocks successor claim");Check(f.journal->Snapshot().epochs.size()==1,"no new epoch appended after anchor loss");}}
 }
-int main(){try{ActivationAndSuccessor();UnknownCreate();UnknownStartWithoutPid();UnknownDelete();JoinStart();ReadinessFailure();CodecStrictness();RebootWithoutAnchor();SameBootClockMismatch();VerifiedReboot();VerifiedRebootPendingStart();RebootUnknownEvidence();RebootProofBinding();AnchorPreflight();std::cout<<"lifecycle coordinator tests passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(){try{ActivationAndSuccessor();UnknownCreate();UnknownStartWithoutPid();UnknownDelete();JoinStart();ReadinessFailure();CodecStrictness();QualifiedCreateIdentity();RebootWithoutAnchor();SameBootClockMismatch();VerifiedReboot();VerifiedRebootPendingStart();RebootUnknownEvidence();RebootProofBinding();AnchorPreflight();std::cout<<"lifecycle coordinator tests passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}

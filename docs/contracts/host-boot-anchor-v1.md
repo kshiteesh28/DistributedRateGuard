@@ -17,3 +17,6 @@ This operational binding assumes one trusted VM without migration or cloning. Ma
 The proof establishes cessation of old-kernel in-memory actors. It does not remove container Start capabilities. Recovery must still reconcile every exact durable identity, verify terminal runtime state/PID0 with matching labels and restart disabled, receive exact nonforce DELETE204, then observe exact404. Initial404 or uncertain deletion cannot substitute. Pending Starts never acquire fabricated new process identities. Ingress is fenced before authority/witness; CLOSED and final inventory reconciliation precede a distinct successor epoch.
 
 Same-boot recovery retains normal recorded-process evidence. No clock offset, stop acknowledgement, diagnostic cleanup or bare boolean authorizes reset. Actual reboot, PID reuse, pending-Start, deletion-uncertainty, host mismatch and trust-rotation evidence remain release acceptance obligations.
+
+
+Recovered terminal state is exported through [recovery-close v1](recovery-close-v1.md); a historical ACTIVE manifest is never relabeled or adopted. The token, sidecar and independent native reconciliation have distinct responsibilities.

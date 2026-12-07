@@ -1,4 +1,5 @@
 #include "runtime/service_runtime.h"
+#include "runtime/diagnostic_code.h"
 #include "runtime/history_export.h"
 #include "runtime/witness_delegation.h"
 #include "runtime/bounded_output.h"
@@ -644,6 +645,10 @@ namespace rateguard::runtime {
           ;
         }
         else response=runtime.Command(command);
+      }
+      catch(const std::exception& e){
+        std::cerr << nlohmann::json{{"runtime_error",DiagnosticCode(e.what())}}.dump() << '\n';
+        response={{"state","REJECTED"},{"error_code",std::string(DiagnosticCode(e.what()))}};
       }
       catch(...){
         std::cerr << "{\"runtime_error\":\"control_command_rejected\"}\n";

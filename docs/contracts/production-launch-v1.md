@@ -57,3 +57,8 @@ The complete container array requires exactly one authority, one witness, one or
 Each participant config is mounted at `/run/rateguard/runtime.json`. The CLI atomically writes its own actual host PID/start ticks/UID, qualified observer namespace, exact future manifest path and fixed participant control socket before creating that participant. It adds a read-only bind of the owned runtime root at the same absolute path so later durable manifests are visible. Explicit policy/certificate/key binds remain the caller's fixed plan. A requested frozen trace adds `/run/rateguard/workload.jsonl` read-only for adapters. The only writable binds are control and history directories at `/run/rateguard/control` and `/run/rateguard/history`. Those private directories are siblings or separate configured paths outside the runtime root, preserving strict artifact grammar.
 
 The JSON runtime config itself is specified by `src/runtime/runtime_config.h/.cpp`; numeric fields there are numeric values. Workload rows and record completeness are specified by the runtime-history checker. The supervisor does not rewrite policies, tenant state, trust files or workload contents.
+
+
+## Recovered closure export
+
+An old manifest remains read-only during recovery and may retain its historical ACTIVE phase. [Recovery-close v1](recovery-close-v1.md) binds the independently fenced CLOSED launch-journal prefix to that actual retained manifest and tested publisher identity. Publication/reopen/anchor validation completes before recovery succeeds or a successor claim is minted. Offline recovery inspection is structural evidence; native exact-CID and complete inventory reconciliation remain mandatory.

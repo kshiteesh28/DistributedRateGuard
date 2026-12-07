@@ -1,5 +1,6 @@
 #include "supervisor/bootstrap_recovery_reader.h"
 #include "supervisor/host_boot_anchor.h"
+#include "supervisor/recovery_close.h"
 #include "supervisor/epoch_artifact_layout.h"
 
 #include "platform/file_io.h"
@@ -223,6 +224,22 @@ void ProcessBootstrapIntent(ScanContext& ctx, int root_fd, std::size_t epoch_ind
   for (const auto& entry : child_before.entries) {
     if (!entry.stat_ok) {
       AddEpochIssue(ctx, epoch_index, RecoveryIssueCode::InvalidIntentFile);
+      continue;
+    }
+    if (entry.name == kRecoveryCloseTemp) {
+      AddEpochIssue(ctx, epoch_index, RecoveryIssueCode::RecoveryCloseTemporaryPresent);
+      continue;
+    }
+    if (entry.name == kRecoveryCloseFile) {
+      if (!IsOwnedIntentFile(entry.st) || entry.st.st_size <= 0 ||
+          static_cast<std::uint64_t>(entry.st.st_size) > kMaxRecoveryCloseBytes) {
+        AddEpochIssue(ctx, epoch_index, RecoveryIssueCode::InvalidRecoveryClose);
+      } else if (static_cast<std::uint64_t>(entry.st.st_size) > kMaxRecoveryAggregateBytes - ctx.bytes_reserved) {
+        AddEpochIssue(ctx, epoch_index, RecoveryIssueCode::AggregateByteLimit);
+        ctx.stop = true;
+      } else {
+        ctx.bytes_reserved += static_cast<std::size_t>(entry.st.st_size);
+      }
       continue;
     }
     if (entry.name == kIntentFileName) found_intent = true;
@@ -906,6 +923,24 @@ BootstrapRecoveryReadResult BootstrapRecoveryReader::Read(
     } else if (!found_any_epoch_dir || std::none_of(snapshot->epochs.begin(), snapshot->epochs.end(),
         [](const auto& epoch) { return epoch.inventory != nullptr; })) {
       AddRootIssue(ctx, RecoveryIssueCode::NoValidIntents);
+    }
+
+    // Root entry order is irrelevant: validate sidecars only after the full
+    // retained journal and inventories have been parsed.
+    for (std::size_t i = 0; i < snapshot->epochs.size() && !ctx.stop; ++i) {
+      const auto& diagnostic = snapshot->epochs[i];
+      const auto epoch = epoch_layout_v1::ParseEpochDirectoryName(diagnostic.directory_name);
+      if (!epoch) continue;
+      UniqueFd directory(openat(root.get(), diagnostic.directory_name.c_str(), O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC));
+      struct stat sidecar{};
+      if (directory.get() < 0) {
+        AddEpochIssue(ctx, i, RecoveryIssueCode::InvalidRecoveryClose);
+      } else if (fstatat(directory.get(), kRecoveryCloseFile, &sidecar, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!std::holds_alternative<RecoveryCloseRecord>(RecoveryCloseStore::Read(owner, *epoch)))
+          AddEpochIssue(ctx, i, RecoveryIssueCode::InvalidRecoveryClose);
+      } else if (errno != ENOENT) {
+        AddEpochIssue(ctx, i, RecoveryIssueCode::InvalidRecoveryClose);
+      }
     }
 
     // Compare the union of bootstrap and manifest targets across epochs.

@@ -1,5 +1,6 @@
 #include "runtime/participant_readiness.h"
 #include "runtime/control_connect.h"
+#include "runtime/diagnostic_code.h"
 #include "runtime/runtime_config.h"
 #include "runtime/witness_delegation.h"
 #include "runtime/service_runtime.h"
@@ -69,6 +70,11 @@ namespace rateguard::runtime {
     }
     if(ch!='\n')throw std::runtime_error("control_size");
     auto value=nlohmann::json::parse(reply,nullptr,false);
+    if(value.is_object() && value.value("state",std::string{})=="REJECTED") {
+      const auto code=value.contains("error_code")&&value["error_code"].is_string()
+          ?DiagnosticCode(value["error_code"].get_ref<const std::string&>()):std::string_view("runtime_exception");
+      std::cerr<<nlohmann::json{{"control_error",code},{"participant",p.participant_id}}.dump()<<'\n';
+    }
     if(value.is_discarded()||!value.is_object()||value.value("state",std::string{
     }
     )=="REJECTED"||!std::holds_alternative<supervisor::ProcessObservation>(controller.Inspect(p)))throw std::runtime_error("control_response");
@@ -105,6 +111,10 @@ namespace rateguard::runtime {
       }
       return true;
     }
+    catch(const std::exception& e){
+      std::cerr<<nlohmann::json{{"readiness_stage","Prepare"},{"error_code",DiagnosticCode(e.what())}}.dump()<<'\n';
+      return false;
+    }
     catch(...){
       return false;
     }
@@ -126,6 +136,10 @@ namespace rateguard::runtime {
         )!=Hex(c.policy_digest))return false;
       }
       return true;
+    }
+    catch(const std::exception& e){
+      std::cerr<<nlohmann::json{{"readiness_stage","Ready"},{"error_code",DiagnosticCode(e.what())}}.dump()<<'\n';
+      return false;
     }
     catch(...){
       return false;
@@ -152,6 +166,11 @@ namespace rateguard::runtime {
         )!="ACTIVE"||!result.value("healthy",false))return false;
       }
       return true;
+    }
+    catch(const std::exception& e){
+      std::cerr<<nlohmann::json{{"readiness_stage","EnableAdapters"},{"error_code",DiagnosticCode(e.what())}}.dump()<<'\n';
+      DisableAdapters();
+      return false;
     }
     catch(...){
       DisableAdapters();

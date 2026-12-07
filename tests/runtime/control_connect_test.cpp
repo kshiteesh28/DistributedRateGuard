@@ -1,4 +1,5 @@
 #include "runtime/control_connect.h"
+#include "runtime/diagnostic_code.h"
 
 #include <atomic>
 #include <cstdlib>
@@ -124,6 +125,9 @@ void InvalidPathsFail() {
 
 int main() {
   try {
+    Need(rateguard::runtime::DiagnosticCode("witness_journal") == "witness_journal", "fixed_diagnostic");
+    for(const auto& text : {"-----BEGIN PRIVATE KEY-----", "[json.exception.parse_error] credential", "/private/key.pem", "secret-token"})
+      Need(rateguard::runtime::DiagnosticCode(text) == "runtime_exception", "private_diagnostic_redacted");
     DelayedListener(false);
     DelayedListener(true);
     AbsenceIsBounded();
