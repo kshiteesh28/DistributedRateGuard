@@ -1,5 +1,7 @@
 """Safety boundaries and evidence contract; no VM or host reboot is executed."""
 import copy
+import hashlib
+import json
 import importlib.util
 import os
 from pathlib import Path
@@ -27,7 +29,8 @@ class VMRebootTests(unittest.TestCase):
             ssh_host='127.0.0.1', ssh_port=2222, ssh_user='rateguard', ssh_identity=str(identity), known_hosts=str(hosts),
             guest_workspace='/home/rateguard/repo', guest_runtime_root='/tmp/rgvm-11111111/r',
             guest_machine_id='a' * 32, guest_daemon_id='dedicated-daemon', guest_docker_root='/var/lib/docker',
-            source_revision='b' * 40, image_id='sha256:' + 'c' * 64, build_relative='build', image_manifest_relative='image-manifest.json')
+            source_revision='b' * 40, image_id='sha256:' + 'c' * 64, build_relative='build', image_manifest_relative='image-manifest.json',
+            expected_tool_hashes={name: '7' * 64 for name in vm.TOOL_FILES})
 
     def test_external_host_missing_peer_metadata_and_shared_root_are_rejected(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -43,6 +46,11 @@ class VMRebootTests(unittest.TestCase):
                 vm.validate_config(dict(config, guest_runtime_root='/var/lib/shared'))
             with self.assertRaisesRegex(vm.FixtureError, 'unsafe_guest_path'):
                 vm.validate_config(dict(config, guest_workspace='/tmp/x/../shared'))
+            missing_pin = dict(config)
+            del missing_pin['expected_tool_hashes']
+            with patch.object(vm, 'validate_qmp_path', side_effect=AssertionError('must not contact control endpoint')), \
+                 self.assertRaisesRegex(vm.FixtureUnavailable, 'external_native_tool_hash_pins_missing'):
+                vm.validate_config(missing_pin)
 
     def test_qmp_socket_requires_exact_owner_private_modes_and_inode(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -71,21 +79,76 @@ class VMRebootTests(unittest.TestCase):
                 vm.consume_endpoint(config)
 
     def evidence(self):
-        fixture = dict(guest_machine_id='a' * 32, fixture_uuid='11111111-2222-4333-8444-555555555555', guest_runtime_root='/tmp/rgvm-11111111/r')
+        """Explicitly synthetic native/export oracle data; no execution assertion."""
+        fixture = dict(guest_machine_id='a' * 32, fixture_uuid='11111111-2222-4333-8444-555555555555',
+                       guest_runtime_root='/tmp/rgvm-11111111/r', expected_tool_hashes={name: '7' * 64 for name in vm.TOOL_FILES})
+        clock = dict(zip(('boot_uuid', 'namespace_device', 'namespace_inode', 'monotonic_offset_seconds',
+                          'monotonic_offset_nanoseconds', 'boottime_offset_seconds', 'boottime_offset_nanoseconds', 'clock_id'),
+                         ['d' * 32, '1', '2', '0', '0', '0', '0', '1']))
         facts = dict(machine_id=fixture['guest_machine_id'], qemu_uuid=fixture['fixture_uuid'], daemon_id='daemon',
                      docker_root='/var/lib/docker', source_revision='b' * 40, image_id='sha256:' + 'c' * 64,
-                     boot_uuid='d' * 32, clock_identity=dict(boot_uuid='d' * 32))
+                     boot_uuid='d' * 32, clock_identity=clock, tool_hashes=fixture['expected_tool_hashes'])
+        planned, participants, ids, roster = [], [], {}, []
+        for index, (role, name) in enumerate((('authority', 'authority'), ('replica', 'replica00'),
+                                             ('adapter', 'adapter00'), ('witness', 'witness'))):
+            cid, incarnation, operation = f'{index + 1:064x}', f'{index + 1:032x}', f'{index + 5:032x}'
+            planned.append(dict(role=role, participant_id=name, slot_id='0', incarnation=incarnation, create_operation_id=operation))
+            process = dict(container_id=cid, pid=str(100 + index), pid_start_ticks=str(200 + index))
+            participants.append(dict(role=role.upper(), participant_id=name, slot_id=0, incarnation=incarnation,
+                                     process=process, clock_identity=copy.deepcopy(clock)))
+            ids[name] = cid
+            roster.append(dict(role=index, slot='0', participant=name, incarnation=incarnation, container_id=cid,
+                create_operation=operation, disposition='durable_removed', record_phase=8,
+                historical_process=dict(pid=process['pid'], start_ticks=process['pid_start_ticks'], clock=vm.clock_fields(clock))))
         before = dict(facts=facts, anchors={'runtime-anchor.json': '1' * 64, 'host-boot-anchor.json': '2' * 64},
-                      runtime_root=fixture['guest_runtime_root'], epoch_id='e' * 32, authority_incarnation='3' * 32,
-                      container_ids={'authority': 'f' * 64})
-        after = copy.deepcopy(before)
+                      runtime_root=fixture['guest_runtime_root'], epoch_id='e' * 32, authority_incarnation=planned[0]['incarnation'],
+                      domain_id='9' * 32, policy_digest='a' * 64, container_ids=ids, planned_roster=planned, participants=participants,
+                      manifest_binding=dict(sha256='f' * 64, payload=dict(phase='ACTIVE', generation='4')),
+                      intent_binding=dict(sha256='8' * 64, payload={}))
+        for key in ('manifest_binding', 'intent_binding'):
+            before[key]['sha256'] = hashlib.sha256(json.dumps(before[key]['payload'], sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        def event(cid, action, index):
+            return dict(Type='container', Action=action, Actor=dict(ID=cid, Attributes={'io.rateguard.domain': before['domain_id']}), timeNano=index + 1)
+        before['events_before_reset'] = [event(cid, action, i * 2 + j) for i, cid in enumerate(ids.values())
+                                         for j, action in enumerate(('create', 'start'))]
+        after = dict(facts=copy.deepcopy(facts), anchors=copy.deepcopy(before['anchors']), runtime_root=before['runtime_root'])
         after['facts']['boot_uuid'] = '4' * 32
         after['facts']['clock_identity']['boot_uuid'] = '4' * 32
+        new = copy.deepcopy(participants)
+        for index, row in enumerate(new):
+            row['incarnation'] = f'{index + 10:032x}'
+            row['process']['container_id'] = f'{index + 10:064x}'
+            row['clock_identity'] = copy.deepcopy(after['facts']['clock_identity'])
+        states = {cid: dict(http_status=200, running=False, restart_count=0, restart_policy='no', terminal_status='exited') for cid in ids.values()}
         after.update(recovery_return_code=0, successor_phase='CLOSED', successor_epoch_id='5' * 32,
-                     successor_authority_incarnation='6' * 32, successor_clock=after['facts']['clock_identity'],
-                     old_container_http_statuses={'f' * 64: 404}, domain_inventory=[])
+                     successor_authority_incarnation=new[0]['incarnation'], successor_clock=after['facts']['clock_identity'],
+                     successor_participants=new, old_container_observations=states,
+                     host_retained_old_container_observations=copy.deepcopy(states),
+                     old_container_http_statuses={cid: 404 for cid in ids.values()}, domain_inventory=[],
+                     epoch_directories=sorted(['epoch-' + before['epoch_id'], 'epoch-' + '5' * 32]),
+                     historical_manifest_phase_observed='ACTIVE', events_before_recovery=[], host_retained_postboot_prefix=[],
+                     recovery_inspector=dict(return_code=0, timed_out=False, stdout_truncated=False))
+        after['events_after_recovery'] = [event(cid, 'destroy', i) for i, cid in enumerate(ids.values())]
+        for row in new:
+            for action in ('create', 'start', 'die', 'destroy'):
+                after['events_after_recovery'].append(event(row['process']['container_id'], action, len(after['events_after_recovery'])))
+        bound = {key: before[key] for key in ('domain_id', 'epoch_id', 'authority_incarnation', 'policy_digest')}
+        bound.update(old_clock=vm.clock_fields(clock), intent_sha256=before['intent_binding']['sha256'],
+                     manifest=dict(sha256=before['manifest_binding']['sha256'], phase=2, generation='4'), roster=roster, close_operation='b' * 32)
+        proof = dict(schema_version=1, kind='derived_recovery_close', bindings=bound, closed_journal_revision='20',
+            closed_journal_epochs='1', closed_journal_sha256='c' * 64, source_revision=facts['source_revision'], executable_sha256='7' * 64,
+            clock_evidence=dict(kind='verified_same_host_prior_boot', current_clock=vm.clock_fields(after['facts']['clock_identity']), anchor_sha256='2' * 64),
+            removal_evidence='durable_source_removed_transition_delete204_get404', independent_inventory_verification='required_not_attested_by_this_record')
+        after['recovery_close'] = dict(recovery_close=proof, sha256='')
+        self.reseal(after)
         reset = dict(acknowledged=True, command='system_reset', fixture_uuid=fixture['fixture_uuid'])
         return before, after, fixture, reset
+
+    def reseal(self, after):
+        envelope = after['recovery_close']
+        encoded = lambda value: json.dumps(value, sort_keys=True, separators=(',', ':')).encode()
+        envelope['sha256'] = hashlib.sha256(encoded(envelope['recovery_close'])).hexdigest()
+        after['recovery_close_artifact_sha256'] = hashlib.sha256(encoded(envelope)).hexdigest()
 
     def test_missing_native_reboot_fact_or_changed_anchor_blocks_recovery(self):
         before, after, fixture, reset = self.evidence()
@@ -96,18 +159,68 @@ class VMRebootTests(unittest.TestCase):
         with self.assertRaisesRegex(vm.FixtureError, 'persistent_runtime_anchor_changed'):
             vm.assess(before, after, fixture, reset)
 
-    def test_cleanup_and_console_success_cannot_create_durable_acceptance(self):
+    def test_synthetic_complete_native_contract_can_pass_lifecycle_only(self):
         before, after, fixture, reset = self.evidence()
+        report = vm.assess(before, after, fixture, reset)
+        self.assertEqual(report['verdict'], 'PASS')
+        self.assertEqual(report['scope'], 'controlled_vm_reboot_lifecycle')
+        self.assertEqual(report['termination_evidence']['kind'], 'nativebootended')
+        self.assertEqual(report['historical_manifest_phase_observed'], 'ACTIVE')
+        self.assertEqual(report['admission_history_verdict'], 'UNKNOWN')
+        self.assertEqual(report['continuous_quota_bound'], 'NOT_CLAIMED')
+
+    def test_missing_native_export_pins_and_cleanup_cannot_create_acceptance(self):
+        before, after, fixture, reset = self.evidence()
+        del after['recovery_close']
         after['cleanup_return_code'] = 0
         report = vm.assess(before, after, fixture, reset)
-        self.assertTrue(report['native_recovery_observed'])
         self.assertEqual(report['verdict'], 'UNKNOWN')
-        self.assertEqual(report['durable_old_epoch_closed'], 'NOT_EXPORTED')
-        self.assertEqual(report['continuous_quota_bound'], 'NOT_CLAIMED')
-        self.assertTrue(any('recovery_close_export' in gap for gap in report['blockers']))
-        self.assertFalse(report['cleanup_used'])
+        self.assertIn('native_recovery_close_export_unavailable', report['blockers'])
+        before, after, fixture, reset = self.evidence()
+        del fixture['expected_tool_hashes']
+        self.assertEqual(vm.assess(before, after, fixture, reset)['verdict'], 'UNKNOWN')
         with self.assertRaisesRegex(vm.FixtureError, 'owned_qmp_reset_fact_missing'):
             vm.assess(before, after, fixture, {})
+
+    def test_forged_closure_source_roster_anchor_and_inspector_failures(self):
+        cases = (
+            (lambda a: a['recovery_close']['recovery_close'].update(source_revision='0' * 40), 'source_or_executable'),
+            (lambda a: a['recovery_close']['recovery_close'].update(executable_sha256='0' * 64), 'source_or_executable'),
+            (lambda a: a['recovery_close']['recovery_close'].update(closed_journal_revision='0'), 'journal_number'),
+            (lambda a: a['recovery_close']['recovery_close']['bindings']['roster'][0].update(container_id='0' * 64), 'exact_removed_identity'),
+            (lambda a: a['recovery_close']['recovery_close']['clock_evidence'].update(anchor_sha256='0' * 64), 'native_boot_anchor'),
+            (lambda a: a['recovery_close']['recovery_close']['clock_evidence'].update(kind='qualified_same_boot_exact_process_fence'), 'native_boot_anchor'),
+            (lambda a: a['recovery_close']['recovery_close']['bindings']['manifest'].update(phase=4), 'retained_manifest'),
+            (lambda a: a['recovery_close']['recovery_close']['bindings'].update(intent_sha256='0' * 64), 'recovery_close_intent'),
+        )
+        for mutate, reason in cases:
+            before, after, fixture, reset = self.evidence()
+            mutate(after)
+            self.reseal(after)  # A checksum alone cannot authorize forged semantics.
+            with self.subTest(reason=reason), self.assertRaisesRegex(vm.FixtureError, reason):
+                vm.assess(before, after, fixture, reset)
+        before, after, fixture, reset = self.evidence()
+        after['recovery_close']['sha256'] = '0' * 64
+        with self.assertRaisesRegex(vm.FixtureError, 'recovery_close_digest'):
+            vm.assess(before, after, fixture, reset)
+        before, after, fixture, reset = self.evidence()
+        after['recovery_inspector']['return_code'] = 1
+        report = vm.assess(before, after, fixture, reset)
+        self.assertEqual(report['verdict'], 'UNKNOWN')
+        self.assertIn('native_recovery_inspector_not_successful', report['blockers'])
+
+    def test_restart_missing_events_wrong_exact_absence_and_cleanup_are_rejected(self):
+        for mutation, reason in (
+            (lambda a: a['events_after_recovery'].pop(), 'successor_lifecycle_incomplete'),
+            (lambda a: a['old_container_http_statuses'].update({'f' * 64: 404}), 'independent_old_cid_absence'),
+            (lambda a: a.update(cleanup_used=True), 'cleanup_cannot_supply'),
+            (lambda a: a['old_container_observations'][next(iter(a['old_container_observations']))].update(restart_count=1), 'terminal_inventory_incomplete'),
+            (lambda a: a['events_after_recovery'][0].update(Action='restart'), 'container_restarted'),
+        ):
+            before, after, fixture, reset = self.evidence()
+            mutation(after)
+            with self.subTest(reason=reason), self.assertRaisesRegex(vm.FixtureError, reason):
+                vm.assess(before, after, fixture, reset)
 
     def test_ssh_is_pinned_and_no_arbitrary_guest_or_qmp_command_is_allowed(self):
         with tempfile.TemporaryDirectory() as temp:

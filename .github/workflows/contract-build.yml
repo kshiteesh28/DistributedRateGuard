@@ -23,6 +23,38 @@ permissions:
   contents: read
 
 jobs:
+  platform-observer:
+    name: Constrained Docker observer diagnostics
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Observe host and equally confined peer permissions
+        run: |
+          docker pull ubuntu:24.04
+          mkdir -p observer-evidence
+          set +e
+          python3 tools/probes/docker_observer_preflight.py --image ubuntu:24.04 --expected-uid "$(id -u)" --output "$GITHUB_WORKSPACE/observer-evidence/report.json"
+          rg_observer_status=$?
+          set -e
+          python3 - "$rg_observer_status" <<'PYOBSERVED'
+          import json, pathlib, sys
+          path=pathlib.Path("observer-evidence/report.json")
+          value=json.loads(path.read_text())
+          value["script_exit_code"]=int(sys.argv[1])
+          path.write_text(json.dumps(value,sort_keys=True)+"\n")
+          # A negative permission result is a completed observation, never a
+          # runtime qualification. Setup/truncation/cleanup failures stay red.
+          if value.get("status") != "OBSERVED" or not all(x.get("removed") for x in value.get("cleanup",[])):
+              raise SystemExit(1)
+          PYOBSERVED
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ always() }}
+        with:
+          name: docker-observer-${{ github.run_id }}-${{ github.run_attempt }}
+          path: observer-evidence/report.json
+          retention-days: 30
+          if-no-files-found: error
   contract:
     name: C++20 protobuf/gRPC contract build
     runs-on: ubuntu-24.04

@@ -21,7 +21,11 @@ class ProvisionTests(unittest.TestCase):
         lock = vm.load_lock()
         self.assertIn('/20261017/', lock['image_url'])
         self.assertEqual(lock['image_sha256'], '04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94')
-        self.assertIsNone(lock['guest_packages'])
+        pinned = vm.package_input(lock['guest_packages'])
+        sdk = json.loads((ROOT / 'build-lock.json').read_text())['dependencies']['package_versions']
+        self.assertTrue(all(pinned.get(name) == version for name, version in sdk.items()))
+        self.assertIn('docker.io', pinned)
+        self.assertGreater(lock['package_observation']['run_id'], 0)
 
     def test_image_bytes_must_match_hash_and_cap(self):
         with tempfile.TemporaryDirectory() as directory:

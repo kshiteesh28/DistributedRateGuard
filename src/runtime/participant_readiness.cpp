@@ -73,7 +73,10 @@ namespace rateguard::runtime {
     if(value.is_object() && value.value("state",std::string{})=="REJECTED") {
       const auto code=value.contains("error_code")&&value["error_code"].is_string()
           ?DiagnosticCode(value["error_code"].get_ref<const std::string&>()):std::string_view("runtime_exception");
-      std::cerr<<nlohmann::json{{"control_error",code},{"participant",p.participant_id}}.dump()<<'\n';
+      nlohmann::json diagnostic{{"control_error",code},{"participant",p.participant_id}};
+      for(const auto* key:{"native_reason","native_disposition"})
+        if(value.contains(key)&&value[key].is_number_unsigned()&&value[key].get<std::uint64_t>()<=255)diagnostic[key]=value[key];
+      std::cerr<<diagnostic.dump()<<'\n';
     }
     if(value.is_discarded()||!value.is_object()||value.value("state",std::string{
     }

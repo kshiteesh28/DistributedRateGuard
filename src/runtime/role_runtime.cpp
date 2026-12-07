@@ -96,6 +96,12 @@ namespace rateguard::runtime {
       BIO_free(kb);
       if(!valid)throw std::runtime_error("server_credentials_binding");
     }
+    class ControlProcessError final : public std::runtime_error {
+      public:
+      ControlProcessError(unsigned reason,unsigned disposition)
+          :std::runtime_error("control_process_not_live"),reason(reason),disposition(disposition){}
+      unsigned reason,disposition;
+    };
     class RoleRuntime {
       public:
       explicit RoleRuntime(const RuntimeConfig& config):c(config){
@@ -111,7 +117,9 @@ namespace rateguard::runtime {
         }
         ;
         socklen_t size=sizeof(credentials);
-        if(::getsockopt(fd,SOL_SOCKET,SO_PEERCRED,&credentials,&size)!=0||size!=sizeof(credentials)||credentials.uid!=c.supervisor_uid||static_cast<std::uint64_t>(credentials.pid)!=c.supervisor_pid)return false;
+        if(::getsockopt(fd,SOL_SOCKET,SO_PEERCRED,&credentials,&size)!=0||size!=sizeof(credentials))throw std::runtime_error("control_peer_credentials");
+        if(credentials.uid!=c.supervisor_uid)throw std::runtime_error("control_peer_uid");
+        if(static_cast<std::uint64_t>(credentials.pid)!=c.supervisor_pid)throw std::runtime_error("control_peer_pid");
         if(!clock){
           auto m=ReadManifest(c.manifest_file);
           clock=Take<std::unique_ptr<platform::LinuxMonotonicClock>>(platform::CreateLinuxClock(m.candidate.clock_identity),"clock_binding");
@@ -133,7 +141,10 @@ namespace rateguard::runtime {
         }
         ,no);
         auto* p=std::get_if<platform::LinuxProcessObservation>(&proof);
-        return p&&p->disposition==platform::LinuxProcessDisposition::LiveIdentityMatched;
+        if(p&&p->disposition==platform::LinuxProcessDisposition::LiveIdentityMatched)return true;
+        const auto* failure=std::get_if<platform::LinuxProcessProbeFailure>(&proof);
+        throw ControlProcessError(static_cast<unsigned>(p?p->reason:failure?failure->reason:platform::LinuxProcessReason::ProcUnavailable),
+            static_cast<unsigned>(p?p->disposition:platform::LinuxProcessDisposition::Unknown));
 #else
         (void)fd;
         return false;
@@ -645,6 +656,9 @@ namespace rateguard::runtime {
           ;
         }
         else response=runtime.Command(command);
+      }
+      catch(const ControlProcessError& e){
+        response={{"state","REJECTED"},{"error_code","control_process_not_live"},{"native_reason",e.reason},{"native_disposition",e.disposition}};
       }
       catch(const std::exception& e){
         std::cerr << nlohmann::json{{"runtime_error",DiagnosticCode(e.what())}}.dump() << '\n';

@@ -131,7 +131,7 @@ def copy_image(source, target, lock):
 def package_input(path):
     if path is None:
         return {}
-    raw = Path(path).read_bytes()
+    raw = json.dumps(path).encode() if type(path) is dict else Path(path).read_bytes()
     need(len(raw) <= 65536, 'package_lock_cap')
     packages = json.loads(raw)
     need(type(packages) is dict and 0 < len(packages) <= 128, 'exact_guest_package_mapping_required')
@@ -287,7 +287,7 @@ def provision(workdir, image=None, download=False, packages=None, timeout=300):
     need(all(tools.values()), 'missing_host_tools:' + ','.join(k for k, v in tools.items() if not v))
     need((image is not None) != download, 'supply_image_or_explicit_download')
     need(10 <= timeout <= 900, 'bounded_boot_timeout_required')
-    packages = package_input(packages)
+    packages = package_input(packages if packages is not None else lock.get('guest_packages'))
     workdir = Path(workdir)
     need(workdir.is_absolute() and workdir == workdir.resolve() and workdir.name.startswith('rgvm-') and
          re.fullmatch('[A-Za-z0-9_./-]+', str(workdir)), 'new_safe_rgvm_workdir_required')

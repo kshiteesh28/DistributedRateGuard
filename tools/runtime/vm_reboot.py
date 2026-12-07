@@ -2,12 +2,13 @@
 """Controlled reset of an explicitly provisioned disposable QEMU guest only.
 
 No provisioning, host reboot, SSH reboot command, cleanup, journal decoding, or
-production recovery changes. Current native interfaces cannot export durable
-recovery-close proof: even successful observed recovery is reported UNKNOWN.
+production recovery changes. Native recovery-close export, measured boot facts,
+and independent Docker lifecycle evidence are all required for acceptance.
 """
 from __future__ import annotations
 import argparse
 import base64
+from collections import Counter
 import hashlib
 import json
 import os
@@ -26,10 +27,9 @@ import time
 import uuid
 
 MAX_OUTPUT = 1024 * 1024
-GAPS = [
-    'missing_native_source_bound_recovery_close_export: launch-journal revision/hash, exact historical CIDs Removed, closed operation, historical manifest digest, verified host-boot anchor hash',
-    'missing_durable_across_reboot_container_event_export: pre-reset and post-reset observations cannot establish a complete lifecycle across daemon restart',
-]
+GAPS = []
+TOOL_FILES = {'supervisor': 'rateguard_supervisor', 'recovery_inspect': 'rateguard_recovery_inspect',
+              'clock': 'rateguard_clock_linux_smoke', 'reader': 'rateguard_history_inspect'}
 
 
 class FixtureError(ValueError):
@@ -81,7 +81,7 @@ def validate_config(config):
                 'source_revision', 'image_id', 'build_relative', 'image_manifest_relative'}
     need(type(config) is dict and {'qmp_socket', 'qmp_device', 'qmp_inode', 'qemu_pid', 'qemu_start_ticks'}.issubset(config),
          'missing_qmp_peer_socket_metadata')
-    need(set(config) == required, 'fixture_fields_required')
+    need(required.issubset(config) and set(config) <= required | {'expected_tool_hashes'}, 'fixture_fields_required')
     need(config['isolated_disposable'] is True, 'explicit_disposable_fixture_required')
     need(str(uuid.UUID(config['fixture_uuid'])) == config['fixture_uuid'], 'canonical_fixture_uuid')
     need(config['ssh_host'] == '127.0.0.1', 'loopback_forward_only')
@@ -108,6 +108,11 @@ def validate_config(config):
     known = Path(config['known_hosts']).read_text().splitlines()
     need(len(known) == 1 and re.fullmatch(r'\[127\.0\.0\.1\]:' + str(config['ssh_port']) +
          r' ssh-ed25519 [A-Za-z0-9+/]+={0,2}', known[0]), 'single_exact_ed25519_hostkey_pin_required')
+    pins = config.get('expected_tool_hashes')
+    if pins is None:
+        raise FixtureUnavailable('external_native_tool_hash_pins_missing')
+    need(type(pins) is dict and set(pins) == set(TOOL_FILES) and all(re.fullmatch('[0-9a-f]{64}', value) for value in pins.values()),
+         'external_native_tool_hash_pins_invalid')
     validate_qmp_path(config)
     return config
 
@@ -226,10 +231,10 @@ class Session:
     def drain(self, pipe, name, cap):
         data = bytearray()
         while True:
-            line = pipe.readline(65537)
+            line = pipe.readline(MAX_OUTPUT + 1)
             if not line:
                 break
-            if len(line) > 65536 or len(data) + len(line) > cap:
+            if len(line) > MAX_OUTPUT or len(data) + len(line) > cap:
                 self.truncated = True
                 continue
             data.extend(line)
@@ -248,6 +253,8 @@ class Session:
             except queue.Empty:
                 need(self.process.poll() is None, 'guest_command_exited_before_' + status)
                 continue
+            if type(value) is dict and value.get('status') == 'fixture_blocked':
+                raise FixtureUnavailable(value['reason'])
             if type(value) is dict and value.get('status') == status:
                 return value
         raise FixtureUnavailable('guest_command_timeout_' + status)
@@ -279,7 +286,22 @@ def guest_facts(config, runtime, faults):
     info = json.loads(body)
     need(info['ID'] == config['guest_daemon_id'] and info['DockerRootDir'] == config['guest_docker_root'], 'guest_daemon_binding_mismatch')
     build = Path(config['guest_workspace']) / config['build_relative']
-    image = json.loads((Path(config['guest_workspace']) / config['image_manifest_relative']).read_text())['image_id']
+    image_manifest = json.loads((Path(config['guest_workspace']) / config['image_manifest_relative']).read_text())
+    image = image_manifest['image_id']
+    need(image_manifest.get('source_commit') == config['source_revision'], 'image_source_commit_mismatch')
+    tool_hashes = {}
+    for name, filename in TOOL_FILES.items():
+        expected = image_manifest.get('files_sha256', {}).get('tool:' + name)
+        if not expected or not (build / filename).is_file():
+            raise FixtureUnavailable('image_bound_native_tool_missing:' + name)
+        metadata = (build / filename).lstat()
+        need(stat.S_ISREG(metadata.st_mode) and 0 < metadata.st_size <= 256 * 1024 * 1024, 'native_tool_file_metadata')
+        actual = hashlib.sha256((build / filename).read_bytes()).hexdigest()
+        need(actual == expected, 'image_bound_native_tool_hash_mismatch:' + name)
+        if name not in config.get('expected_tool_hashes', {}):
+            raise FixtureUnavailable('external_native_tool_hash_pin_missing:' + name)
+        need(actual == config['expected_tool_hashes'][name], 'external_native_tool_hash_mismatch:' + name)
+        tool_hashes[name] = actual
     need(image == config['image_id'], 'guest_packaged_image_mismatch')
     code, image_observed = engine.request('GET', '/images/' + image + '/json')
     need(code == 200 and json.loads(image_observed)['Id'] == image, 'guest_image_identity_mismatch')
@@ -289,7 +311,7 @@ def guest_facts(config, runtime, faults):
     need(clock['boot_uuid'] == boot, 'guest_native_boot_clock_mismatch')
     return dict(machine_id=machine, boot_uuid=boot, qemu_uuid=hardware, daemon_id=info['ID'],
                 docker_root=info['DockerRootDir'], clock_identity=clock, source_revision=config['source_revision'],
-                image_id=image, engine_api=version['ApiVersion']), engine, build
+                image_id=image, tool_hashes=tool_hashes, engine_api=version['ApiVersion']), engine, build
 
 
 def anchors(root):
@@ -328,9 +350,11 @@ def guest_main(action, config):
             old_states[cid] = dict(http_status=code)
             if code == 200:
                 need(observed['State']['Running'] is False and observed['RestartCount'] == 0 and
-                     observed['HostConfig']['RestartPolicy']['Name'] == 'no', 'old_container_restarted')
-                old_states[cid].update(running=False, restart_count=0, restart_policy='no')
+                     observed['HostConfig']['RestartPolicy']['Name'] == 'no' and observed['State']['Status'] in ('exited', 'dead'),
+                     'old_container_restarted_or_not_terminal')
+                old_states[cid].update(running=False, restart_count=0, restart_policy='no', terminal_status=observed['State']['Status'])
         current['old_container_observations'] = old_states
+        current['events_before_recovery'] = engine.events(old['domain_id'], '0', event_until())
         if action == 'postboot':
             print(json.dumps(dict(status='fixture_postboot', observation=current)), flush=True)
             return 0
@@ -363,13 +387,20 @@ def guest_main(action, config):
         '--observer-pidns-inode', str(ns.st_ino), '--trace', str(trace), '--timeout-seconds', '100']
     command += ['--launch-plan', str(output / 'launch-plan.json')] if action == 'initial' else [
         '--recover', '--successor', str(output / 'launch-plan.json'), '--run-adapters']
+    event_since = str(time.time_ns() // 1_000_000_000 - 1)
     child = faults.Supervisor(command)
     if action == 'initial':
         child.wait_active(plan['epoch_id'])
         native = faults.read_manifest(root / ('epoch-' + plan['epoch_id']) / 'manifest-store/manifest.json', plan, 'ACTIVE')
         ids = faults.freeze_containers(engine, plan, native)
         snapshot = dict(facts=facts, anchors=anchors(root), runtime_root=str(root), container_ids=ids,
-                        epoch_id=plan['epoch_id'], authority_incarnation=plan['authority_incarnation'], domain_id=plan['domain_id'])
+                        epoch_id=plan['epoch_id'], authority_incarnation=plan['authority_incarnation'], domain_id=plan['domain_id'],
+                        policy_digest=plan['policy_digest'], participants=native['participants'],
+                        manifest_binding=canonical_envelope(root / ('epoch-' + plan['epoch_id']) / 'manifest-store/manifest.json', 'manifest'),
+                        intent_binding=canonical_envelope(root / ('epoch-' + plan['epoch_id']) / 'intent.json', 'inventory'),
+                        planned_roster=[{key: entry[key] for key in ('role', 'slot_id', 'participant_id', 'incarnation', 'create_operation_id')}
+                                        for entry in plan['containers']],
+                        events_before_reset=engine.events(plan['domain_id'], event_since, event_until()))
         persist(state_path, snapshot)
         print(json.dumps(dict(status='fixture_active', snapshot=snapshot)), flush=True)
         # This idle native supervisor is interrupted only by the owned QMP reset.
@@ -382,7 +413,8 @@ def guest_main(action, config):
     if result['return_code'] == 0 and not result['stdout_truncated'] and not result['timed_out']:
         new_manifest = faults.read_manifest(root / ('epoch-' + plan['epoch_id']) / 'manifest-store/manifest.json', plan, 'CLOSED')
         current.update(successor_epoch_id=plan['epoch_id'], successor_clock=plan['clock_identity'],
-                       successor_phase=new_manifest['phase'], successor_authority_incarnation=plan['authority_incarnation'])
+                       successor_phase=new_manifest['phase'], successor_authority_incarnation=plan['authority_incarnation'],
+                       successor_participants=new_manifest['participants'])
     current['old_container_http_statuses'] = {cid: engine.inspect(cid)[0] for cid in old['container_ids'].values()}
     current['domain_inventory'] = [row['Id'] for row in engine.domain(old['domain_id'])]
     historical = json.loads((root / ('epoch-' + old['epoch_id']) / 'manifest-store/manifest.json').read_text())
@@ -390,7 +422,17 @@ def guest_main(action, config):
     journal = root / 'launch-journal.v1'
     need(journal.stat().st_size <= 4 * 1024 * 1024, 'launch_journal_cap')
     current['launch_journal_sha256'] = hashlib.sha256(journal.read_bytes()).hexdigest()
-    current['native_launch_journal_decoded'] = False
+    current['events_after_recovery'] = engine.events(old['domain_id'], '0', event_until())
+    current['epoch_directories'] = sorted(path.name for path in root.iterdir() if path.name.startswith('epoch-'))
+    inspector = runtime.checker_capture([str(build / TOOL_FILES['recovery_inspect']), '--runtime-root', str(root),
+        '--domain', old['domain_id'], '--epoch', old['epoch_id']], timeout=30)
+    persist(output / 'recovery-inspector-result.json', inspector)
+    current['recovery_inspector'] = {key: inspector.get(key) for key in ('return_code', 'timed_out', 'stdout_truncated', 'stderr')}
+    if inspector.get('return_code') == 0 and not inspector.get('stdout_truncated') and not inspector.get('timed_out'):
+        current['recovery_close'] = json.loads(inspector['stdout'])
+        sidecar = root / ('epoch-' + old['epoch_id']) / 'recovery-close.v1'
+        need(sidecar.stat().st_size <= MAX_OUTPUT, 'native_close_sidecar_cap')
+        current['recovery_close_artifact_sha256'] = hashlib.sha256(sidecar.read_bytes()).hexdigest()
     print(json.dumps(dict(status='fixture_recovered_observation', observation=current)), flush=True)
     return 0
 
@@ -398,28 +440,188 @@ def guest_main(action, config):
 def verify_reboot(before, after, config):
     old, new = before['facts'], after['facts']
     need(old['boot_uuid'] != new['boot_uuid'] and old['clock_identity']['boot_uuid'] != new['clock_identity']['boot_uuid'], 'actual_native_reboot_fact_missing')
-    for key in ('machine_id', 'qemu_uuid', 'daemon_id', 'docker_root', 'source_revision', 'image_id'):
+    for key in ('machine_id', 'qemu_uuid', 'daemon_id', 'docker_root', 'source_revision', 'image_id', 'tool_hashes'):
         need(old[key] == new[key], 'reboot_binding_changed_' + key)
     need(new['machine_id'] == config['guest_machine_id'] and new['qemu_uuid'] == config['fixture_uuid'], 'reconnected_guest_not_fixture')
     need(before['anchors'] == after['anchors'] and before['runtime_root'] == after['runtime_root'] == config['guest_runtime_root'],
          'persistent_runtime_anchor_changed')
 
 
+def event_until():
+    now = time.time_ns()
+    return f'{now // 1_000_000_000}.{now % 1_000_000_000:09d}'
+
+
+def canonical_envelope(path, key):
+    need(path.stat().st_size <= MAX_OUTPUT, 'native_envelope_cap')
+    value = json.loads(path.read_text())
+    need(set(value) == {key, 'sha256'}, 'native_envelope_keys')
+    payload = value[key]
+    need(hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest() == value['sha256'],
+         'native_envelope_digest')
+    return dict(sha256=value['sha256'], payload=payload)
+
+
+def clock_fields(clock):
+    keys = ('boot_uuid', 'namespace_device', 'namespace_inode', 'monotonic_offset_seconds',
+            'monotonic_offset_nanoseconds', 'boottime_offset_seconds', 'boottime_offset_nanoseconds', 'clock_id')
+    return [str(clock[key]) for key in keys]
+
+
+def event_counts(events, allowed, domain):
+    counts = Counter()
+    positions = {}
+    for index, event in enumerate(events):
+        cid, action = event['Actor']['ID'], event['Action']
+        need(cid in allowed and event.get('Type') == 'container', 'unexpected_lifecycle_actor')
+        attributes = event['Actor'].get('Attributes', {})
+        need(attributes.get('io.rateguard.domain') == domain, 'lifecycle_event_domain')
+        need(action != 'restart', 'container_restarted')
+        need(type(event.get('timeNano')) is int and event['timeNano'] > 0, 'lifecycle_event_native_timestamp')
+        counts[cid, action] += 1
+        positions[cid, action] = index
+    return counts, positions
+
+
+def validate_pre_events(before):
+    ids = set(before['container_ids'].values())
+    counts, positions = event_counts(before['events_before_reset'], ids, before['domain_id'])
+    for cid in ids:
+        need(counts[cid, 'create'] == counts[cid, 'start'] == 1 and
+             not any(counts[cid, action] for action in ('die', 'destroy', 'restart')) and
+             positions[cid, 'create'] < positions[cid, 'start'], 'incomplete_pre_reset_lifecycle')
+
+
+def verify_native_close(before, after):
+    envelope = after['recovery_close']
+    need(set(envelope) == {'recovery_close', 'sha256'}, 'recovery_close_envelope')
+    proof = envelope['recovery_close']
+    need(set(proof) == {'schema_version', 'kind', 'bindings', 'closed_journal_revision', 'closed_journal_epochs',
+         'closed_journal_sha256', 'clock_evidence', 'source_revision', 'executable_sha256', 'removal_evidence',
+         'independent_inventory_verification'}, 'recovery_close_payload_keys')
+    digest = hashlib.sha256(json.dumps(proof, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    need(digest == envelope['sha256'], 'recovery_close_digest')
+    need(after['recovery_close_artifact_sha256'] == hashlib.sha256(json.dumps(envelope, sort_keys=True, separators=(',', ':')).encode()).hexdigest(),
+         'recovery_close_inspector_sidecar_mismatch')
+    need(proof['schema_version'] == 1 and proof['kind'] == 'derived_recovery_close' and
+         proof['removal_evidence'] == 'durable_source_removed_transition_delete204_get404' and
+         proof['independent_inventory_verification'] == 'required_not_attested_by_this_record', 'recovery_close_contract')
+    need(proof['source_revision'] == before['facts']['source_revision'] and
+         proof['executable_sha256'] == before['facts']['tool_hashes']['supervisor'], 'recovery_close_source_or_executable')
+    for key in ('closed_journal_revision', 'closed_journal_epochs'):
+        need(type(proof[key]) is str and re.fullmatch('[1-9][0-9]*', proof[key]) and int(proof[key]) < 1 << 64, 'recovery_close_journal_number')
+    need(proof['closed_journal_epochs'] == '1' and re.fullmatch('[0-9a-f]{64}', proof['closed_journal_sha256']) and int(proof['closed_journal_sha256'], 16) > 0,
+         'recovery_close_journal_prefix')
+    bound = proof['bindings']
+    for key in ('domain_id', 'epoch_id', 'authority_incarnation', 'policy_digest'):
+        need(bound[key] == before[key], 'recovery_close_binding_' + key)
+    need(bound['old_clock'] == clock_fields(before['facts']['clock_identity']), 'recovery_close_historical_clock')
+    need(bound['intent_sha256'] == before['intent_binding']['sha256'], 'recovery_close_intent')
+    original = before['manifest_binding']['payload']
+    phases = {'PREPARED': 1, 'ACTIVE': 2, 'DRAINING': 3, 'CLOSED': 4}
+    need(bound['manifest'] == dict(sha256=before['manifest_binding']['sha256'], phase=phases[original['phase']],
+                                   generation=original['generation']) and
+         after['historical_manifest_phase_observed'] == original['phase'], 'recovery_close_retained_manifest')
+    need(re.fullmatch('[0-9a-f]{32}', bound['close_operation']) and int(bound['close_operation'], 16) > 0,
+         'recovery_close_operation')
+    for name in ('intent_binding', 'manifest_binding'):
+        binding = before[name]
+        need(hashlib.sha256(json.dumps(binding['payload'], sort_keys=True, separators=(',', ':')).encode()).hexdigest() == binding['sha256'],
+             'host_retained_native_binding_digest')
+    expected = {p['participant_id']: p for p in before['planned_roster']}
+    actual = {p['participant']: p for p in bound['roster']}
+    need(len(actual) == len(bound['roster']) and set(actual) == set(expected), 'recovery_close_roster')
+    processes = {p['participant_id']: p for p in before['participants']}
+    role = {'authority': 0, 'replica': 1, 'adapter': 2, 'witness': 3}
+    for name, planned in expected.items():
+        row, prior = actual[name], processes[name]
+        need(row['role'] == role[planned['role']] and row['slot'] == planned['slot_id'] and
+             row['incarnation'] == planned['incarnation'] and row['create_operation'] == planned['create_operation_id'] and
+             row['container_id'] == before['container_ids'][name] and row['disposition'] == 'durable_removed' and
+             row['record_phase'] == 8, 'recovery_close_exact_removed_identity')
+        need(row['historical_process'] == dict(pid=prior['process']['pid'], start_ticks=prior['process']['pid_start_ticks'],
+                                               clock=clock_fields(prior['clock_identity'])), 'recovery_close_historical_process')
+    clock = proof['clock_evidence']
+    need(clock['kind'] == 'verified_same_host_prior_boot' and
+         clock['current_clock'] == clock_fields(after['facts']['clock_identity']) and
+         clock['anchor_sha256'] == before['anchors']['host-boot-anchor.json'], 'recovery_close_native_boot_anchor')
+    return envelope['sha256']
+
+
 def assess(before, after, config, reset):
     need(reset.get('acknowledged') is True and reset.get('command') == 'system_reset' and reset.get('fixture_uuid') == config['fixture_uuid'],
          'owned_qmp_reset_fact_missing')
     verify_reboot(before, after, config)
-    statuses = after.get('old_container_http_statuses', {})
-    observed = (after.get('recovery_return_code') == 0 and after.get('successor_phase') == 'CLOSED' and
-                after.get('successor_epoch_id') not in (None, before['epoch_id']) and
-                after.get('successor_clock') == after['facts']['clock_identity'] and
-                after.get('successor_authority_incarnation') not in (None, before['authority_incarnation']) and
-                set(statuses) == set(before['container_ids'].values()) and all(code == 404 for code in statuses.values()) and
-                after.get('domain_inventory') == [])
-    return dict(schema_version=1, verdict='UNKNOWN', scope='controlled_vm_reboot_observation',
-                native_recovery_observed=observed, blockers=GAPS,
-                admission_history_verdict='UNKNOWN', continuous_quota_bound='NOT_CLAIMED',
-                durable_old_epoch_closed='NOT_EXPORTED', cleanup_used=False)
+    need(not after.get('cleanup_used', False), 'cleanup_cannot_supply_reboot_evidence')
+    gaps = []
+    pins = config.get('expected_tool_hashes', {})
+    for name in TOOL_FILES:
+        if name not in pins:
+            gaps.append('external_native_tool_hash_pin_missing:' + name)
+        elif before['facts'].get('tool_hashes', {}).get(name) != pins[name]:
+            raise FixtureError('external_native_tool_hash_mismatch:' + name)
+    for key, gap in (('recovery_close', 'native_recovery_close_export_unavailable'),
+                     ('events_after_recovery', 'post_boot_daemon_lifecycle_unavailable'),
+                     ('events_before_recovery', 'pre_recovery_daemon_lifecycle_unavailable')):
+        if key not in after:
+            gaps.append(gap)
+    if 'events_before_reset' not in before:
+        gaps.append('host_retained_pre_reset_lifecycle_unavailable')
+    inspector = after.get('recovery_inspector', {})
+    if type(inspector.get('return_code')) is not int or inspector.get('return_code') != 0 or inspector.get('timed_out') is not False or inspector.get('stdout_truncated') is not False:
+        gaps.append('native_recovery_inspector_not_successful')
+    if after.get('recovery_return_code') != 0 or after.get('successor_phase') != 'CLOSED':
+        gaps.append('native_recovery_or_successor_not_closed')
+    for name in TOOL_FILES:
+        if not before['facts'].get('tool_hashes', {}).get(name):
+            gaps.append('image_bound_native_tool_missing:' + name)
+    if gaps:
+        return dict(schema_version=1, verdict='UNKNOWN', scope='controlled_vm_reboot_lifecycle', blockers=gaps,
+                    admission_history_verdict='UNKNOWN', continuous_quota_bound='NOT_CLAIMED', cleanup_used=False)
+    validate_pre_events(before)
+    digest = verify_native_close(before, after)
+    old_ids = set(before['container_ids'].values())
+    states = after['old_container_observations']
+    need(set(states) == old_ids and all(row == dict(http_status=200, running=False, restart_count=0, restart_policy='no',
+             terminal_status=row.get('terminal_status')) and row.get('terminal_status') in ('exited', 'dead')
+         for row in states.values()), 'old_container_terminal_inventory_incomplete_or_restarted')
+    statuses = after['old_container_http_statuses']
+    need(set(statuses) == old_ids and all(code == 404 for code in statuses.values()) and after['domain_inventory'] == [],
+         'independent_old_cid_absence_or_domain_inventory')
+    need(after['successor_epoch_id'] != before['epoch_id'] and after['successor_authority_incarnation'] != before['authority_incarnation'] and
+         after['successor_clock'] == after['facts']['clock_identity'] and
+         after['epoch_directories'] == sorted(['epoch-' + before['epoch_id'], 'epoch-' + after['successor_epoch_id']]), 'successor_not_fresh')
+    old_roster = {p['participant_id']: p for p in before['participants']}
+    new_roster = {p['participant_id']: p for p in after['successor_participants']}
+    need(set(old_roster) == set(new_roster) and len(new_roster) == len(after['successor_participants']), 'successor_roster_changed')
+    new_ids = {p['process']['container_id'] for p in new_roster.values()}
+    need(len(new_ids) == len(old_ids) and not old_ids.intersection(new_ids), 'successor_container_identity_reused')
+    for name, row in new_roster.items():
+        need(row['role'] == old_roster[name]['role'] and row['slot_id'] == old_roster[name]['slot_id'] and
+             row['incarnation'] != old_roster[name]['incarnation'] and
+             clock_fields(row['clock_identity']) == clock_fields(after['facts']['clock_identity']), 'successor_participant_not_fresh')
+    prefix = after['events_before_recovery']
+    retained = after.get('host_retained_postboot_prefix')
+    need(type(retained) is list and prefix[:len(retained)] == retained, 'host_retained_postboot_event_prefix_changed')
+    need(after.get('host_retained_old_container_observations') == states, 'host_retained_terminal_inventory_changed')
+    event_counts(prefix, old_ids, before['domain_id'])
+    events = after['events_after_recovery']
+    need(events[:len(prefix)] == prefix, 'post_boot_event_history_prefix_lost')
+    counts, positions = event_counts(events, old_ids | new_ids, before['domain_id'])
+    for cid in old_ids:
+        need(counts[cid, 'destroy'] == 1 and not counts[cid, 'start'] and not counts[cid, 'create'], 'old_container_restarted_or_not_destroyed')
+    for cid in new_ids:
+        need(all(counts[cid, action] == 1 for action in ('create', 'start', 'die', 'destroy')) and
+             positions[cid, 'create'] < positions[cid, 'start'] < positions[cid, 'die'] < positions[cid, 'destroy'] and
+             positions[cid, 'create'] > max(positions[old, 'destroy'] for old in old_ids), 'successor_lifecycle_incomplete_or_reordered')
+    return dict(schema_version=1, verdict='PASS', scope='controlled_vm_reboot_lifecycle', blockers=[],
+                recovery_close_sha256=digest, durable_old_epoch_closed='native_recovery_close_verified',
+                closed_journal_prefix={key: after['recovery_close']['recovery_close'][key] for key in
+                    ('closed_journal_revision', 'closed_journal_epochs', 'closed_journal_sha256')},
+                historical_manifest_phase_observed=after['historical_manifest_phase_observed'],
+                termination_evidence=dict(kind='nativebootended', old_boot_uuid=before['facts']['boot_uuid'],
+                                          new_boot_uuid=after['facts']['boot_uuid'], container_ids=sorted(old_ids)),
+                admission_history_verdict='UNKNOWN', continuous_quota_bound='NOT_CLAIMED', cleanup_used=False)
 
 
 def collect(config, output):
@@ -446,6 +648,7 @@ def collect(config, output):
         session = Session(ssh_command(config, 'initial'))
         before = session.message('fixture_active', timeout=180)['snapshot']
         need(before['facts']['machine_id'] != local_machine, 'guest_endpoint_is_this_host')
+        validate_pre_events(before)
         persist(output / 'before-reset.json', before)
         reset = qmp.reset()
         persist(output / 'owned-qmp-reset.json', reset)
@@ -477,6 +680,8 @@ def collect(config, output):
             result = recovery.finish(timeout=5)
             persist(output / 'recovery-ssh-result.json', result)
         need(result['return_code'] == 0 and not result['output_truncated'], 'guest_recovery_observation_failed')
+        observation['host_retained_postboot_prefix'] = after['events_before_recovery']
+        observation['host_retained_old_container_observations'] = after['old_container_observations']
         persist(output / 'recovery-observation.json', observation)
         report.update(assess(before, observation, config, reset))
         report.update(source_revision=config['source_revision'], image_id=config['image_id'], fixture_uuid=config['fixture_uuid'],
@@ -484,6 +689,8 @@ def collect(config, output):
     except Exception as error:
         report.update(verdict='UNKNOWN' if isinstance(error, (FixtureUnavailable, FileNotFoundError)) else 'FAIL',
                       reason=str(error) if isinstance(error, FixtureError) else type(error).__name__, cleanup_used=False)
+        if report['verdict'] == 'UNKNOWN':
+            report['blockers'] = [report['reason']]
     finally:
         if session is not None:
             try:
@@ -506,7 +713,11 @@ def main(argv=None):
         parser.add_argument('--guest-action', choices=('preflight', 'initial', 'postboot', 'recover'), required=True)
         parser.add_argument('--fixture-json', required=True)
         args = parser.parse_args(argv)
-        return guest_main(args.guest_action, json.loads(base64.b64decode(args.fixture_json)))
+        try:
+            return guest_main(args.guest_action, json.loads(base64.b64decode(args.fixture_json)))
+        except FixtureUnavailable as error:
+            print(json.dumps(dict(status='fixture_blocked', reason=str(error))), flush=True)
+            return 2
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--fixture', type=Path, required=True, help='explicit caller-provisioned isolated QEMU fixture JSON')
     parser.add_argument('--output-dir', type=Path, required=True)
@@ -520,6 +731,8 @@ def main(argv=None):
         report = dict(verdict='UNKNOWN' if isinstance(error, (FixtureUnavailable, FileNotFoundError)) else 'FAIL',
                       scope='controlled_vm_reboot_observation', blockers=GAPS,
                       reason=str(error) if isinstance(error, FixtureError) else 'fixture_input_' + type(error).__name__)
+        if report['verdict'] == 'UNKNOWN':
+            report['blockers'] = [report['reason']]
     print(json.dumps(report, sort_keys=True))
     return 0 if report['verdict'] == 'PASS' else 2 if report['verdict'] == 'UNKNOWN' else 1
 
