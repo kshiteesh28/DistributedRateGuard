@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "architecture": "amd64",
+  "image_url": "https://cloud-images.ubuntu.com/noble/20261017/noble-server-cloudimg-amd64.img",
+  "image_sha256": "04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94",
+  "image_max_bytes": 2147483648,
+  "guest_packages": null,
+  "guest_package_policy": "Supply an explicit package-name to exact Debian-version JSON mapping. No versions are inferred and no floating image or package fallback is permitted. Docker requires an explicitly pinned docker.io or docker-ce package.",
+  "host_tools": ["qemu-system-x86_64", "qemu-img", "cloud-localds", "ssh-keygen", "ssh"],
+  "scope": "Disposable owned QEMU guest only; no SDK or reboot acceptance claim."
+}

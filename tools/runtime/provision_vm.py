@@ -1,0 +1,433 @@
+#!/usr/bin/env python3
+"""Provision one owned, disposable Linux QEMU child; never reboot the host.
+
+Requires caller-installed host tools. A verified cloud image and explicit guest
+package versions are independent prerequisites; unspecified packages remain
+UNKNOWN. Private key bytes and cloud-init seed/user-data must not be published.
+"""
+from __future__ import annotations
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import selectors
+import shlex
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import time
+import urllib.request
+import uuid
+
+CAP = 1024 * 1024
+LOCK = Path(__file__).with_name('vm-fixture-lock.json')
+NAMES = frozenset({'base.img', 'overlay.qcow2', 'seed.img', 'user-data', 'meta-data',
+                   'client-key', 'client-key.pub', 'host-key', 'host-key.pub',
+                   'known_hosts', 'ownership.json', 'fixture.json', 'qmp.sock'})
+SECRET_NAMES = frozenset({'client-key', 'host-key', 'user-data', 'seed.img'})
+
+
+class Unavailable(ValueError):
+    pass
+
+
+def need(value, reason):
+    if not value:
+        raise Unavailable(reason)
+
+
+def private_write(path, data):
+    if isinstance(data, str):
+        data = data.encode()
+    with open(path, 'xb') as stream:
+        os.chmod(path, 0o600)
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def persist(path, value):
+    data = json.dumps(value, sort_keys=True, separators=(',', ':')) + '\n'
+    need(len(data) <= CAP, 'manifest_size_cap')
+    private_write(path, data)
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def run(argv, timeout=30, limit=CAP):
+    process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, start_new_session=True)
+    output = bytearray()
+    until = time.monotonic() + timeout
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            while selector.get_map():
+                remaining = until - time.monotonic()
+                need(remaining > 0, 'tool_timeout:' + Path(argv[0]).name)
+                for key, _ in selector.select(min(remaining, 0.25)):
+                    data = os.read(key.fd, min(65536, limit + 1))
+                    if not data:
+                        selector.unregister(key.fileobj)
+                    else:
+                        output.extend(data)
+                        need(len(output) <= limit, 'tool_output_cap:' + Path(argv[0]).name)
+        process.wait(timeout=max(0.01, until - time.monotonic()))
+        need(process.returncode == 0, 'tool_failed:' + Path(argv[0]).name)
+        return output.decode('utf-8', errors='strict')
+    except subprocess.TimeoutExpired:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+        raise Unavailable('tool_timeout:' + Path(argv[0]).name)
+    except Exception:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+        raise
+    finally:
+        process.stdout.close()
+
+
+def load_lock(path=LOCK):
+    lock = json.loads(Path(path).read_text())
+    need(lock['schema'] == 1 and lock['architecture'] == 'amd64', 'unsupported_fixture_lock')
+    need(lock['image_url'] == 'https://cloud-images.ubuntu.com/noble/20261017/noble-server-cloudimg-amd64.img', 'fixed_image_url_required')
+    need(lock['image_sha256'] == '04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94', 'fixed_image_hash_required')
+    return lock
+
+
+def copy_image(source, target, lock):
+    digest = hashlib.sha256()
+    total = 0
+    until = time.monotonic() + 600
+    with open(target, 'xb') as destination:
+        os.chmod(target, 0o600)
+        while True:
+            need(time.monotonic() < until, 'cloud_image_copy_timeout')
+            data = source.read(1024 * 1024)
+            if not data:
+                break
+            total += len(data)
+            need(total <= lock['image_max_bytes'], 'cloud_image_size_cap')
+            digest.update(data)
+            destination.write(data)
+        destination.flush()
+        os.fsync(destination.fileno())
+    need(total > 0 and digest.hexdigest() == lock['image_sha256'], 'cloud_image_hash_mismatch')
+    os.chmod(target, 0o400)
+    return total
+
+
+def package_input(path):
+    if path is None:
+        return {}
+    raw = Path(path).read_bytes()
+    need(len(raw) <= 65536, 'package_lock_cap')
+    packages = json.loads(raw)
+    need(type(packages) is dict and 0 < len(packages) <= 128, 'exact_guest_package_mapping_required')
+    for name, version in packages.items():
+        need(type(name) is str and re.fullmatch(r'[a-z0-9][a-z0-9+.-]{0,100}', name), 'package_name')
+        need(type(version) is str and re.fullmatch(r'[A-Za-z0-9.+:~_-]{1,200}', version) and '*' not in version,
+             'exact_package_version_required')
+    need('docker.io' in packages or 'docker-ce' in packages, 'explicit_docker_package_required')
+    return packages
+
+
+def cloud_config(client_public, host_private, host_public, packages):
+    need(client_public.startswith('ssh-ed25519 ') and host_public.startswith('ssh-ed25519 '), 'ed25519_keys_required')
+    docker = bool(packages)
+    config = {
+        'disable_root': True, 'ssh_pwauth': False,
+        'users': [{'name': 'rateguard', 'lock_passwd': True, 'shell': '/bin/bash',
+                   'ssh_authorized_keys': [client_public], 'sudo': False,
+                   'groups': ['docker'] if docker else []}],
+        'ssh_deletekeys': True,
+        'ssh_keys': {'ed25519_private': host_private, 'ed25519_public': host_public},
+        'ssh_genkeytypes': [], 'package_update': docker, 'package_upgrade': False,
+        'packages': [[name, version] for name, version in sorted(packages.items())],
+        # Guest-only visibility, used to bind guest identity to QMP UUID.
+        'runcmd': [['chmod', '0444', '/sys/class/dmi/id/product_uuid']],
+    }
+    if docker:
+        config['groups'] = ['docker']
+        config['runcmd'].append(['systemctl', 'enable', '--now', 'docker'])
+    config['runcmd'].append(['touch', '/var/lib/rateguard-vm-bootstrap-complete'])
+    return '#cloud-config\n' + json.dumps(config, sort_keys=True) + '\n'
+
+
+def qemu_command(tools, workdir, fixture_uuid, name, port):
+    need(1024 <= port <= 65535, 'unprivileged_loopback_port_required')
+    need(len(str(workdir / 'qmp.sock').encode()) < 108, 'qmp_path_cap')
+    return [tools['qemu-system-x86_64'], '-no-user-config', '-nodefaults', '-display', 'none',
+            '-serial', 'null', '-monitor', 'none', '-accel', 'tcg', '-m', '4096', '-smp', '2',
+            '-uuid', fixture_uuid, '-name', name,
+            '-drive', 'file=' + str(workdir / 'overlay.qcow2') + ',if=virtio,format=qcow2',
+            '-drive', 'file=' + str(workdir / 'seed.img') + ',if=virtio,format=raw,readonly=on',
+            '-netdev', 'user,id=net0,hostfwd=tcp:127.0.0.1:' + str(port) + '-:22',
+            '-device', 'virtio-net-pci,netdev=net0',
+            '-qmp', 'unix:' + str(workdir / 'qmp.sock') + ',server=on,wait=off']
+
+
+def process_identity(pid):
+    proc = Path('/proc') / str(pid)
+    fields = (proc / 'stat').read_text().rsplit(')', 1)[1].split()
+    argv = (proc / 'cmdline').read_bytes()
+    return int(fields[19]), hashlib.sha256(argv).hexdigest()
+
+
+def ssh_command(endpoint, script):
+    return ['ssh', '-F', '/dev/null', '-T', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes',
+            '-o', 'IdentityAgent=none', '-o', 'StrictHostKeyChecking=yes', '-o', 'UpdateHostKeys=no',
+            '-o', 'GlobalKnownHostsFile=/dev/null', '-o', 'UserKnownHostsFile=' + endpoint['known_hosts'],
+            '-o', 'ProxyCommand=none', '-o', 'ProxyJump=none', '-o', 'ClearAllForwardings=yes',
+            '-o', 'ConnectTimeout=3', '-o', 'ConnectionAttempts=1',
+            '-i', endpoint['ssh_identity'], '-p', str(endpoint['ssh_port']),
+            endpoint['ssh_user'] + '@127.0.0.1', shlex.join(['python3', '-c', script])]
+
+
+def observe_guest(endpoint, packages):
+    script = """import json,pathlib,platform,subprocess
+p=pathlib.Path
+packages=PACKAGES
+actual={}
+for name in packages:
+ r=subprocess.run(['dpkg-query','-W','-f=${Version}',name],capture_output=True,text=True,timeout=5)
+ actual[name]=r.stdout.strip() if r.returncode==0 else None
+r=subprocess.run(['docker','info','--format','{{.ID}}'],capture_output=True,text=True,timeout=10) if packages else None
+print(json.dumps(dict(machine_id=p('/etc/machine-id').read_text().strip(),product_uuid=p('/sys/class/dmi/id/product_uuid').read_text().strip().lower(),kernel=platform.release(),packages=actual,daemon_id=r.stdout.strip() if r and r.returncode==0 else None,bootstrap_complete=p('/var/lib/rateguard-vm-bootstrap-complete').exists())))
+""".replace('PACKAGES', repr(sorted(packages)))
+    observed = json.loads(run(ssh_command(endpoint, script), timeout=25, limit=65536))
+    need(observed['product_uuid'] == endpoint['fixture_uuid'], 'guest_qemu_uuid_mismatch')
+    need(re.fullmatch('[0-9a-f]{32}', observed['machine_id']), 'guest_machine_id_invalid')
+    return observed
+
+
+def owned_process(manifest):
+    if 'endpoint' not in manifest:
+        return False
+    endpoint = manifest['endpoint']
+    pid = endpoint['qemu_pid']
+    need(type(pid) is int and pid > 1, 'owned_child_pid_required')
+    try:
+        fields = (Path('/proc') / str(pid) / 'stat').read_text().rsplit(')', 1)[1].split()
+        if fields[0] == 'Z':
+            return False
+        start, digest = process_identity(pid)
+    except FileNotFoundError:
+        return False
+    need(start == endpoint['qemu_start_ticks'] and digest == manifest['process_argv_sha256'], 'owned_process_identity_changed')
+    argv = (Path('/proc') / str(pid) / 'cmdline').read_bytes().split(b'\0')
+    need(b'-uuid' in argv and argv[argv.index(b'-uuid') + 1].decode() == endpoint['fixture_uuid'], 'owned_process_uuid_mismatch')
+    return True
+
+
+def cleanup(manifest):
+    need(manifest.get('schema') == 1 and manifest.get('kind') == 'rateguard-owned-qemu', 'owned_manifest_required')
+    workdir = Path(manifest['workdir'])
+    need(workdir.is_absolute() and workdir == workdir.resolve() and workdir.name.startswith('rgvm-'), 'owned_workdir_required')
+    metadata = workdir.lstat()
+    need(stat.S_ISDIR(metadata.st_mode) and metadata.st_uid == os.geteuid() and stat.S_IMODE(metadata.st_mode) == 0o700,
+         'private_owned_workdir_required')
+    marker = workdir / 'ownership.json'
+    need(hashlib.sha256(marker.read_bytes()).hexdigest() == manifest['ownership_sha256'], 'ownership_marker_mismatch')
+    ownership = json.loads(marker.read_bytes())
+    need(ownership['fixture_uuid'] == manifest['fixture_uuid'] and ownership['workdir'] == str(workdir) and
+         ownership['uid'] == os.geteuid(), 'ownership_binding_mismatch')
+    if 'endpoint' in manifest:
+        need(ownership.get('qemu_pid') == manifest['endpoint']['qemu_pid'] and
+             ownership.get('qemu_start_ticks') == manifest['endpoint']['qemu_start_ticks'] and
+             ownership.get('process_argv_sha256') == manifest['process_argv_sha256'], 'owned_process_record_mismatch')
+    resources = manifest['owned_resources']
+    need(type(resources) is list and set(resources) == {str(workdir / name) for name in NAMES}, 'exact_owned_resources_required')
+    if owned_process(manifest):
+        pid = manifest['endpoint']['qemu_pid']
+        os.kill(pid, signal.SIGTERM)
+        until = time.monotonic() + 10
+        while time.monotonic() < until:
+            try:
+                os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                pass
+            if not owned_process(manifest):
+                break
+            time.sleep(0.05)
+        if owned_process(manifest):
+            os.kill(pid, signal.SIGKILL)
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
+    # Only direct recorded children are unlinked. Never recurse into a caller's
+    # directory or delete the supplied base image, parent, or shared resources.
+    for name in sorted(NAMES - {'ownership.json', 'fixture.json'}):
+        path = workdir / name
+        if path.exists() or path.is_symlink():
+            need(not path.is_dir() or path.is_symlink(), 'unexpected_owned_subdirectory')
+            path.unlink()
+    need(set(p.name for p in workdir.iterdir()) <= {'ownership.json', 'fixture.json'}, 'unrecorded_resources_preserved')
+    (workdir / 'fixture.json').unlink(missing_ok=True)
+    marker.unlink()
+    workdir.rmdir()
+
+
+def provision(workdir, image=None, download=False, packages=None, timeout=300):
+    need(sys.platform == 'linux' and Path('/proc/self/stat').exists(), 'linux_owned_qemu_host_required')
+    lock = load_lock()
+    tools = {name: shutil.which(name) for name in lock['host_tools']}
+    need(all(tools.values()), 'missing_host_tools:' + ','.join(k for k, v in tools.items() if not v))
+    need((image is not None) != download, 'supply_image_or_explicit_download')
+    need(10 <= timeout <= 900, 'bounded_boot_timeout_required')
+    packages = package_input(packages)
+    workdir = Path(workdir)
+    need(workdir.is_absolute() and workdir == workdir.resolve() and workdir.name.startswith('rgvm-') and
+         re.fullmatch('[A-Za-z0-9_./-]+', str(workdir)), 'new_safe_rgvm_workdir_required')
+    need(not workdir.exists() and not workdir.is_symlink(), 'new_workdir_required')
+    need(len(str(workdir / 'qmp.sock').encode()) < 108, 'qmp_path_cap')
+    fixture_uuid = str(uuid.uuid4())
+    name = 'rgvm-' + fixture_uuid[:8]
+    qemu_version = run([tools['qemu-system-x86_64'], '--version'], limit=16384).splitlines()[0]
+    workdir.mkdir(mode=0o700)
+    ownership = dict(fixture_uuid=fixture_uuid, workdir=str(workdir), uid=os.geteuid(), token=secrets.token_hex(32))
+    persist(workdir / 'ownership.json', ownership)
+    manifest = dict(schema=1, kind='rateguard-owned-qemu', fixture_uuid=fixture_uuid, workdir=str(workdir),
+                    ownership_sha256=hashlib.sha256((workdir / 'ownership.json').read_bytes()).hexdigest(),
+                    owned_resources=sorted(str(workdir / item) for item in NAMES),
+                    secret_resources=sorted(str(workdir / item) for item in SECRET_NAMES),
+                    status='UNKNOWN', reason='bootstrap_incomplete', image_sha256=lock['image_sha256'],
+                    image_url=lock['image_url'], guest_package_input=packages,
+                    qemu_version=qemu_version)
+    child = None
+    try:
+        if image is not None:
+            with open(image, 'rb') as source:
+                manifest['image_bytes'] = copy_image(source, workdir / 'base.img', lock)
+        else:
+            request = urllib.request.Request(lock['image_url'], headers={'User-Agent': 'RateGuard-disposable-fixture/1'})
+            class NoRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, *args, **kwargs):
+                    raise Unavailable('image_redirect_forbidden')
+            opener = urllib.request.build_opener(NoRedirect)
+            with opener.open(request, timeout=30) as source:
+                need(source.geturl() == lock['image_url'], 'image_redirect_forbidden')
+                manifest['image_bytes'] = copy_image(source, workdir / 'base.img', lock)
+        run([tools['qemu-img'], 'create', '-q', '-f', 'qcow2', '-F', 'qcow2', '-b',
+             str(workdir / 'base.img'), str(workdir / 'overlay.qcow2')])
+        os.chmod(workdir / 'overlay.qcow2', 0o600)
+        for prefix in ('client-key', 'host-key'):
+            run([tools['ssh-keygen'], '-q', '-t', 'ed25519', '-N', '', '-C', '', '-f', str(workdir / prefix)])
+            os.chmod(workdir / prefix, 0o600)
+            os.chmod(workdir / (prefix + '.pub'), 0o600)
+        client_public = (workdir / 'client-key.pub').read_text().strip()
+        host_public = (workdir / 'host-key.pub').read_text().strip()
+        private_write(workdir / 'user-data', cloud_config(client_public, (workdir / 'host-key').read_text(), host_public, packages))
+        private_write(workdir / 'meta-data', json.dumps({'instance-id': fixture_uuid, 'local-hostname': name}))
+        run([tools['cloud-localds'], str(workdir / 'seed.img'), str(workdir / 'user-data'), str(workdir / 'meta-data')])
+        os.chmod(workdir / 'seed.img', 0o600)
+        with socket.socket() as reservation:
+            reservation.bind(('127.0.0.1', 0))
+            port = reservation.getsockname()[1]
+        endpoint = dict(isolated_disposable=True, fixture_uuid=fixture_uuid, qemu_name=name,
+                        qmp_socket=str(workdir / 'qmp.sock'), ssh_host='127.0.0.1', ssh_port=port,
+                        ssh_user='rateguard', ssh_identity=str(workdir / 'client-key'), known_hosts=str(workdir / 'known_hosts'))
+        private_write(workdir / 'known_hosts', '[127.0.0.1]:' + str(port) + ' ' + ' '.join(host_public.split()[:2]) + '\n')
+        argv = qemu_command(tools, workdir, fixture_uuid, name, port)
+        child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True, umask=0o077)
+        endpoint['qemu_pid'] = child.pid
+        endpoint['qemu_start_ticks'], manifest['process_argv_sha256'] = process_identity(child.pid)
+        manifest['endpoint'] = endpoint
+        ownership.update(qemu_pid=child.pid, qemu_start_ticks=endpoint['qemu_start_ticks'],
+                         process_argv_sha256=manifest['process_argv_sha256'])
+        # Record exact launched process identity in the original private marker.
+        fd = os.open(workdir / 'ownership.json', os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW)
+        with os.fdopen(fd, 'w') as marker:
+            json.dump(ownership, marker, sort_keys=True, separators=(',', ':'))
+            marker.flush()
+            os.fsync(marker.fileno())
+        manifest['ownership_sha256'] = hashlib.sha256((workdir / 'ownership.json').read_bytes()).hexdigest()
+        until = time.monotonic() + timeout
+        while not (workdir / 'qmp.sock').exists() and time.monotonic() < until:
+            need(child.poll() is None, 'owned_qemu_exited')
+            time.sleep(0.05)
+        qmp = workdir / 'qmp.sock'
+        need(qmp.exists() and stat.S_ISSOCK(qmp.lstat().st_mode), 'qmp_not_ready')
+        os.chmod(qmp, 0o600)
+        endpoint['qmp_device'], endpoint['qmp_inode'] = qmp.lstat().st_dev, qmp.lstat().st_ino
+        observed = None
+        while time.monotonic() < until:
+            need(child.poll() is None, 'owned_qemu_exited')
+            try:
+                observed = observe_guest(endpoint, packages)
+                if observed['bootstrap_complete']:
+                    break
+            except (Unavailable, ValueError, OSError):
+                pass
+            time.sleep(1)
+        need(observed is not None and observed['bootstrap_complete'], 'guest_bootstrap_timeout')
+        manifest['observed_guest'] = observed
+        endpoint['guest_machine_id'] = observed['machine_id']
+        if observed['daemon_id']:
+            endpoint['guest_daemon_id'] = observed['daemon_id']
+        if not packages:
+            manifest['reason'] = 'bootstrap_dependencies_unspecified'
+        elif observed['packages'] != packages or not observed['daemon_id']:
+            manifest['reason'] = 'guest_package_or_docker_pin_not_observed'
+        else:
+            manifest['status'] = 'PROVISIONED'
+            manifest['reason'] = 'disposable_guest_only_no_reboot_acceptance_claim'
+        persist(workdir / 'fixture.json', manifest)
+        return manifest
+    except Exception:
+        # The direct Popen child is ours; no PID from untrusted input is killed.
+        if child is not None and child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=5)
+        manifest['reason'] = 'provision_failed_owned_files_retained'
+        if not (workdir / 'fixture.json').exists():
+            persist(workdir / 'fixture.json', manifest)
+        raise
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest='action', required=True)
+    create = sub.add_parser('provision')
+    create.add_argument('--workdir', required=True)
+    create.add_argument('--image')
+    create.add_argument('--download', action='store_true')
+    create.add_argument('--guest-package-lock')
+    create.add_argument('--timeout', type=int, default=300)
+    remove = sub.add_parser('cleanup')
+    remove.add_argument('--fixture', required=True)
+    args = parser.parse_args(argv)
+    try:
+        if args.action == 'cleanup':
+            cleanup(json.loads(Path(args.fixture).read_text()))
+            print(json.dumps({'status': 'CLEANED', 'scope': 'owned_child_resources_only'}))
+        else:
+            result = provision(args.workdir, args.image, args.download, args.guest_package_lock, args.timeout)
+            print(json.dumps({'status': result['status'], 'reason': result['reason'],
+                              'manifest': str(Path(args.workdir) / 'fixture.json')}))
+        return 0 if args.action == 'cleanup' or result['status'] == 'PROVISIONED' else 2
+    except (Unavailable, OSError, ValueError, subprocess.SubprocessError) as error:
+        # Labels only; command output, user-data and private keys never enter reports.
+        print(json.dumps({'status': 'UNKNOWN', 'reason': str(error) if isinstance(error, Unavailable) else type(error).__name__}))
+        return 2
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

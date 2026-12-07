@@ -49,6 +49,22 @@ jobs:
           dpkg-query -W nlohmann-json3-dev
           dpkg-query -W libgrpc++-dev libgrpc-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc libssl-dev zlib1g-dev
 
+      - name: Observe disposable VM inputs (not qualification)
+        run: |
+          python3 - <<'PYVMINPUT'
+          import json, pathlib, re, shutil, subprocess
+          candidates = {}
+          for package in ("qemu-system-x86", "cloud-image-utils", "docker.io"):
+              observed = subprocess.run(["apt-cache", "policy", package], capture_output=True, text=True, timeout=20)
+              found = re.search(r"^\s*Candidate:\s*(\S+)\s*$", observed.stdout, re.M)
+              candidates[package] = found.group(1) if found and found.group(1) != "(none)" else None
+          result = {"scope":"vm_input_observation_only", "qualification":False, "package_candidates":candidates,
+                    "installed_tools":{name:shutil.which(name) for name in ("qemu-system-x86_64", "qemu-img", "cloud-localds", "ssh")}}
+          pathlib.Path("build").mkdir(exist_ok=True)
+          pathlib.Path("build/vm-package-observation.json").write_text(json.dumps(result, sort_keys=True)+"\n")
+          print(json.dumps(result, sort_keys=True))
+          PYVMINPUT
+
       - name: Check build-lock verifier rejection cases
         run: python3 -m unittest discover -s tools/tests -v
 
@@ -308,6 +324,7 @@ jobs:
           path: |
             build/draft-feedback.json
             build/CMakeCache.txt
+            build/vm-package-observation.json
             build/CMakeFiles/CMakeConfigureLog.yaml
             build/strict-correctness/campaign-plan.json
             build/strict-correctness/campaign-result.json
