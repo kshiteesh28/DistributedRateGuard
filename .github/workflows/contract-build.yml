@@ -59,7 +59,7 @@ jobs:
     needs: platform-observer
     name: C++20 protobuf/gRPC contract build
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - name: Check out source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -87,7 +87,7 @@ jobs:
           python3 - <<'PYVMINPUT'
           import json, pathlib, re, shutil, subprocess
           candidates = {}
-          for package in ("qemu-system-x86", "cloud-image-utils", "docker.io"):
+          for package in ("qemu-system-x86", "cloud-image-utils", "docker.io", "git", "openssl"):
               observed = subprocess.run(["apt-cache", "policy", package], capture_output=True, text=True, timeout=20)
               found = re.search(r"^\s*Candidate:\s*(\S+)\s*$", observed.stdout, re.M)
               candidates[package] = found.group(1) if found and found.group(1) != "(none)" else None
@@ -143,6 +143,17 @@ jobs:
           do
             python3 tools/runtime/faults.py --build-dir "$(realpath build)" --output-dir "$GITHUB_WORKSPACE/build/fault-$rg_target" --image-manifest "$GITHUB_WORKSPACE/build/runtime-image.json" --source-revision "$GITHUB_SHA" --target "$rg_target" --replicas 3
           done
+
+      - name: Qualify controlled disposable-VM reboot recovery
+        if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+        run: |
+          python3 - <<'PYVMHOST'
+          import json, subprocess
+          lock = json.load(open("tools/runtime/vm-fixture-lock.json"))
+          packages = [name + "=" + version for name, version in lock["host_packages"].items()]
+          subprocess.run(["sudo", "apt-get", "install", "--yes", *packages], check=True)
+          PYVMHOST
+          python3 tools/runtime/vm_ci.py --source-root "$GITHUB_WORKSPACE" --build-dir "$GITHUB_WORKSPACE/build" --image-manifest "$GITHUB_WORKSPACE/build/runtime-image.json" --work-dir "/tmp/rgvm-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" --output-dir "$GITHUB_WORKSPACE/build/controlled-vm-ci" --download --deadline-seconds 1200 --boot-timeout 300
 
       - name: Check one million actual strict commits independently
         if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
@@ -351,6 +362,9 @@ jobs:
               path = pathlib.Path("build/runtime-smoke") / name
               if path.is_file() and path.stat().st_size <= 32768:
                   print(json.dumps({"artifact": str(path), "evidence": json.loads(path.read_text())}, sort_keys=True))
+          vm_path = pathlib.Path("build/controlled-vm-ci/controlled-vm-ci-result.json")
+          if vm_path.is_file() and vm_path.stat().st_size <= 1048576:
+              print(json.dumps({"artifact": str(vm_path), "evidence": json.loads(vm_path.read_text())}, sort_keys=True))
           PYFAIL
 
       - name: Preserve the observed build manifest
@@ -362,6 +376,7 @@ jobs:
             build/draft-feedback.json
             build/CMakeCache.txt
             build/vm-package-observation.json
+          build/controlled-vm-ci/controlled-vm-ci-result.json
             build/CMakeFiles/CMakeConfigureLog.yaml
             build/strict-correctness/campaign-plan.json
             build/strict-correctness/campaign-result.json
