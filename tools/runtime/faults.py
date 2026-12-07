@@ -12,14 +12,10 @@ import http.client
 import json
 import os
 from pathlib import Path
-import queue
 import re
-import signal
 import socket
-import subprocess
 import sys
 import tempfile
-import threading
 import time
 from urllib.parse import urlencode
 
@@ -113,76 +109,14 @@ def freeze_containers(engine, plan, active):
     return frozen
 
 
-class Supervisor:
-    """Drain both pipes while retaining bounded output and a bounded marker queue."""
-    def __init__(self, argv):
-        self.process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, close_fds=True, start_new_session=True)
-        self.markers = queue.Queue(maxsize=32)
-        self.buffers = {}
-        self.messages = []
-        self.truncated = False
-        self.finished_result = None
-        self.threads = [threading.Thread(target=self._stdout), threading.Thread(target=runtime._drain,
-            args=(self.process.stderr, 4096, self.buffers, 'stderr'))]
-        for thread in self.threads:
-            thread.start()
-
-    def _stdout(self):
-        retained = bytearray()
-        while True:
-            line = self.process.stdout.readline(4097)
-            if not line:
-                break
-            if len(line) > 4096 or len(retained) + len(line) > 32768:
-                self.truncated = True
-                continue
-            retained.extend(line)
-            try:
-                message = json.loads(line)
-                if type(message) is dict:
-                    self.messages.append(message)
-                    self.markers.put_nowait(message)
-            except (ValueError, queue.Full):
-                self.truncated = True
-        self.buffers['stdout'] = retained.decode('utf-8', errors='replace')
-
-    def wait_active(self, epoch, timeout=90):
-        end = time.monotonic() + timeout
-        while time.monotonic() < end:
-            try:
-                message = self.markers.get(timeout=min(0.2, max(0.001, end - time.monotonic())))
-            except queue.Empty:
-                runtime.require(self.process.poll() is None, 'supervisor_exited_before_active')
-                continue
-            if message.get('status') == 'active':
-                runtime.require(message.get('epoch') == epoch, 'active_marker_epoch')
-                return time.monotonic_ns()
-        raise runtime.DriverError('active_marker_timeout')
-
-    def finish(self, timeout=140):
-        if self.finished_result is not None:
-            return self.finished_result
-        timed_out = False
-        try:
-            code = self.process.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            os.killpg(self.process.pid, signal.SIGKILL)
-            code = self.process.wait()
-        for thread in self.threads:
-            thread.join(timeout=10)
-            runtime.require(not thread.is_alive(), 'supervisor_pipe_timeout')
-        self.process.stdout.close()
-        self.process.stderr.close()
-        self.finished_result = dict(return_code=code, timed_out=timed_out, stdout_truncated=self.truncated, **self.buffers)
-        return self.finished_result
+Supervisor = runtime.Supervisor
 
 
 def qualify(active, closed, result, injection, frozen, absence, domain_inventory, events, epochs):
     """Accept native closure and daemon evidence, never cleanup return codes."""
     runtime.require(active['phase'] == 'ACTIVE' and closed['phase'] == 'CLOSED', 'native_closure_required')
-    runtime.require(result['return_code'] != 0 and not result['timed_out'] and not result['stdout_truncated'],
+    runtime.require(type(result['return_code']) is int and result['return_code'] != 0 and
+                    result.get('native_exit_known', True) is True and not result['timed_out'] and not result['stdout_truncated'],
                     'expected_bounded_supervisor_failure')
     runtime.require(injection['kill_http_status'] == 204 and injection['active_ns'] <= injection['kill_started_ns'] <= injection['kill_finished_ns'],
                     'fault_injection_not_confirmed')
@@ -209,7 +143,8 @@ def qualify(active, closed, result, injection, frozen, absence, domain_inventory
 def collect(args):
     runtime.require(args.output_dir.is_absolute(), 'absolute_output_directory_required')
     args.output_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
-    output, stage, plan, child = args.output_dir, 'platform', None, None
+    output, stage, plan, child, runner = args.output_dir, 'platform', None, None, None
+    supervisor_cleanup_attempted = False
     report = {}
     try:
         runtime.require(sys.platform == 'linux' and os.geteuid() != 0, 'linux_nonroot_required')
@@ -241,10 +176,13 @@ def collect(args):
         runtime.write_json(output / 'campaign-input.json', report)
         stage = 'launch'
         since = str(time.time_ns() // 1_000_000_000 - 1)
-        child = Supervisor([str(build / 'rateguard_supervisor'), '--launch-plan', str(output / 'launch-plan.json'),
+        runner = runtime.prepare_supervisor(build, image_metadata, parent, output,
+            ['--launch-plan', str(output / 'launch-plan.json'),
             '--runtime-root', str(root), '--engine-api', api, '--docker-socket', '/var/run/docker.sock',
             '--observer-pidns-device', str(ns.st_dev), '--observer-pidns-inode', str(ns.st_ino),
-            '--trace', str(trace), '--run-adapters', '--timeout-seconds', '100'])
+            '--trace', str(trace), '--run-adapters', '--timeout-seconds', '100'], args.source_revision)
+        supervisor_argv = runner.argv
+        child = Supervisor(supervisor_argv, runner=runner)
         active_ns = child.wait_active(plan['epoch_id'])
         manifest_path = root / ('epoch-' + plan['epoch_id']) / 'manifest-store/manifest.json'
         active = read_manifest(manifest_path, plan, 'ACTIVE')
@@ -262,6 +200,7 @@ def collect(args):
         stage = 'native_closure'
         result = child.finish()
         runtime.write_json(output / 'supervisor-result.json', result)
+        runtime.require(result.get('native_exit_known') is True, 'native_supervisor_exit_unknown')
         closed = read_manifest(manifest_path, plan, 'CLOSED')
         runtime.write_json(output / 'closed-manifest.json', closed)
         stage = 'daemon_fencing'
@@ -281,6 +220,8 @@ def collect(args):
         report.update(kill=injection, workload_start_ns=starts[0] if starts else None,
                       killed_before_workload_start=injection['kill_finished_ns'] < starts[0] if starts else None,
                       workload_start_cancelled=not starts)
+        supervisor_cleanup_attempted = True
+        report['supervisor_container_cleanup'] = runner.cleanup()
     except Exception as error:
         report.update(verdict='FAIL', stage=stage, reason=str(error) if isinstance(error, runtime.DriverError) else type(error).__name__,
             scope='single_epoch_fault_containment', admission_history_verdict='UNKNOWN', safety_acceptance='NOT_EVALUATED')
@@ -291,6 +232,12 @@ def collect(args):
                 runtime.write_json(output / 'failed-supervisor-result.json', child.finish(timeout=5))
             except Exception as child_error:
                 report['supervisor_capture_error'] = type(child_error).__name__
+        if runner is not None and not supervisor_cleanup_attempted:
+            supervisor_cleanup_attempted = True
+            try:
+                report['supervisor_container_cleanup'] = runner.cleanup(diagnostic_only=True)
+            except Exception as cleanup_error:
+                report['supervisor_container_cleanup_error'] = type(cleanup_error).__name__
         if plan is not None:
             try:
                 runtime.cleanup_owned(plan, output)

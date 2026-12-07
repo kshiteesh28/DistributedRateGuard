@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 import sys
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -14,6 +15,45 @@ spec.loader.exec_module(driver)
 
 
 class DeploymentDriverTests(unittest.TestCase):
+    def test_supervisor_wrapper_keeps_exact_paths_and_excludes_host_executable(self):
+        from runtime import supervisor_container
+        runner = SimpleNamespace()
+        arguments = ['--runtime-root', '/tmp/rg-test/r', '--run-adapters']
+        with patch.object(supervisor_container, 'prepare', return_value=runner) as prepare:
+            self.assertIs(driver.prepare_supervisor(Path('/build'), {'image_id': 'pinned'},
+                Path('/tmp/rg-test'), Path('/private/output'), arguments, 'a' * 40), runner)
+        self.assertEqual(prepare.call_args.kwargs, dict(build_dir=Path('/build'), image_manifest={'image_id': 'pinned'},
+            runtime_parent=Path('/tmp/rg-test'), output_dir=Path('/private/output'), supervisor_args=arguments,
+            source_revision='a' * 40))
+
+    def test_stream_capture_maps_native_exit_and_observes_active_once(self):
+        epoch = 'a' * 32
+        code = "import json;print(json.dumps({'status':'active','epoch':'%s'}),flush=True)" % epoch
+        class Runner:
+            reads = observations = finishes = 0
+            @property
+            def argv(self):
+                self.reads += 1
+                if self.reads != 1:
+                    raise AssertionError('Start must not be redispatched')
+                return [sys.executable, '-c', code]
+            def observe(self):
+                self.observations += 1
+                return {'id': 'b' * 64, 'state': {'Pid': 123}}
+            def finish(self, raw):
+                self.finishes += 1
+                return dict(raw, transport_return_code=raw['return_code'], return_code=7, native_exit_known=True)
+        runner = Runner()
+        argv = runner.argv
+        process = driver.Supervisor(argv, runner=runner)
+        process.wait_active(epoch, timeout=5)
+        result = process.finish(timeout=5)
+        self.assertEqual(result['transport_return_code'], 0)
+        self.assertEqual(result['return_code'], 7)
+        self.assertTrue(result['native_exit_known'])
+        self.assertEqual(process.finish(), result)
+        self.assertEqual((runner.reads, runner.observations, runner.finishes), (1, 1, 1))
+
     def test_smoke_horizon_matches_native_ninety_second_trace_limit(self):
         self.assertLess(driver.schedule('smoke', 3, 4500)[-1]['arrival_ns'], 90_000_000_000)
         with self.assertRaises(driver.DriverError):

@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import shutil
 import socket
@@ -20,6 +21,7 @@ import subprocess
 import threading
 import sys
 import tempfile
+import time
 import uuid
 
 TOOLS = Path(__file__).resolve().parents[1]
@@ -110,6 +112,90 @@ def checker_capture(argv, timeout=240):
 def private_dir(path):
     path.mkdir(mode=0o700)
     os.chmod(path, 0o700)
+
+
+def prepare_supervisor(build, image_manifest, runtime_parent, output, arguments, source_revision=None):
+    """Prepare one pinned supervisor; args exclude the host executable path."""
+    from runtime import supervisor_container
+    return supervisor_container.prepare(build_dir=build, image_manifest=image_manifest,
+        runtime_parent=runtime_parent, output_dir=output, supervisor_args=arguments,
+        source_revision=source_revision)
+
+
+def reopen_supervisor(registration, image_manifest, source_revision):
+    """Reopen an old supervisor only for qualified terminal-only removal."""
+    from runtime import supervisor_container
+    return supervisor_container.reopen_terminal(registration, image_manifest=image_manifest,
+        source_revision=source_revision)
+
+
+class Supervisor:
+    """Bounded marker/output capture, with actual container exit qualification."""
+    def __init__(self, argv, runner=None):
+        self.runner = runner
+        self.supervisor_observation = None
+        self.process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, close_fds=True, start_new_session=True)
+        self.markers = queue.Queue(maxsize=32)
+        self.buffers, self.messages = {}, []
+        self.truncated, self.finished_result = False, None
+        self.threads = [threading.Thread(target=self._stdout), threading.Thread(target=_drain,
+            args=(self.process.stderr, 4096, self.buffers, 'stderr'))]
+        for thread in self.threads:
+            thread.start()
+
+    def _stdout(self):
+        retained = bytearray()
+        while True:
+            line = self.process.stdout.readline(4097)
+            if not line:
+                break
+            if len(line) > 4096 or len(retained) + len(line) > 32768:
+                self.truncated = True
+                continue
+            retained.extend(line)
+            try:
+                message = json.loads(line)
+                if type(message) is dict:
+                    self.messages.append(message)
+                    self.markers.put_nowait(message)
+            except (ValueError, queue.Full):
+                self.truncated = True
+        self.buffers['stdout'] = retained.decode('utf-8', errors='replace')
+
+    def wait_active(self, epoch, timeout=90):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            try:
+                message = self.markers.get(timeout=min(0.2, max(0.001, end - time.monotonic())))
+            except queue.Empty:
+                require(self.process.poll() is None, 'supervisor_exited_before_active')
+                continue
+            if message.get('status') == 'active':
+                require(message.get('epoch') == epoch, 'active_marker_epoch')
+                if self.runner is not None:
+                    self.supervisor_observation = self.runner.observe()
+                return time.monotonic_ns()
+        raise DriverError('active_marker_timeout')
+
+    def finish(self, timeout=140):
+        if self.finished_result is not None:
+            return self.finished_result
+        timed_out = False
+        try:
+            code = self.process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            os.killpg(self.process.pid, signal.SIGKILL)
+            code = self.process.wait()
+        for thread in self.threads:
+            thread.join(timeout=10)
+            require(not thread.is_alive(), 'supervisor_pipe_timeout')
+        self.process.stdout.close()
+        self.process.stderr.close()
+        result = dict(return_code=code, timed_out=timed_out, stdout_truncated=self.truncated, **self.buffers)
+        self.finished_result = self.runner.finish(result) if self.runner is not None else result
+        return self.finished_result
 
 
 def make_pki(directory, identities):
@@ -330,7 +416,8 @@ def collect(args):
     require(output.is_absolute(), 'absolute_output_directory_required')
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     os.chmod(output, 0o700)
-    stage, plan, report = 'platform', None, None
+    stage, plan, report, runner, child = 'platform', None, None, None, None
+    supervisor_cleanup_attempted = False
     try:
         require(sys.platform == 'linux' and os.geteuid() != 0, 'linux_nonroot_required')
         build = args.build_dir.resolve(strict=True)
@@ -363,12 +450,17 @@ def collect(args):
         write_json(output / 'run-location.json', dict(runtime_root=str(root), image_id=image))
         ns = os.stat('/proc/self/ns/pid')
         stage = 'supervisor'
-        result = run_capture([str(build / 'rateguard_supervisor'), '--launch-plan', str(output / 'launch-plan.json'),
+        runner = prepare_supervisor(build, image_metadata, runtime_parent, output,
+            ['--launch-plan', str(output / 'launch-plan.json'),
             '--runtime-root', str(root), '--engine-api', api, '--docker-socket', '/var/run/docker.sock',
             '--observer-pidns-device', str(ns.st_dev), '--observer-pidns-inode', str(ns.st_ino),
-            '--trace', str(trace), '--run-adapters', '--timeout-seconds', '100'], timeout=240)
+            '--trace', str(trace), '--run-adapters', '--timeout-seconds', '100'], source_commit)
+        supervisor_argv = runner.argv
+        child = Supervisor(supervisor_argv, runner=runner)
+        child.wait_active(plan['epoch_id'])
+        result = child.finish(timeout=240)
         write_json(output / 'supervisor-result.json', result)
-        if result.get('return_code') != 0 or result.get('stdout_truncated'):
+        if result.get('native_exit_known') is not True or result.get('return_code') != 0 or result.get('timed_out') or result.get('stdout_truncated'):
             error = DriverError('supervisor_failed')
             error.diagnostic = {key: result.get(key) for key in
                 ('return_code', 'timed_out', 'stderr', 'stdout', 'stdout_truncated', 'stderr_truncated')}
@@ -438,12 +530,25 @@ def collect(args):
                       performance_acceptance='NOT_EVALUATED' if benchmark_report is None else benchmark_report['verdict'],
                       runtime_root=str(root), image_id=image, source_commit=source_commit,
                       image_manifest_sha256=image_manifest_hash)
+        supervisor_cleanup_attempted = True
+        report['supervisor_container_cleanup'] = runner.cleanup()
     except Exception as error:
         report = dict(schema_version=1, verdict='FAIL', stage=stage,
                       reason=str(error) if isinstance(error, DriverError) else type(error).__name__,
                       performance_acceptance='NOT_EVALUATED')
         if isinstance(error, DriverError) and hasattr(error, 'diagnostic'):
             report['command_diagnostic'] = error.diagnostic
+        if child is not None:
+            try:
+                write_json(output / 'failed-supervisor-result.json', child.finish(timeout=5))
+            except Exception as capture_error:
+                report['supervisor_capture_error'] = type(capture_error).__name__
+        if runner is not None and not supervisor_cleanup_attempted:
+            supervisor_cleanup_attempted = True
+            try:
+                report['supervisor_container_cleanup'] = runner.cleanup(diagnostic_only=True)
+            except Exception as cleanup_error:
+                report['supervisor_container_cleanup_error'] = type(cleanup_error).__name__
         if plan is not None:
             try:
                 report['cleanup'] = cleanup_owned(plan, output)

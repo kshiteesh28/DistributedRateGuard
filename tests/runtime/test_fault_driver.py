@@ -51,6 +51,8 @@ class FaultDriverTests(unittest.TestCase):
             (lambda e: e[8].append('epoch-' + 'c' * 32), 'new_or_unknown_epoch'),
             (lambda e: e[7].pop(), 'incomplete_or_restarted_container_lifecycle'),
             (lambda e: e[2].update(return_code=0), 'expected_bounded_supervisor_failure'),
+            (lambda e: e[2].update(return_code=None), 'expected_bounded_supervisor_failure'),
+            (lambda e: e[2].update(native_exit_known=False), 'expected_bounded_supervisor_failure'),
             (lambda e: e[3].update(kill_started_ns=9), 'fault_injection_not_confirmed'),
         ):
             evidence = self.evidence()

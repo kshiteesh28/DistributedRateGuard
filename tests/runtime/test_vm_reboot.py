@@ -9,7 +9,7 @@ import stat
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location('vm_reboot', ROOT / 'tools/runtime/vm_reboot.py')
@@ -18,6 +18,29 @@ spec.loader.exec_module(vm)
 
 
 class VMRebootTests(unittest.TestCase):
+    def test_old_supervisor_reopens_only_for_exact_diagnostic_terminal_cleanup(self):
+        cid = 'a' * 64
+        registration = '/tmp/rateguard-supervisors-1000/' + 'b' * 32 + '.json'
+        old = dict(supervisor_container=dict(container_id=cid, registration=registration),
+                   container_ids={'authority': 'c' * 64})
+        config = dict(guest_workspace='/home/rateguard/repo', image_manifest_relative='image.json', source_revision='d' * 40)
+        result = dict(container_id=cid, removed=True, diagnostic_only=True, epoch_fencing='NOT_ATTESTED')
+        runner = SimpleNamespace(cid=cid, cleanup=Mock(return_value=result))
+        runtime = SimpleNamespace(reopen_supervisor=Mock(return_value=runner))
+        self.assertEqual(vm.reopen_old_supervisor(runtime, old, config), result)
+        runtime.reopen_supervisor.assert_called_once_with(Path(registration), Path('/home/rateguard/repo/image.json'), 'd' * 40)
+        runner.cleanup.assert_called_once_with(diagnostic_only=True)
+        runner.cid = 'e' * 64
+        runner.cleanup.reset_mock()
+        with self.assertRaisesRegex(vm.FixtureError, 'registration_identity_mismatch'):
+            vm.reopen_old_supervisor(runtime, old, config)
+        runner.cleanup.assert_not_called()
+        old['container_ids']['authority'] = cid
+        runtime.reopen_supervisor.reset_mock()
+        with self.assertRaisesRegex(vm.FixtureError, 'outside_epoch_roster'):
+            vm.reopen_old_supervisor(runtime, old, config)
+        runtime.reopen_supervisor.assert_not_called()
+
     def config(self, base):
         identity, hosts = base / 'identity', base / 'known_hosts'
         identity.write_text('synthetic test identity, never used for SSH')

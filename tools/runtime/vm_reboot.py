@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Controlled reset of an explicitly provisioned disposable QEMU guest only.
 
-No provisioning, host reboot, SSH reboot command, cleanup, journal decoding, or
+No provisioning, host reboot, SSH reboot command, epoch cleanup, journal decoding, or
 production recovery changes. Native recovery-close export, measured boot facts,
 and independent Docker lifecycle evidence are all required for acceptance.
 """
@@ -325,6 +325,23 @@ def anchors(root):
     return result
 
 
+def reopen_old_supervisor(runtime, old, config):
+    """Remove the exact terminal coordinator; this supplies no epoch fencing."""
+    retained = old['supervisor_container']
+    cid = retained['container_id']
+    need(re.fullmatch('[0-9a-f]{64}', cid) and cid not in old['container_ids'].values(),
+         'old_supervisor_must_be_outside_epoch_roster')
+    registration = Path(guest_path(retained['registration']))
+    manifest = Path(config['guest_workspace']) / config['image_manifest_relative']
+    runner = runtime.reopen_supervisor(registration, manifest, config['source_revision'])
+    need(runner.cid == cid, 'old_supervisor_registration_identity_mismatch')
+    result = runner.cleanup(diagnostic_only=True)
+    need(result.get('container_id') == cid and result.get('removed') is True and
+         result.get('diagnostic_only') is True and result.get('epoch_fencing') == 'NOT_ATTESTED',
+         'old_supervisor_terminal_removal_unknown')
+    return result
+
+
 def guest_main(action, config):
     workspace = Path(config['guest_workspace'])
     sys.path.insert(0, str(workspace / 'tools/runtime'))
@@ -358,6 +375,8 @@ def guest_main(action, config):
         if action == 'postboot':
             print(json.dumps(dict(status='fixture_postboot', observation=current)), flush=True)
             return 0
+        current['old_supervisor_cleanup'] = reopen_old_supervisor(runtime, old, config)
+        persist(artifacts / 'old-supervisor-cleanup.json', current['old_supervisor_cleanup'])
     rows = runtime.schedule('smoke', 3, 20)
     if action == 'initial':
         runtime.private_dir(root.parent)
@@ -382,13 +401,16 @@ def guest_main(action, config):
                 path.write_text(json.dumps(value, sort_keys=True, separators=(',', ':')))
         (output / 'launch-plan.json').write_text(json.dumps(plan, sort_keys=True, separators=(',', ':')))
     ns = os.stat('/proc/self/ns/pid')
-    command = [str(build / 'rateguard_supervisor'), '--runtime-root', str(root), '--engine-api', facts['engine_api'],
+    command = ['--runtime-root', str(root), '--engine-api', facts['engine_api'],
         '--docker-socket', '/var/run/docker.sock', '--observer-pidns-device', str(ns.st_dev),
         '--observer-pidns-inode', str(ns.st_ino), '--trace', str(trace), '--timeout-seconds', '100']
     command += ['--launch-plan', str(output / 'launch-plan.json')] if action == 'initial' else [
         '--recover', '--successor', str(output / 'launch-plan.json'), '--run-adapters']
     event_since = str(time.time_ns() // 1_000_000_000 - 1)
-    child = faults.Supervisor(command)
+    runner = runtime.prepare_supervisor(build, workspace / config['image_manifest_relative'], root.parent,
+        output, command, config['source_revision'])
+    supervisor_argv = runner.argv
+    child = faults.Supervisor(supervisor_argv, runner=runner)
     if action == 'initial':
         child.wait_active(plan['epoch_id'])
         native = faults.read_manifest(root / ('epoch-' + plan['epoch_id']) / 'manifest-store/manifest.json', plan, 'ACTIVE')
@@ -396,6 +418,8 @@ def guest_main(action, config):
         snapshot = dict(facts=facts, anchors=anchors(root), runtime_root=str(root), container_ids=ids,
                         epoch_id=plan['epoch_id'], authority_incarnation=plan['authority_incarnation'], domain_id=plan['domain_id'],
                         policy_digest=plan['policy_digest'], participants=native['participants'],
+                        supervisor_container=dict(container_id=runner.cid, registration=str(runner.registration),
+                            security_context=child.supervisor_observation, process=runner.record.get('process')),
                         manifest_binding=canonical_envelope(root / ('epoch-' + plan['epoch_id']) / 'manifest-store/manifest.json', 'manifest'),
                         intent_binding=canonical_envelope(root / ('epoch-' + plan['epoch_id']) / 'intent.json', 'inventory'),
                         planned_roster=[{key: entry[key] for key in ('role', 'slot_id', 'participant_id', 'incarnation', 'create_operation_id')}
@@ -406,11 +430,17 @@ def guest_main(action, config):
         # This idle native supervisor is interrupted only by the owned QMP reset.
         result = child.finish(timeout=600)
         persist(output / 'supervisor-result.json', result)
+        persist(output / 'supervisor-cleanup.json', runner.cleanup(diagnostic_only=True))
         return 1
+    try:
+        child.wait_active(plan['epoch_id'])
+    except runtime.DriverError as error:
+        current['recovery_active_error'] = str(error)
     result = child.finish(timeout=180)
     persist(output / 'supervisor-result.json', result)
     current['recovery_return_code'] = result['return_code']
-    if result['return_code'] == 0 and not result['stdout_truncated'] and not result['timed_out']:
+    current['recovery_native_exit_known'] = result.get('native_exit_known') is True
+    if result.get('native_exit_known') is True and result['return_code'] == 0 and not result['stdout_truncated'] and not result['timed_out']:
         new_manifest = faults.read_manifest(root / ('epoch-' + plan['epoch_id']) / 'manifest-store/manifest.json', plan, 'CLOSED')
         current.update(successor_epoch_id=plan['epoch_id'], successor_clock=plan['clock_identity'],
                        successor_phase=new_manifest['phase'], successor_authority_incarnation=plan['authority_incarnation'],
@@ -433,6 +463,12 @@ def guest_main(action, config):
         sidecar = root / ('epoch-' + old['epoch_id']) / 'recovery-close.v1'
         need(sidecar.stat().st_size <= MAX_OUTPUT, 'native_close_sidecar_cap')
         current['recovery_close_artifact_sha256'] = hashlib.sha256(sidecar.read_bytes()).hexdigest()
+    native_closed = (current.get('recovery_native_exit_known') is True and result['return_code'] == 0 and
+        not result['stdout_truncated'] and not result['timed_out'] and current.get('successor_phase') == 'CLOSED' and
+        all(code == 404 for code in current['old_container_http_statuses'].values()) and
+        current['domain_inventory'] == [] and 'recovery_close' in current)
+    current['recovery_supervisor_cleanup'] = runner.cleanup(diagnostic_only=not native_closed)
+    persist(output / 'supervisor-cleanup.json', current['recovery_supervisor_cleanup'])
     print(json.dumps(dict(status='fixture_recovered_observation', observation=current)), flush=True)
     return 0
 
