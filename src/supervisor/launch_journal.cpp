@@ -127,7 +127,7 @@ bool File(const struct stat& st) {
 bool Same(const struct stat&a,const struct stat&b) {return a.st_dev==b.st_dev&&a.st_ino==b.st_ino&&a.st_size==b.st_size;}
 }
 std::string DockerCreateName(const RuntimeDomainId& d,const EpochId&e,const OperationId&o) {
- return "drg-"+Hex(d)+"-"+Hex(e)+"-"+Hex(o);
+ return "rg1-"+Hex(d)+"-"+Hex(e)+"-"+Hex(o);
 }
 std::variant<std::string,LaunchError> EncodeLaunchJournalV1(const LaunchJournalSnapshot& s) noexcept {
  try {
