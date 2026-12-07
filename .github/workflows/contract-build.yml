@@ -376,7 +376,7 @@ jobs:
             build/draft-feedback.json
             build/CMakeCache.txt
             build/vm-package-observation.json
-          build/controlled-vm-ci/controlled-vm-ci-result.json
+            build/controlled-vm-ci/controlled-vm-ci-result.json
             build/CMakeFiles/CMakeConfigureLog.yaml
             build/strict-correctness/campaign-plan.json
             build/strict-correctness/campaign-result.json
