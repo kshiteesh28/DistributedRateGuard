@@ -48,11 +48,31 @@ jobs:
           if value.get("status") != "OBSERVED" or not all(x.get("removed") for x in value.get("cleanup",[])):
               raise SystemExit(1)
           PYOBSERVED
+      - name: Observe official guest package metadata (no installation)
+        run: |
+          python3 - <<'PYPACKAGES'
+          import json, pathlib, subprocess
+          result = {"scope":"package_metadata_only", "qualification":False, "madison":{}, "show":{}}
+          for package in ("git", "openssl", "libssl-dev", "libssl3t64"):
+              value=subprocess.run(["apt-cache","madison",package],capture_output=True,text=True,timeout=20)
+              if len(value.stdout)>32768: raise SystemExit("package metadata cap")
+              result["madison"][package]={"return_code":value.returncode,"output":value.stdout}
+          for package in ("openssl", "libssl-dev=3.0.13-0ubuntu3.16", "libssl3t64=3.0.13-0ubuntu3.16"):
+              value=subprocess.run(["apt-cache","show",package],capture_output=True,text=True,timeout=20)
+              if len(value.stdout)>65536: raise SystemExit("package metadata cap")
+              result["show"][package]={"return_code":value.returncode,"output":value.stdout}
+          encoded=json.dumps(result,sort_keys=True)
+          if len(encoded.encode())>262144: raise SystemExit("aggregate metadata cap")
+          pathlib.Path("observer-evidence/package-metadata.json").write_text(encoded+"\n")
+          print(encoded)
+          PYPACKAGES
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ always() }}
         with:
           name: docker-observer-${{ github.run_id }}-${{ github.run_attempt }}
-          path: observer-evidence/report.json
+          path: |
+            observer-evidence/report.json
+            observer-evidence/package-metadata.json
           retention-days: 30
           if-no-files-found: error
   contract:
@@ -358,7 +378,7 @@ jobs:
         run: |
           python3 - <<'PYFAIL'
           import json, pathlib
-          for name in ("result.json", "supervisor-result.json", "failure-cleanup.json"):
+          for name in ("result.json", "supervisor-result.json", "failed-supervisor-result.json", "failure-cleanup.json"):
               path = pathlib.Path("build/runtime-smoke") / name
               if path.is_file() and path.stat().st_size <= 32768:
                   print(json.dumps({"artifact": str(path), "evidence": json.loads(path.read_text())}, sort_keys=True))
@@ -402,6 +422,7 @@ jobs:
             build/fault-*/fencing-observations.json
             build/runtime-smoke/result.json
             build/runtime-smoke/supervisor-result.json
+            build/runtime-smoke/failed-supervisor-result.json
             build/runtime-smoke/failure-cleanup.json
             build/runtime-smoke/host-observation.json
             build/runtime-smoke/history-report.json

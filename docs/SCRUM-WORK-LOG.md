@@ -975,3 +975,10 @@ Historical entries below are reconstructed from retained handoffs and GitHub evi
 ### LOG-116 workflow correction
 
 - **Master / Build:** Run47898029685 rejected workflow YAML before any jobs: one new artifact entry was indented10spaces instead of12. Corrected the literal-block indentation and parsed the entire workflow with available Ruby Psych; all named steps are unique. Earlier27 bash syntax checks did not establish YAML validity. CI lessons explicitly record this agent authoring failure; no runtime result is claimed.
+
+## LOG-117 — 2026-12-07 — constrained coordinator native run
+
+- **Tester:** Run47898414654 passed11 focused normal,11 focused sanitizer and8 witness-sanitizer groups, including88 portable runtime cases. Actual constrained coordinator Create/Start/profile validation succeeded but serving did not reach ACTIVE. Full native/runtime/release acceptance remains failed/open.
+- **Master / Build:** The native failure result was retained under failed-supervisor-result.json, a new name omitted from the smoke artifact/log allowlist. Added that bounded file to both outputs. Do not infer a new runtime cause without the actual stderr/exit record. No native security check was weakened.
+- **Junior / VM Dev:** Host apt candidate git1:2.56.1-0ppa1~ubuntu24.04.1 belongs to a runner PPA, so it cannot be reused for a stock guest. OpenSSL candidate3.18 versus SDK dev3.16 needs exact dependency/origin evidence. Fast observer now records bounded apt-cache madison/show metadata without installation; guest pins stay blocked until compatible default-archive values are observed.
+- **Senior Review:** No concrete new executable/mount incompatibility identified by source inspection. Preserve exact-source native diagnostics rather than speculative patches. Next run retains all existing normal/SAN/native checks. FinalPR13 remains open/unmerged;2full stories accepted/12open.
