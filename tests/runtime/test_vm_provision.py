@@ -63,7 +63,6 @@ class ProvisionTests(unittest.TestCase):
         self.assertFalse(config['users'][0]['sudo'])
         self.assertEqual(config['ssh_keys']['ed25519_private'], secret)
         self.assertEqual(config['packages'], [])
-        self.assertIn(['chmod', '0444', '/sys/class/dmi/id/product_uuid'], config['runcmd'])
         self.assertEqual(vm.SECRET_NAMES, {'client-key', 'host-key', 'user-data', 'seed.img'})
         endpoint = dict(known_hosts='/tmp/rgvm-a/known_hosts', ssh_identity='/tmp/rgvm-a/client-key', ssh_port=2222, ssh_user='rateguard')
         argv = vm.ssh_command(endpoint, 'print(1)')
@@ -71,6 +70,16 @@ class ProvisionTests(unittest.TestCase):
         self.assertIn('GlobalKnownHostsFile=/dev/null', argv)
         self.assertIn('ProxyCommand=none', argv)
         self.assertNotIn(secret, json.dumps(endpoint))
+
+    def test_guest_uuid_visibility_runs_each_boot_without_repeating_bootstrap(self):
+        for packages in ({}, {'docker.io': '1:fixture-exact~1'}):
+            with self.subTest(packages=packages):
+                config = json.loads(vm.cloud_config('ssh-ed25519 C', 'PRIVATE', 'ssh-ed25519 H', packages).split('\n', 1)[1])
+                # bootcmd runs every boot; runcmd runs once per instance.
+                self.assertEqual(config['bootcmd'], [['chmod', '0444', '/sys/class/dmi/id/product_uuid']])
+                once = [['systemctl', 'enable', '--now', 'docker']] if packages else []
+                once.append(['touch', '/var/lib/rateguard-vm-bootstrap-complete'])
+                self.assertEqual(config['runcmd'], once)
 
     def test_explicit_packages_only_no_inferred_versions(self):
         self.assertEqual(vm.package_input(None), {})

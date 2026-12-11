@@ -155,8 +155,9 @@ def cloud_config(client_public, host_private, host_public, packages):
         'ssh_keys': {'ed25519_private': host_private, 'ed25519_public': host_public},
         'ssh_genkeytypes': [], 'package_update': docker, 'package_upgrade': False,
         'packages': [[name, version] for name, version in sorted(packages.items())],
-        # Guest-only visibility, used to bind guest identity to QMP UUID.
-        'runcmd': [['chmod', '0444', '/sys/class/dmi/id/product_uuid']],
+        # Guest sysfs permissions reset on boot; keep nonroot QMP UUID binding readable.
+        'bootcmd': [['chmod', '0444', '/sys/class/dmi/id/product_uuid']],
+        'runcmd': [],
     }
     if docker:
         config['groups'] = ['docker']
