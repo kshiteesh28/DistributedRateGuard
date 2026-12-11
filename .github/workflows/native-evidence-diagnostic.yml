@@ -42,7 +42,7 @@ jobs:
                   data.extend(chunk)
                   assert len(data)<=16*1024*1024
           assert hashlib.sha256(data).hexdigest()==expected
-          selected=('build/runtime-smoke/history-report.json','build/runtime-smoke/history-command-result.json','build/runtime-smoke/supervisor-result.json')
+          selected=('build/runtime-smoke/history-report.json','build/runtime-smoke/history-command-result.json','build/runtime-smoke/supervisor-result.json','build/runtime-smoke/acceptance-manifest.json')
           with zipfile.ZipFile(io.BytesIO(data)) as archive:
               assert len(archive.infolist())<=4096
               for name in selected:
@@ -52,4 +52,13 @@ jobs:
                   assert entry.file_size<=1024*1024 and not entry.is_dir()
                   value=json.loads(archive.read(entry))
                   print(json.dumps({'diagnostic_only':True,'run_id':48788916715,'artifact_id':artifact_id,'file':name,'evidence':value},sort_keys=True))
+              for entry in archive.infolist():
+                  name=entry.filename
+                  if name.startswith('build/runtime-smoke/histories/') and name.endswith('.ndjson'):
+                      assert entry.file_size<=1024*1024
+                      rows=archive.read(entry).decode().splitlines()
+                      print(json.dumps({'diagnostic_only':True,'file':name,'rows':len(rows),'header':json.loads(rows[0]) if rows else None,'tail':json.loads(rows[-1]) if rows else None},sort_keys=True))
+                  if name=='build/runtime-smoke/observations.ndjson':
+                      assert entry.file_size<=32768
+                      print(json.dumps({'diagnostic_only':True,'file':name,'observations':[json.loads(line) for line in archive.read(entry).decode().splitlines()]},sort_keys=True))
           PYREPORTS
