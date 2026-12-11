@@ -378,7 +378,7 @@ jobs:
         run: |
           python3 - <<'PYFAIL'
           import json, pathlib
-          for name in ("result.json", "supervisor-result.json", "failed-supervisor-result.json", "failure-cleanup.json"):
+          for name in ("result.json", "supervisor-result.json", "failed-supervisor-result.json", "history-report.json", "history-command-result.json", "failure-cleanup.json"):
               path = pathlib.Path("build/runtime-smoke") / name
               if path.is_file() and path.stat().st_size <= 32768:
                   print(json.dumps({"artifact": str(path), "evidence": json.loads(path.read_text())}, sort_keys=True))

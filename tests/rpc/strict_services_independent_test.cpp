@@ -39,6 +39,63 @@ grpc::Status RawAuthorityCallAs(RpcFixture& fixture, int port,
   return stub->StrictCheck(&context, request, &response);
 }
 
+// Failure-only, bounded observations. Keep transport/application results and
+// durable test state distinct; never print credentials, IDs or status messages.
+void ReportTwoHopFailure(
+    const char* phase, unsigned iteration, const RpcFixture& fixture,
+    const rg::CheckAdmissionRequest& request,
+    const sec::PinnedClientCallResult<rg::AdmissionDecision>& result,
+    std::chrono::steady_clock::duration elapsed) {
+  const auto* invoked = std::get_if<sec::Invoked<rg::AdmissionDecision>>(&result);
+  const auto* not_sent = std::get_if<sec::NotSent>(&result);
+  int transport_code = -1;
+  int outcome_code = -1;
+  int mode_code = -1;
+  int not_sent_reason = -1;
+  bool attempt_matches = false;
+  bool epoch_matches = false;
+  bool policy_matches = false;
+  std::uint64_t retry_ns = std::numeric_limits<std::uint64_t>::max();
+  if (not_sent != nullptr)
+    not_sent_reason = static_cast<int>(not_sent->failure.reason);
+  if (invoked != nullptr) {
+    if (invoked->has_transport_status())
+      transport_code = static_cast<int>(invoked->transport_status()->error_code());
+    const auto& response = invoked->raw_response();
+    outcome_code = static_cast<int>(response.outcome());
+    mode_code = static_cast<int>(response.mode());
+    attempt_matches = response.attempt_id() == request.attempt_id();
+    epoch_matches = response.epoch_id() == request.epoch_id();
+    policy_matches = response.policy_digest() == request.policy_digest();
+    if (response.has_retry_delay_ns()) retry_ns = response.retry_delay_ns();
+  }
+  const auto image_result = fixture.witness_state->ExpectedImage("zeta");
+  std::uint64_t state_version = std::numeric_limits<std::uint64_t>::max();
+  std::uint64_t state_balance = std::numeric_limits<std::uint64_t>::max();
+  int state_error = -1;
+  if (const auto* image = std::get_if<w::BucketImage>(&image_result)) {
+    state_version = image->version;
+    state_balance = image->balance_subunits;
+  } else if (const auto* error = std::get_if<w::Error>(&image_result)) {
+    state_error = static_cast<int>(*error);
+  }
+  std::cerr << "TWO_HOP_CALL_DIAG phase=" << phase << " iteration=" << iteration
+            << " elapsed_us=" << std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count()
+            << " invoked=" << (invoked != nullptr)
+            << " not_sent_reason=" << not_sent_reason
+            << " transport_code=" << transport_code
+            << " outcome=" << outcome_code << " mode=" << mode_code
+            << " attempt_matches=" << attempt_matches << " epoch_matches=" << epoch_matches
+            << " policy_matches=" << policy_matches << " retry_ns=" << retry_ns
+            << " draining=" << fixture.engine->draining()
+            << " witness_validate_calls=" << fixture.witness_port->validate_calls()
+            << " witness_commit_calls=" << fixture.witness_port->commit_calls()
+            << " witness_abort_calls=" << fixture.witness_port->abort_calls()
+            << " state_version=" << state_version
+            << " state_balance_subunits=" << state_balance
+            << " state_error=" << state_error << '\n';
+}
+
 void TestAdapterAdmissionEndToEnd(const std::string& policy_path) {
   RpcFixture fixture(policy_path);
   CHECK(fixture.engine != nullptr && fixture.witness_state != nullptr);
@@ -64,16 +121,20 @@ void TestAdapterAdmissionEndToEnd(const std::string& policy_path) {
 
   auto request = StrictRequest(fixture);
   for (unsigned i = 0; i < 3; ++i) {
+    const auto started = std::chrono::steady_clock::now();
     auto call = adapter->CheckAdmission(
         request, std::chrono::system_clock::now() + std::chrono::seconds(5));
+    const auto elapsed = std::chrono::steady_clock::now() - started;
     const auto* invoked = std::get_if<sec::Invoked<rg::AdmissionDecision>>(&call);
-    CHECK(invoked != nullptr && invoked->has_transport_status() &&
+    const bool allow_ok = invoked != nullptr && invoked->has_transport_status() &&
           invoked->transport_status()->ok() &&
           invoked->raw_response().outcome() == rg::DECISION_OUTCOME_ALLOW &&
           invoked->raw_response().mode() == rg::ADMISSION_MODE_STRICT &&
           invoked->raw_response().attempt_id() == request.attempt_id() &&
           invoked->raw_response().epoch_id() == request.epoch_id() &&
-          invoked->raw_response().policy_digest() == request.policy_digest());
+          invoked->raw_response().policy_digest() == request.policy_digest();
+    if (!allow_ok) ReportTwoHopFailure("allow", i, fixture, request, call, elapsed);
+    CHECK(allow_ok);
     if (invoked != nullptr && invoked->has_transport_status() &&
         invoked->transport_status()->ok() &&
         invoked->raw_response().outcome() == rg::DECISION_OUTCOME_ALLOW) {
@@ -83,14 +144,18 @@ void TestAdapterAdmissionEndToEnd(const std::string& policy_path) {
     request.set_attempt_id(std::string(16, static_cast<char>(0xD0U + i)));
   }
   request.set_attempt_id(std::string(16, static_cast<char>(0xE1)));
+  const auto limited_started = std::chrono::steady_clock::now();
   auto limited = adapter->CheckAdmission(
       request, std::chrono::system_clock::now() + std::chrono::seconds(5));
+  const auto limited_elapsed = std::chrono::steady_clock::now() - limited_started;
   const auto* limited_call = std::get_if<sec::Invoked<rg::AdmissionDecision>>(&limited);
-  CHECK(limited_call != nullptr && limited_call->has_transport_status() &&
+  const bool limited_ok = limited_call != nullptr && limited_call->has_transport_status() &&
         limited_call->transport_status()->ok() &&
         limited_call->raw_response().outcome() == rg::DECISION_OUTCOME_LIMITED &&
         limited_call->raw_response().has_retry_delay_ns() &&
-        limited_call->raw_response().retry_delay_ns() == 666'666'667ULL);
+        limited_call->raw_response().retry_delay_ns() == 666'666'667ULL;
+  if (!limited_ok) ReportTwoHopFailure("limited", 0, fixture, request, limited, limited_elapsed);
+  CHECK(limited_ok);
   // LIMITED does not enter the adapter's pre-forward path.
 
   const auto before = fixture.witness_state->ExpectedImage("zeta");
@@ -141,12 +206,17 @@ void TestAdapterAdmissionEndToEnd(const std::string& policy_path) {
   });
   const auto before_lost_response = fixture.witness_state->ExpectedImage("zeta");
   auto uncertain_request = StrictRequest(fixture, "zeta", "list", 0xE5);
+  const auto uncertain_started = std::chrono::steady_clock::now();
   auto uncertain = adapter->CheckAdmission(
       uncertain_request, std::chrono::system_clock::now() + std::chrono::seconds(5));
+  const auto uncertain_elapsed = std::chrono::steady_clock::now() - uncertain_started;
   const auto* uncertain_call = std::get_if<sec::Invoked<rg::AdmissionDecision>>(&uncertain);
-  CHECK(uncertain_call != nullptr && uncertain_call->has_transport_status() &&
+  const bool uncertain_ok = uncertain_call != nullptr && uncertain_call->has_transport_status() &&
         uncertain_call->transport_status()->ok() &&
-        uncertain_call->raw_response().outcome() == rg::DECISION_OUTCOME_UNAVAILABLE);
+        uncertain_call->raw_response().outcome() == rg::DECISION_OUTCOME_UNAVAILABLE;
+  if (!uncertain_ok)
+    ReportTwoHopFailure("lost_response", 0, fixture, uncertain_request, uncertain, uncertain_elapsed);
+  CHECK(uncertain_ok);
   if (uncertain_call != nullptr && uncertain_call->has_transport_status() &&
       uncertain_call->transport_status()->ok()) {
     CHECK(uncertain_call->raw_response().outcome() != rg::DECISION_OUTCOME_ALLOW);
@@ -157,6 +227,8 @@ void TestAdapterAdmissionEndToEnd(const std::string& policy_path) {
         std::holds_alternative<w::BucketImage>(after_lost_response));
   if (const auto* old_image = std::get_if<w::BucketImage>(&before_lost_response)) {
     const auto& new_image = std::get<w::BucketImage>(after_lost_response);
+    if (new_image.version != old_image->version + 1)
+      ReportTwoHopFailure("lost_response_state", 0, fixture, uncertain_request, uncertain, uncertain_elapsed);
     CHECK(new_image.version == old_image->version + 1);
   }
 }
