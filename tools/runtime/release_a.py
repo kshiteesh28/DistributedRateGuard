@@ -198,8 +198,42 @@ class Supervisor:
         return self.finished_result
 
 
-def make_pki(directory, identities):
-    """Issue P-256 identities, exactly one URI SAN, and pin the root DER hash."""
+def pki_leaf_profiles(identities, roles):
+    """Validate the trusted fixture roster before issuing role-scoped leaves.
+
+    Roles come from assemble's roster, never from an RPC or a claimed URI.
+    URI/name checks bind that roster to the fixture namespace; they do not grant
+    production authorization.
+    """
+    require(type(identities) is dict and 1 <= len(identities) <= 17 and
+            type(roles) is dict and set(identities) == set(roles), 'pki_identity_role_roster')
+    profiles = {'authority': ('serverAuth', ('sslserver',)),
+                'replica': ('clientAuth,serverAuth', ('sslclient', 'sslserver')),
+                'adapter': ('clientAuth', ('sslclient',))}
+    result = {}
+    for name, uri in identities.items():
+        role = roles[name]
+        require(type(name) is str and type(uri) is str and type(role) is str and role in profiles,
+                'pki_identity_role')
+        if role == 'authority':
+            match = re.fullmatch(r'spiffe://rateguard\.local/authority/([0-9a-f]{32})', uri)
+            valid = name == 'authority' and match is not None and bool(match[1].strip('0'))
+        elif role == 'replica':
+            named = re.fullmatch(r'replica0([0-7])', name)
+            match = re.fullmatch(r'spiffe://rateguard\.local/replica/([0-7])/([0-9a-f]{32})', uri)
+            valid = (named is not None and match is not None and named[1] == match[1] and
+                     bool(match[2].strip('0')))
+        else:
+            valid = (re.fullmatch(r'adapter0[0-7]', name) is not None and
+                     uri == 'spiffe://rateguard.local/adapter/' + name)
+        require(valid, 'pki_identity_role_binding')
+        result[name] = profiles[role]
+    return result
+
+
+def make_pki(directory, identities, roles):
+    """Issue P-256 leaves with the registry's exact role EKUs and one URI SAN."""
+    profiles = pki_leaf_profiles(identities, roles)
     private_dir(directory)
     openssl = shutil.which('openssl')
     require(openssl, 'openssl_missing')
@@ -214,6 +248,7 @@ def make_pki(directory, identities):
     checked([openssl, 'x509', '-in', root, '-outform', 'DER', '-out', der])
     trust = hashlib.sha256(der.read_bytes()).hexdigest()
     for serial, (name, uri) in enumerate(identities.items(), 2):
+        eku, purposes = profiles[name]
         key, csr, cert = (directory / (name + suffix) for suffix in ('.key', '.csr', '.pem'))
         checked([openssl, 'genpkey', '-algorithm', 'EC', '-pkeyopt', 'ec_paramgen_curve:P-256', '-out', key])
         os.chmod(key, 0o600)
@@ -221,10 +256,10 @@ def make_pki(directory, identities):
         extension = directory / (name + '.ext')
         extension.write_text('basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n'
                              'subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n'
-                             'extendedKeyUsage=clientAuth,serverAuth\nsubjectAltName=URI:' + uri + '\n')
+                             'extendedKeyUsage=' + eku + '\nsubjectAltName=URI:' + uri + '\n')
         checked([openssl, 'x509', '-req', '-in', csr, '-CA', root, '-CAkey', root_key,
                  '-set_serial', str(serial), '-days', '1', '-sha256', '-extfile', extension, '-out', cert])
-        for purpose in ('sslclient', 'sslserver'):
+        for purpose in purposes:
             checked([openssl, 'verify', '-CAfile', root, '-purpose', purpose, cert])
     # Signing material is never mounted into runtime containers.
     root_key.unlink()
@@ -303,11 +338,14 @@ def assemble(output, runtime_parent, rows, replicas, image, clock, workload):
     slots = [uuid.uuid4().hex for _ in range(replicas)]
     adapter_names = [f'adapter{i:02d}' for i in range(replicas)]
     identities = {'authority': 'spiffe://rateguard.local/authority/' + authority}
+    identity_roles = {'authority': 'authority'}
     identities.update({f'replica{i:02d}': f'spiffe://rateguard.local/replica/{i}/{slots[i]}' for i in range(replicas)})
+    identity_roles.update({f'replica{i:02d}': 'replica' for i in range(replicas)})
     identities.update({name: 'spiffe://rateguard.local/adapter/' + name for name in adapter_names})
+    identity_roles.update({name: 'adapter' for name in adapter_names})
     inputs = output / 'input'
     private_dir(inputs)
-    trust = make_pki(inputs / 'pki', identities)
+    trust = make_pki(inputs / 'pki', identities, identity_roles)
     tenants = ([dict(tenant_id='smoke', capacity_units='100', rate_units_per_second='100',
                      operations=[dict(operation_id='cost1', cost_units='1')])]
                if workload == 'smoke' else correctness_tenants() if workload == 'correctness' else policy_tenants(workload))
