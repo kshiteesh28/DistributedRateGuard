@@ -286,7 +286,7 @@ def make_policy(epoch, authority, trust, slots, adapter_names, tenants):
     principals = [dict(uri='spiffe://rateguard.local/authority/' + authority, role='authority', permissions=[])]
     for slot, incarnation in enumerate(slots):
         principals.append(dict(uri=f'spiffe://rateguard.local/replica/{slot}/{incarnation}',
-                               role='replica', slot_id=slot, permissions=[]))
+                               role='replica', slot_id=slot, permissions=permissions))
     principals += [dict(uri='spiffe://rateguard.local/adapter/' + name, role='adapter', permissions=permissions)
                    for name in adapter_names]
     return dict(schema_version=1, mode='strict', epoch_id=epoch, authority_incarnation=authority,

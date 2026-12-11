@@ -91,8 +91,19 @@ class DeploymentDriverTests(unittest.TestCase):
                                     ['adapter00', 'adapter01', 'adapter02'], tenants)
         self.assertEqual(policy['mode'], 'strict')
         self.assertTrue(all('credit_batch_units' not in t for t in policy['tenants']))
-        adapters = [p for p in policy['principals'] if p['role'] == 'adapter']
-        self.assertEqual([len(p['permissions']) for p in adapters], [2000] * 3)
+        expected = {(t['tenant_id'], o['operation_id']) for t in tenants for o in t['operations']}
+        self.assertEqual(len(expected), 2000)
+        for role in ('replica', 'adapter'):
+            principals = [p for p in policy['principals'] if p['role'] == role]
+            self.assertEqual(len(principals), 3)
+            for principal in principals:
+                with self.subTest(role=role, uri=principal['uri']):
+                    actual = [(p['tenant_id'], p['operation_id']) for p in principal['permissions']]
+                    self.assertEqual(len(actual), len(expected))
+                    self.assertEqual(set(actual), expected)
+        authorities = [p for p in policy['principals'] if p['role'] == 'authority']
+        self.assertEqual(len(authorities), 1)
+        self.assertEqual(authorities[0]['permissions'], [])
         self.assertRegex(driver.digest(policy), '^[a-f0-9]{64}$')
 
     def test_frozen_performance_allocation_counts_observations_and_journal(self):
