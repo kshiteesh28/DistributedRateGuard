@@ -4,6 +4,8 @@
   "image_url": "https://cloud-images.ubuntu.com/noble/20261017/noble-server-cloudimg-amd64.img",
   "image_sha256": "04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94",
   "image_max_bytes": 2147483648,
+  "guest_disk_bytes": 12884901888,
+  "guest_disk_policy": "12 GiB owned overlay for the pinned image baseline, exact SDK, Docker, transferred bundle and two epoch histories; bounded to at most 16 GiB. The verified base image is never resized.",
   "guest_packages": {
     "libgrpc++-dev": "1.51.1-4.1build5",
     "libgrpc-dev": "1.51.1-4.1build5",

@@ -26,6 +26,9 @@ import urllib.request
 import uuid
 
 CAP = 1024 * 1024
+GIB = 1024 ** 3
+MAX_GUEST_DISK_BYTES = 16 * GIB
+MIN_GUEST_FREE_BYTES = 4 * GIB
 LOCK = Path(__file__).with_name('vm-fixture-lock.json')
 NAMES = frozenset({'base.img', 'overlay.qcow2', 'seed.img', 'user-data', 'meta-data',
                    'client-key', 'client-key.pub', 'host-key', 'host-key.pub',
@@ -51,6 +54,8 @@ PUBLIC_REASONS = frozenset({
     'new_safe_rgvm_workdir_required', 'new_workdir_required', 'image_redirect_forbidden',
     'owned_qemu_exited', 'qmp_not_ready', 'guest_bootstrap_timeout',
     'guest_probe_invalid', 'guest_identity_unreadable', 'guest_identity_mismatch',
+    'bounded_guest_disk_size_required', 'owned_overlay_directory_required', 'new_owned_overlay_required',
+    'pinned_base_image_required', 'owned_overlay_size_mismatch', 'guest_rootfs_capacity_not_observed',
     'bootstrap_dependencies_unspecified', 'guest_package_or_docker_pin_not_observed',
     'disposable_guest_only_no_reboot_acceptance_claim',
 }) | frozenset(prefix + ':' + tool for prefix in ('tool_timeout', 'tool_output_cap', 'tool_failed')
@@ -169,6 +174,10 @@ def public_failure(error):
         for key in ('cloud_init_error_count', 'cloud_init_warning_count'):
             value = probes.get(key)
             if type(value) is int and 0 <= value <= 10000:
+                summary[key] = value
+        for key in ('guest_disk_bytes', 'rootfs_capacity_bytes', 'rootfs_available_bytes'):
+            value = probes.get(key)
+            if type(value) is int and 0 <= value <= MAX_GUEST_DISK_BYTES:
                 summary[key] = value
         stages = probes.get('cloud_init_stages')
         if type(stages) is dict:
@@ -292,7 +301,44 @@ def load_lock(path=LOCK):
     need(lock['schema'] == 1 and lock['architecture'] == 'amd64', 'unsupported_fixture_lock')
     need(lock['image_url'] == 'https://cloud-images.ubuntu.com/noble/20261017/noble-server-cloudimg-amd64.img', 'fixed_image_url_required')
     need(lock['image_sha256'] == '04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94', 'fixed_image_hash_required')
+    disk_size(lock.get('guest_disk_bytes'))
     return lock
+
+
+def disk_size(value):
+    need(type(value) is int and 8 * GIB <= value <= MAX_GUEST_DISK_BYTES, 'bounded_guest_disk_size_required')
+    return value
+
+
+def prepare_owned_overlay(tools, workdir, size):
+    size = disk_size(size)
+    workdir = Path(workdir)
+    metadata = workdir.lstat()
+    need(workdir.is_absolute() and workdir == workdir.resolve() and workdir.name.startswith('rgvm-') and
+         stat.S_ISDIR(metadata.st_mode) and metadata.st_uid == os.geteuid() and
+         stat.S_IMODE(metadata.st_mode) == 0o700, 'owned_overlay_directory_required')
+    base, overlay = workdir / 'base.img', workdir / 'overlay.qcow2'
+    metadata = base.lstat()
+    need(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.geteuid() and
+         stat.S_IMODE(metadata.st_mode) == 0o400, 'pinned_base_image_required')
+    need(not overlay.exists() and not overlay.is_symlink(), 'new_owned_overlay_required')
+    run([tools['qemu-img'], 'create', '-q', '-f', 'qcow2', '-F', 'qcow2', '-b', str(base), str(overlay)])
+    metadata = overlay.lstat()
+    need(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.geteuid() and
+         metadata.st_nlink == 1, 'new_owned_overlay_required')
+    os.chmod(overlay, 0o600)
+    run([tools['qemu-img'], 'resize', '-q', '-f', 'qcow2', str(overlay), str(size)])
+    info = json.loads(run([tools['qemu-img'], 'info', '--output=json', str(overlay)], limit=16384))
+    need(type(info) is dict and type(info.get('virtual-size')) is int and
+         info['virtual-size'] == size and info.get('format') == 'qcow2' and
+         info.get('backing-filename') == str(base), 'owned_overlay_size_mismatch')
+
+
+def rootfs_ready(observed, size):
+    capacity, available = observed.get('rootfs_capacity_bytes'), observed.get('rootfs_available_bytes')
+    return (type(capacity) is int and type(available) is int and
+            size - GIB <= capacity <= MAX_GUEST_DISK_BYTES and
+            MIN_GUEST_FREE_BYTES <= available <= capacity)
 
 
 def copy_image(source, target, lock):
@@ -343,6 +389,7 @@ def cloud_config(client_public, host_private, host_public, packages):
         'ssh_deletekeys': True,
         'ssh_keys': {'ed25519_private': host_private, 'ed25519_public': host_public},
         'ssh_genkeytypes': [], 'package_update': docker, 'package_upgrade': False,
+        'growpart': {'mode': 'auto', 'devices': ['/']}, 'resize_rootfs': True,
         'packages': [[name, version] for name, version in sorted(packages.items())],
         # Guest sysfs permissions reset on boot; keep nonroot QMP UUID binding readable.
         'bootcmd': [['chmod', '0444', '/sys/class/dmi/id/product_uuid']],
@@ -390,7 +437,7 @@ def ssh_command(endpoint, script):
 
 
 def guest_probe_script(packages, diagnose=False):
-    return """import json,pathlib,platform,re,subprocess
+    return """import json,os,pathlib,platform,re,subprocess
 CLASSIFIER
 p=pathlib.Path
 packages=PACKAGES
@@ -418,6 +465,10 @@ machine=read('/etc/machine-id',128)
 product=read('/sys/class/dmi/id/product_uuid',128)
 try: bootstrap=p('/var/lib/rateguard-vm-bootstrap-complete').exists()
 except OSError: bootstrap=False
+capacity=None; available_bytes=None
+try:
+ filesystem=os.statvfs('/'); capacity=filesystem.f_frsize*filesystem.f_blocks; available_bytes=filesystem.f_frsize*filesystem.f_bavail
+except OSError: pass
 cloud_status='unreadable'; error_count=0; warning_count=0; error_categories=set(); warning_categories=set(); log_readable=False; stage_states={}
 raw=read('/run/cloud-init/status.json',65536)
 if raw is not None:
@@ -457,7 +508,7 @@ if DIAGNOSE and bootstrap:
    parts=line.split('|')
    if len(parts)>1 and parts[0].strip() in available: available[parts[0].strip()].add(parts[1].strip())
   for name,version in packages.items(): package_states[name]['exact_pin_available']=version in available[name]
-print(json.dumps(dict(machine_id=machine,product_uuid=product.lower() if product is not None else None,kernel=platform.release(),packages=actual,daemon_id=daemon,docker_state=docker_state,bootstrap_complete=bootstrap,cloud_init_status=cloud_status,cloud_init_error_count=error_count,cloud_init_warning_count=warning_count,cloud_init_stages=stage_states,error_categories=sorted(error_categories),warning_categories=sorted(warning_categories),bootstrap_log_readable=log_readable,package_states=package_states)))
+print(json.dumps(dict(machine_id=machine,product_uuid=product.lower() if product is not None else None,kernel=platform.release(),packages=actual,daemon_id=daemon,docker_state=docker_state,bootstrap_complete=bootstrap,cloud_init_status=cloud_status,cloud_init_error_count=error_count,cloud_init_warning_count=warning_count,cloud_init_stages=stage_states,error_categories=sorted(error_categories),warning_categories=sorted(warning_categories),bootstrap_log_readable=log_readable,package_states=package_states,rootfs_capacity_bytes=capacity,rootfs_available_bytes=available_bytes)))
 """.replace('PACKAGES', repr(dict(sorted(packages.items())))).replace('CLASSIFIER', ERROR_CLASSIFIER).replace('ALLOWED_CATEGORIES', repr(sorted(ERROR_CATEGORIES))).replace('DIAGNOSE', repr(diagnose))
 
 
@@ -567,10 +618,10 @@ def provision(workdir, image=None, download=False, packages=None, timeout=300):
                     secret_resources=sorted(str(workdir / item) for item in SECRET_NAMES),
                     status='UNKNOWN', reason='bootstrap_incomplete', image_sha256=lock['image_sha256'],
                     image_url=lock['image_url'], guest_package_input=packages,
-                    qemu_version=qemu_version)
+                    qemu_version=qemu_version, guest_disk_bytes=lock['guest_disk_bytes'])
     child = None
     phase = 'image'
-    probes = dict(attempts=0, responses=0, last_result='not_attempted')
+    probes = dict(attempts=0, responses=0, last_result='not_attempted', guest_disk_bytes=lock['guest_disk_bytes'])
     observed = None
     try:
         if image is not None:
@@ -586,9 +637,7 @@ def provision(workdir, image=None, download=False, packages=None, timeout=300):
                 need(source.geturl() == lock['image_url'], 'image_redirect_forbidden')
                 manifest['image_bytes'] = copy_image(source, workdir / 'base.img', lock)
         phase = 'overlay'
-        run([tools['qemu-img'], 'create', '-q', '-f', 'qcow2', '-F', 'qcow2', '-b',
-             str(workdir / 'base.img'), str(workdir / 'overlay.qcow2')])
-        os.chmod(workdir / 'overlay.qcow2', 0o600)
+        prepare_owned_overlay(tools, workdir, lock['guest_disk_bytes'])
         phase = 'keys'
         for prefix in ('client-key', 'host-key'):
             run([tools['ssh-keygen'], '-q', '-t', 'ed25519', '-N', '', '-C', '', '-f', str(workdir / prefix)])
@@ -650,7 +699,8 @@ def provision(workdir, image=None, download=False, packages=None, timeout=300):
                                   else 'bootstrap_complete' if observed['bootstrap_complete'] else 'bootstrap_incomplete'))
                 for key in ('machine_id_readable', 'product_uuid_readable', 'machine_id_valid',
                             'product_uuid_matches', 'docker_state', 'cloud_init_status', 'cloud_init_error_count', 'cloud_init_warning_count', 'cloud_init_stages',
-                            'error_categories', 'warning_categories', 'bootstrap_log_readable', 'package_states'):
+                            'error_categories', 'warning_categories', 'bootstrap_log_readable', 'package_states',
+                            'rootfs_capacity_bytes', 'rootfs_available_bytes'):
                     probes[key] = observed.get(key)
                 if observed['bootstrap_complete'] and identity_ready:
                     break
@@ -690,6 +740,7 @@ def provision(workdir, image=None, download=False, packages=None, timeout=300):
         elif observed['packages'] != packages or not observed['daemon_id']:
             manifest['reason'] = 'guest_package_or_docker_pin_not_observed'
         else:
+            need(rootfs_ready(observed, lock['guest_disk_bytes']), 'guest_rootfs_capacity_not_observed')
             manifest['status'] = 'PROVISIONED'
             manifest['reason'] = 'disposable_guest_only_no_reboot_acceptance_claim'
         manifest['probe_summary'] = probes

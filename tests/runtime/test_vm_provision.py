@@ -50,10 +50,80 @@ class ProvisionTests(unittest.TestCase):
         output = io.StringIO()
         self.last_probe_commands = []
         script = vm.guest_probe_script(packages or {'docker.io': 'exact'}, diagnose=diagnose)
+        filesystem = types.SimpleNamespace(f_frsize=4096, f_blocks=3 * 1024 ** 2, f_bavail=2 * 1024 ** 2)
         with mock.patch('pathlib.Path', GuestPath), mock.patch.object(vm.subprocess, 'run', side_effect=query), \
+             mock.patch.object(vm.os, 'statvfs', return_value=filesystem), \
              contextlib.redirect_stdout(output):
             exec(compile(script, '<readonly-guest-probe>', 'exec'), {})
         return output.getvalue()
+
+    def test_owned_overlay_grows_in_order_and_never_mutates_pinned_base(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory).resolve() / 'rgvm-overlay'
+            work.mkdir(mode=0o700)
+            base, overlay = work / 'base.img', work / 'overlay.qcow2'
+            base.write_bytes(b'pinned original image')
+            base.chmod(0o400)
+            original_hash = hashlib.sha256(base.read_bytes()).hexdigest()
+            calls = []
+            def command(argv, **kwargs):
+                calls.append(argv)
+                if argv[1] == 'create':
+                    overlay.write_bytes(b'new owned overlay')
+                    return ''
+                if argv[1] == 'info':
+                    return json.dumps({'virtual-size': 12 * vm.GIB, 'format': 'qcow2', 'backing-filename': str(base)})
+                return ''
+            with mock.patch.object(vm, 'run', side_effect=command), mock.patch.object(vm.subprocess, 'Popen') as launch:
+                vm.prepare_owned_overlay({'qemu-img': '/usr/bin/qemu-img'}, work, 12 * vm.GIB)
+            self.assertEqual([argv[1] for argv in calls], ['create', 'resize', 'info'])
+            self.assertEqual(calls[1], ['/usr/bin/qemu-img', 'resize', '-q', '-f', 'qcow2', str(overlay), str(12 * vm.GIB)])
+            self.assertNotIn(str(base), calls[1])
+            self.assertEqual(hashlib.sha256(base.read_bytes()).hexdigest(), original_hash)
+            self.assertEqual(base.stat().st_mode & 0o777, 0o400)
+            self.assertEqual(overlay.stat().st_mode & 0o777, 0o600)
+            launch.assert_not_called()
+            with mock.patch.object(vm, 'run') as run:
+                with self.assertRaisesRegex(vm.Unavailable, 'new_owned_overlay_required'):
+                    vm.prepare_owned_overlay({'qemu-img': '/usr/bin/qemu-img'}, work, 12 * vm.GIB)
+                run.assert_not_called()
+
+    def test_overlay_size_mismatch_and_invalid_disk_inputs_fail_before_boot(self):
+        for value in (None, True, '12884901888', 0, 7 * vm.GIB, 16 * vm.GIB + 1):
+            with self.subTest(size=value), mock.patch.object(vm, 'run') as run:
+                with self.assertRaisesRegex(vm.Unavailable, 'bounded_guest_disk_size_required'):
+                    vm.prepare_owned_overlay({}, Path('/does-not-exist/rgvm-overlay'), value)
+                run.assert_not_called()
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory).resolve() / 'rgvm-overlay'
+            work.mkdir(mode=0o700)
+            base, overlay = work / 'base.img', work / 'overlay.qcow2'
+            base.write_bytes(b'preserved base'); base.chmod(0o400)
+            def command(argv, **kwargs):
+                if argv[1] == 'create':
+                    overlay.write_bytes(b'overlay')
+                if argv[1] == 'info':
+                    return json.dumps({'virtual-size': 3 * vm.GIB, 'format': 'qcow2', 'backing-filename': str(base)})
+                return ''
+            with mock.patch.object(vm, 'run', side_effect=command), mock.patch.object(vm.subprocess, 'Popen') as launch:
+                with self.assertRaisesRegex(vm.Unavailable, 'owned_overlay_size_mismatch'):
+                    vm.prepare_owned_overlay({'qemu-img': '/usr/bin/qemu-img'}, work, 12 * vm.GIB)
+                launch.assert_not_called()
+            self.assertEqual(base.read_bytes(), b'preserved base')
+
+    def test_rootfs_growth_and_free_reserve_are_required_and_public_bytes_bounded(self):
+        valid = dict(rootfs_capacity_bytes=12 * vm.GIB - 256 * 1024 ** 2, rootfs_available_bytes=6 * vm.GIB)
+        self.assertTrue(vm.rootfs_ready(valid, 12 * vm.GIB))
+        for change in (dict(rootfs_capacity_bytes=3 * vm.GIB), dict(rootfs_available_bytes=vm.GIB),
+                       dict(rootfs_available_bytes=True), dict(rootfs_capacity_bytes=17 * vm.GIB),
+                       dict(rootfs_available_bytes=16 * vm.GIB)):
+            with self.subTest(change=change):
+                self.assertFalse(vm.rootfs_ready(dict(valid, **change), 12 * vm.GIB))
+        error = vm.Unavailable('guest_rootfs_capacity_not_observed')
+        error.probe_summary = dict(valid, guest_disk_bytes=12 * vm.GIB, private_path='/private/SECRET')
+        self.assertEqual(vm.public_failure(error)['probes'], dict(valid, guest_disk_bytes=12 * vm.GIB))
+        error.probe_summary = dict(rootfs_capacity_bytes=17 * vm.GIB, rootfs_available_bytes=-1, guest_disk_bytes=True)
+        self.assertEqual(vm.public_failure(error)['probes'], {})
 
     def test_root_classifier_reads_only_bounded_tail_and_writes_only_fixed_categories(self):
         raw = (b"E: Version '1.2-1' for 'docker.io' was not found\n" + b'PRIVATE_SECRET_KEY' * 5000 +
@@ -296,7 +366,7 @@ class ProvisionTests(unittest.TestCase):
             public = vm.public_failure(caught.exception)
             self.assertEqual(public['reason'], 'cloud_image_hash_mismatch')
             self.assertEqual(public['phase'], 'image')
-            self.assertEqual(public['probes'], dict(attempts=0, responses=0, last_result='not_attempted'))
+            self.assertEqual(public['probes'], dict(attempts=0, responses=0, last_result='not_attempted', guest_disk_bytes=12 * vm.GIB))
             manifest = json.loads((workdir / 'fixture.json').read_text())
             self.assertEqual(manifest['status'], 'UNKNOWN')
             self.assertEqual(manifest['failure'], public)
@@ -341,6 +411,8 @@ class ProvisionTests(unittest.TestCase):
         for packages in ({}, {'docker.io': '1:fixture-exact~1'}):
             with self.subTest(packages=packages):
                 config = json.loads(vm.cloud_config('ssh-ed25519 C', 'PRIVATE', 'ssh-ed25519 H', packages).split('\n', 1)[1])
+                self.assertEqual(config['growpart'], {'mode': 'auto', 'devices': ['/']})
+                self.assertTrue(config['resize_rootfs'])
                 # bootcmd runs every boot; runcmd runs once per instance.
                 self.assertEqual(config['bootcmd'], [['chmod', '0444', '/sys/class/dmi/id/product_uuid']])
                 once = [['systemctl', 'enable', '--now', 'docker']] if packages else []
