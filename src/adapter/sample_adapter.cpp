@@ -193,6 +193,46 @@ AdapterResult SampleAdapter::Handle(const TrustedRequestContext& context, MonoDe
       id[i + 8] = static_cast<std::uint8_t>(counter >> ((7 - i) * 8));
     }
   }
+  return HandleAcquired(id,context,deadline,system_deadline,cancelled,backend);
+}
+
+std::variant<PreparedAdapterAttempt,AdapterOutcome> SampleAdapter::BeginAttempt(
+    const TrustedRequestContext& context) noexcept {
+  std::lock_guard lock(impl_->lifecycle);
+  if(impl_->sealed || impl_->exhausted) return AdapterOutcome::Unavailable;
+  if(context.registry().get()!=impl_->registry.get() || context.adapter_uri()!=impl_->adapter_uri ||
+      !impl_->registry->policy().IsAuthorized(impl_->adapter_uri,policy::PrincipalRole::Adapter,
+                                           context.tenant_id(),context.operation_id()))
+    return AdapterOutcome::Forbidden;
+  events::AttemptId id{};
+  const auto counter=impl_->next_attempt;
+  if(counter==std::numeric_limits<std::uint64_t>::max()) impl_->exhausted=true;
+  else ++impl_->next_attempt;
+  for(std::size_t i=0;i<8;++i){
+    id[i]=static_cast<std::uint8_t>(impl_->ordinal>>((7-i)*8));
+    id[i+8]=static_cast<std::uint8_t>(counter>>((7-i)*8));
+  }
+  return PreparedAdapterAttempt(impl_.get(),id,context);
+}
+
+AdapterResult SampleAdapter::HandlePrepared(PreparedAdapterAttempt&& prepared,
+    MonoDeadline deadline,std::chrono::system_clock::time_point system_deadline,
+    const std::atomic<bool>& cancelled,backend::IProtectedBackend& backend) noexcept {
+  if(prepared.owner_!=impl_.get()) return Result(AdapterOutcome::Invalid);
+  prepared.owner_=nullptr;
+  {
+    std::lock_guard lock(impl_->lifecycle);
+    if(impl_->sealed) return Result(AdapterOutcome::Unavailable,prepared.id_);
+    if(impl_->handlers>=kMaxActiveAdapterAttempts) return Result(AdapterOutcome::Overloaded,prepared.id_);
+    ++impl_->handlers;
+  }
+  return HandleAcquired(prepared.id_,prepared.context_,deadline,system_deadline,cancelled,backend);
+}
+
+AdapterResult SampleAdapter::HandleAcquired(const events::AttemptId& id,
+    const TrustedRequestContext& context,MonoDeadline deadline,
+    std::chrono::system_clock::time_point system_deadline,const std::atomic<bool>& cancelled,
+    backend::IProtectedBackend& backend) noexcept {
   struct HandlerLease final {
     Impl& impl;
     ~HandlerLease() { std::lock_guard lock(impl.lifecycle); --impl.handlers; }

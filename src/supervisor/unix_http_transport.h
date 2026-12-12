@@ -15,6 +15,7 @@ namespace rateguard::supervisor {
 
 inline constexpr std::size_t kUnixHttpMaxTargetBytes = 2'048;
 inline constexpr std::size_t kUnixHttpMaxRequestBytes = 4'096;
+inline constexpr std::size_t kUnixHttpMaxJsonRequestBodyBytes = 16 * 1'024;
 inline constexpr std::size_t kUnixHttpMaxHeaderBytes = 8'192;
 inline constexpr std::size_t kUnixHttpMaxHeaderFields = 64;
 inline constexpr std::size_t kUnixHttpMaxWireResponseBytes = 512 * 1'024;
@@ -26,7 +27,7 @@ inline constexpr std::uint64_t kUnixHttpMaxCallDurationNs = 30'000'000'000ULL;
 inline constexpr std::uint32_t kDockerRootUid = 0;
 inline constexpr std::size_t kUnixHttpNativeSocketPathMaxBytes = 107;
 
-enum class UnixHttpMethod : std::uint8_t { Get, Post };
+enum class UnixHttpMethod : std::uint8_t { Get, Post, Delete };
 
 enum class UnixHttpFailureReason : std::uint8_t {
   InvalidTarget,
@@ -65,10 +66,17 @@ struct UnixHttpTransportConfig {
 };
 
 // Internal seam for one bounded HTTP exchange over a configured local socket.
-// It has no retry, redirect, arbitrary header, or request-body facility.
+// It has no retry, redirect or arbitrary-header facility.
 class IUnixHttpTransport {
  public:
   virtual ~IUnixHttpTransport() = default;
+  // Bounded fixed-header JSON POST facility for Docker Create. Old test
+  // transports fail closed until explicitly implementing this capability.
+  [[nodiscard]] virtual UnixHttpResult RoundTripJson(
+      UnixHttpMethod, std::string_view, std::string_view,
+      platform::MonoNanos, const std::atomic_bool&) noexcept {
+    return UnixHttpFailure{UnixHttpFailureReason::NotConfigured, false};
+  }
 
   // Target is an origin-form path and optional query. The caller owns API
   // version selection and must pass either a fixed endpoint (for example,

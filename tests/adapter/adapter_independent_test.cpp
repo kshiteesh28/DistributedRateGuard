@@ -364,8 +364,13 @@ void TestBackendFailureNoRefundOrRetry(const std::string& path) {
   CHECK(Version(fixture) == before + 1);
   CHECK(initial_balance == 6'000'000'000ULL);
   CHECK(Balance(fixture) == initial_balance - 2'000'000'000ULL);
-  CHECK(Handle(*adapter, *context, backend).outcome == ad::AdapterOutcome::Forwarded);
-  CHECK(Handle(*adapter, *context, backend).outcome == ad::AdapterOutcome::Forwarded);
+  for(unsigned iteration=0;iteration<2;++iteration){
+    const auto started=std::chrono::steady_clock::now();
+    const auto forwarded=Handle(*adapter,*context,backend);
+    if(forwarded.outcome!=ad::AdapterOutcome::Forwarded)
+      DiagnoseAllowFailure(fixture,forwarded,iteration,std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-started).count());
+    CHECK(forwarded.outcome==ad::AdapterOutcome::Forwarded);
+  }
   const auto before_limited_balance = Balance(fixture);
   CHECK(before_limited_balance == 0 && Version(fixture) == before + 3);
   CHECK(Handle(*adapter, *context, backend).outcome == ad::AdapterOutcome::Limited);

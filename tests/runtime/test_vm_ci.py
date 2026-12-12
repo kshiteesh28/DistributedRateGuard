@@ -1,0 +1,294 @@
+import contextlib
+import importlib.util
+import json
+from pathlib import Path
+import tempfile
+import types
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[2]
+SPEC = importlib.util.spec_from_file_location('vm_ci', ROOT / 'tools/runtime/vm_ci.py')
+ci = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(ci)
+
+UUID = '11111111-1111-4111-8111-111111111111'
+PINS = {key: 'a' * 64 for key in ('supervisor', 'recovery_inspect', 'clock', 'reader')}
+PACKAGES = {'libssl-dev': 'sdk-exact', 'docker.io': 'docker-exact', 'git': 'git-exact', 'openssl': 'openssl-exact'}
+
+
+def endpoint():
+    return dict(isolated_disposable=True, fixture_uuid=UUID, qemu_name='rgvm-fixture', qemu_pid=42,
+                qemu_start_ticks=43, qmp_socket='/private/rgvm/qmp.sock', qmp_device=44, qmp_inode=45,
+                ssh_host='127.0.0.1', ssh_port=2222, ssh_user='rateguard',
+                ssh_identity='/private/client-key', known_hosts='/private/known_hosts',
+                guest_machine_id='b' * 32, guest_daemon_id='daemon-fixture')
+
+
+def bundled():
+    return dict(source_commit='a' * 40, image_id='sha256:' + 'b' * 64, bundle_sha256='c' * 64,
+                expected_tool_hashes=dict(PINS), required_guest_sdk_packages={'libssl-dev': 'sdk-exact'})
+
+
+def observed():
+    return dict(source_commit='a' * 40, image_id='sha256:' + 'b' * 64,
+                daemon_id='daemon-fixture', docker_root='/var/lib/docker', packages=dict(PACKAGES))
+
+
+class FakeOperations:
+    """No Docker, VM, SSH, reset, package installation or process execution."""
+    def __init__(self, failure=None):
+        self.failure = failure
+        self.calls = []
+        self.lock = dict(guest_packages=dict(PACKAGES), host_packages={'qemu-system-x86': 'host-exact'}, image_sha256='d' * 64)
+        self.bundle_result = bundled()
+        self.guest_result = observed()
+        self.reboot_result = dict(verdict='PASS', scope='controlled_vm_reboot_lifecycle', blockers=[],
+                                  stderr='PRIVATE_SECRET_KEY', fixture={'ssh_identity': 'PRIVATE_SECRET_KEY'})
+
+    def call(self, phase):
+        self.calls.append(phase)
+        if self.failure == phase:
+            raise RuntimeError('PRIVATE_SECRET_KEY should never enter public report')
+
+    def prerequisites(self, source):
+        self.call('prerequisites')
+        return self.lock
+
+    def bundle(self, source, build, image_manifest, output):
+        self.call('bundle')
+        return self.bundle_result
+
+    def provision(self, path, cloud_image, download, packages, timeout):
+        self.call('provision')
+        self.provision_args = (path, cloud_image, download, packages, timeout)
+        return dict(status='PROVISIONED', endpoint=endpoint())
+
+    def transfer(self, provisioned, bundled, bundle_path, packages):
+        self.call('transfer')
+        return self.guest_result
+
+    def reboot(self, source, fixture, output):
+        self.call('reboot')
+        self.fixture = json.loads(fixture.read_text())
+        self.fixture_mode = fixture.stat().st_mode & 0o777
+        self.raw_output = output
+        return self.reboot_result
+
+    def cleanup(self, path, provisioned):
+        self.cleanup_args = path, provisioned
+        self.call('cleanup')
+
+
+class CiTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.parent = Path(self.temporary.name).resolve()
+        self.source = self.parent / 'source'
+        self.build = self.parent / 'build'
+        self.source.mkdir()
+        self.build.mkdir()
+        self.manifest = self.parent / 'image.json'
+        self.manifest.write_text('{}')
+        # QMP has an intentionally short Unix-socket path limit. The private
+        # test root is outside macOS's long per-user temporary-directory prefix.
+        short = Path('/tmp').resolve()
+        self.short_temp = tempfile.TemporaryDirectory(prefix='rgci-', dir=short)
+        self.work = Path(self.short_temp.name) / 'rgvm-ci-test'
+        self.output = self.parent / 'public'
+
+    def tearDown(self):
+        self.short_temp.cleanup()
+        self.temporary.cleanup()
+
+    def run_ci(self, operations):
+        return ci.orchestrate(self.source, self.build, self.manifest, self.work, self.output,
+                              download=True, operations=operations, deadline_context=lambda _: contextlib.nullcontext())
+
+    def test_order_exact_pins_paths_private_fixture_and_public_allowlist(self):
+        ops = FakeOperations()
+        result = self.run_ci(ops)
+        self.assertEqual(ops.calls, ['prerequisites', 'bundle', 'provision', 'transfer', 'reboot', 'cleanup'])
+        self.assertEqual(result['verdict'], 'PASS')
+        self.assertTrue(result['cleanup']['completed'])
+        self.assertEqual(ops.provision_args[3], PACKAGES)
+        self.assertEqual(ops.fixture['source_revision'], 'a' * 40)
+        self.assertEqual(ops.fixture['expected_tool_hashes'], PINS)
+        self.assertEqual(ops.fixture['guest_workspace'], '/home/rateguard/rgci-11111111/workspace')
+        self.assertEqual(ops.fixture['guest_runtime_root'], '/home/rateguard/rgvm-11111111/r')
+        self.assertEqual(ops.fixture['build_relative'], 'build-native')
+        self.assertEqual(ops.fixture['image_manifest_relative'], 'runtime-image-manifest.json')
+        self.assertEqual(ops.fixture_mode, 0o600)
+        self.assertEqual(self.work.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(set(item.name for item in self.output.iterdir()), {'controlled-vm-ci-result.json'})
+        public = (self.output / 'controlled-vm-ci-result.json').read_text()
+        self.assertNotIn('PRIVATE_SECRET_KEY', public)
+        self.assertNotIn('private-fixture', public)
+        self.assertNotIn('client-key', public)
+        self.assertNotIn('ssh_identity', public)
+        self.assertNotIn('fixture_uuid', public)
+        self.assertEqual(ops.raw_output.parent, self.work)
+
+    def test_each_phase_failure_still_cleans_owned_guest_only_and_redacts(self):
+        for phase in ('prerequisites', 'bundle', 'provision', 'transfer', 'reboot'):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory(prefix='rgci-', dir=Path('/tmp').resolve()) as short:
+                ops = FakeOperations(phase)
+                work = Path(short) / 'rgvm-ci-failure'
+                output = Path(short) / 'public'
+                result = ci.orchestrate(self.source, self.build, self.manifest, work, output, download=True,
+                                        operations=ops, deadline_context=lambda _: contextlib.nullcontext())
+                self.assertEqual(result['verdict'], 'UNKNOWN')
+                self.assertEqual(result['phase'], phase)
+                self.assertEqual(ops.calls[-1], 'cleanup')
+                self.assertEqual(ops.cleanup_args[0], work / 'rgvm-guest')
+                self.assertNotIn('PRIVATE_SECRET_KEY', json.dumps(result))
+
+    def test_external_provision_unavailable_preserves_safe_reason_and_probe_phase(self):
+        ops = FakeOperations()
+        ops.provision_module = ci.Operations().provision_module
+        ops.provision = types.MethodType(ci.Operations.provision, ops)
+        error = ops.provision_module.Unavailable('guest_bootstrap_timeout')
+        error.phase = 'guest_bootstrap'
+        error.probe_summary = dict(attempts=7, responses=0, last_result='tool_failed:ssh',
+                                   last_exit_code=255, stderr='PRIVATE_SECRET_KEY')
+        with mock.patch.object(ops.provision_module, 'provision', side_effect=error):
+            result = self.run_ci(ops)
+        self.assertEqual(result['reason'], 'guest_bootstrap_timeout')
+        self.assertEqual(result['phase'], 'provision')
+        self.assertEqual(result['provision'], dict(status='UNKNOWN', reason='guest_bootstrap_timeout',
+            phase='guest_bootstrap', probes=dict(attempts=7, responses=0, last_result='tool_failed:ssh', last_exit_code=255)))
+        self.assertTrue(result['cleanup']['completed'])
+        self.assertNotIn('PRIVATE_SECRET_KEY', json.dumps(result))
+
+    def test_unknown_provision_label_is_redacted_and_pin_mismatch_is_not_lost(self):
+        ops = FakeOperations()
+        ops.provision_module = ci.Operations().provision_module
+        ops.provision = types.MethodType(ci.Operations.provision, ops)
+        with mock.patch.object(ops.provision_module, 'provision',
+                               side_effect=ops.provision_module.Unavailable('PRIVATE_SECRET_KEY')):
+            result = self.run_ci(ops)
+        self.assertEqual(result['reason'], 'provision_failed')
+        self.assertNotIn('PRIVATE_SECRET_KEY', json.dumps(result))
+        with tempfile.TemporaryDirectory(prefix='rgci-', dir=Path('/tmp').resolve()) as short:
+            with mock.patch.object(ops.provision_module, 'provision', return_value=dict(status='UNKNOWN',
+                    reason='guest_package_or_docker_pin_not_observed', probe_summary=dict(package_pins_match=False, docker_ready=False))):
+                result = ci.orchestrate(self.source, self.build, self.manifest,
+                    Path(short) / 'rgvm-ci-pins', Path(short) / 'public', download=True,
+                    operations=ops, deadline_context=lambda _: contextlib.nullcontext())
+            self.assertEqual(result['reason'], 'guest_package_or_docker_pin_not_observed')
+            self.assertEqual(result['provision']['phase'], 'guest_validate')
+            self.assertNotIn('reboot', ops.calls)
+
+    def test_outer_deadline_during_provision_keeps_its_label(self):
+        ops = FakeOperations()
+        ops.provision_module = ci.Operations().provision_module
+        ops.provision = types.MethodType(ci.Operations.provision, ops)
+        with mock.patch.object(ops.provision_module, 'provision', side_effect=ci.Blocked('controlled_vm_deadline')):
+            result = self.run_ci(ops)
+        self.assertEqual(result['reason'], 'controlled_vm_deadline')
+        self.assertEqual(result['phase'], 'provision')
+        self.assertTrue(result['cleanup']['completed'])
+
+    def test_cleanup_failure_never_allows_pass(self):
+        result = self.run_ci(FakeOperations('cleanup'))
+        self.assertEqual(result['verdict'], 'UNKNOWN')
+        self.assertFalse(result['cleanup']['completed'])
+
+    def test_explicit_sdk_docker_git_openssl_pins_and_no_fallback(self):
+        for missing in ('docker.io', 'git', 'openssl'):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory(prefix='rgci-', dir=Path('/tmp').resolve()) as short:
+                ops = FakeOperations()
+                del ops.lock['guest_packages'][missing]
+                result = ci.orchestrate(self.source, self.build, self.manifest, Path(short) / 'rgvm-ci-pins', Path(short) / 'public',
+                                        download=True, operations=ops, deadline_context=lambda _: contextlib.nullcontext())
+                self.assertEqual(result['verdict'], 'UNKNOWN')
+                self.assertNotIn('provision', ops.calls)
+        ops = FakeOperations()
+        ops.lock['guest_packages']['libssl-dev'] = 'drift'
+        result = self.run_ci(ops)
+        self.assertEqual(result['reason'], 'guest_sdk_pin_mismatch')
+        self.assertNotIn('provision', ops.calls)
+
+    def test_source_image_tool_and_daemon_mismatch_prevent_reboot(self):
+        for field, wrong in (('source_commit', 'f' * 40), ('image_id', 'sha256:' + 'f' * 64), ('daemon_id', 'changed')):
+            with self.subTest(field=field):
+                ops = FakeOperations()
+                ops.guest_result[field] = wrong
+                with self.assertRaises(ci.Blocked):
+                    ci.fixture_config(dict(endpoint=endpoint()), ops.bundle_result, ops.guest_result)
+        value = bundled()
+        del value['expected_tool_hashes']['reader']
+        with self.assertRaisesRegex(ci.Blocked, 'external_tool_pins'):
+            ci.fixture_config(dict(endpoint=endpoint()), value, observed())
+
+    def test_paths_loopback_reuse_and_public_private_separation(self):
+        ep = endpoint()
+        ep['ssh_host'] = 'example.invalid'
+        with self.assertRaisesRegex(ci.Blocked, 'loopback'):
+            ci.fixture_config(dict(endpoint=ep), bundled(), observed())
+        facts = observed()
+        facts['docker_root'] = '/var/../shared'
+        with self.assertRaisesRegex(ci.Blocked, 'docker_root_path'):
+            ci.fixture_config(dict(endpoint=endpoint()), bundled(), facts)
+        with self.assertRaises(ci.Blocked):
+            ci.new_directory(self.source)
+        with self.assertRaisesRegex(ci.Blocked, 'separate_private'):
+            ci.orchestrate(self.source, self.build, self.manifest, self.work, self.work / 'public', download=True,
+                           operations=FakeOperations(), deadline_context=lambda _: contextlib.nullcontext())
+
+    def test_embedded_remote_scripts_compile_without_running(self):
+        receiver = ci.RECEIVE.replace('PATH', repr('/home/rateguard/rgci-11111111/inputs/source.tar')).replace('HASH', repr('a' * 64)).replace('SIZE', '123')
+        installer = ci.INSTALL.replace('BASE', repr('/home/rateguard/rgci-11111111')).replace('BUNDLE', repr(json.dumps(bundled()))).replace('PACKAGES', repr(sorted(PACKAGES)))
+        compile(receiver, '<guest-receiver-fixture>', 'exec')
+        compile(installer, '<guest-installer-fixture>', 'exec')
+        self.assertNotIn('StrictHostKeyChecking=no', receiver + installer)
+        self.assertNotIn('apt-get', receiver + installer)
+        self.assertNotIn('reboot', receiver + installer)
+        self.assertIn("target.open('xb')", installer)
+        self.assertIn("m.isfile() or m.isdir()", installer)
+
+    def test_public_reboot_report_drops_diagnostics_and_fixture(self):
+        value = ci.public_reboot(dict(verdict='UNKNOWN', scope='controlled_vm_reboot_lifecycle',
+                                      stderr='PRIVATE_KEY', fixture={'secret': 'PRIVATE_KEY'},
+                                      blockers=['native_close_missing', '-----PRIVATE KEY-----\nsecret']))
+        self.assertEqual(value['blockers'], ['native_close_missing'])
+        self.assertNotIn('PRIVATE', json.dumps(value))
+
+    def test_deadline_is_unknown_and_cleanup_runs(self):
+        @contextlib.contextmanager
+        def expired(_):
+            raise ci.Blocked('controlled_vm_deadline')
+            yield
+        ops = FakeOperations()
+        result = ci.orchestrate(self.source, self.build, self.manifest, self.work, self.output, download=True,
+                                operations=ops, deadline_context=expired)
+        self.assertEqual(result['reason'], 'controlled_vm_deadline')
+        self.assertEqual(ops.calls, ['cleanup'])
+
+    def test_host_packages_require_exact_installed_pins_without_install(self):
+        operations = ci.Operations.__new__(ci.Operations)
+        operations.provision_module = types.SimpleNamespace(load_lock=lambda _: dict(host_packages={'qemu-system-x86': 'exact-host-version'}))
+        with mock.patch.object(ci.sys, 'platform', 'linux'), mock.patch.object(ci, 'sha', return_value='a' * 64), mock.patch.object(ci, 'command', return_value=(0, 'drift')) as command:
+            with self.assertRaisesRegex(ci.Blocked, 'host_package_pin_not_installed'):
+                operations.prerequisites(self.source)
+            self.assertEqual(command.call_args.args[0], ['dpkg-query', '-W', '-f=${Version}', 'qemu-system-x86'])
+            self.assertNotIn('apt', str(command.call_args))
+
+    def test_bad_consumed_marker_still_attempts_owned_process_cleanup(self):
+        operations = ci.Operations.__new__(ci.Operations)
+        calls = []
+        operations.provision_module = types.SimpleNamespace(cleanup=lambda value: calls.append(value))
+        guest = self.parent / 'rgvm-guest'
+        guest.mkdir(mode=0o700)
+        marker = guest / '.vm-reboot-port-2222.consumed'
+        marker.write_text(json.dumps({'fixture_uuid': 'wrong'}))
+        marker.chmod(0o600)
+        value = dict(endpoint=endpoint())
+        with self.assertRaisesRegex(ci.Blocked, 'marker_cleanup_blocked'):
+            operations.cleanup(guest, value)
+        self.assertEqual(calls, [value])
+        self.assertTrue(marker.exists())
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -29,7 +29,7 @@ class WitnessServer final {
   ~WitnessServer();
 
   [[nodiscard]] static std::variant<std::unique_ptr<WitnessServer>, WitnessServerError> Create(
-      RuntimeOwner& owner, std::shared_ptr<witness_v1::WitnessStateMachine> machine,
+      const IWitnessArtifactOwner& owner, std::shared_ptr<witness_v1::WitnessStateMachine> machine,
       RegisteredWitnessPeer authority, platform::IClock& clock,
       platform::IRecordedProcessProbe& process_probe) noexcept;
 

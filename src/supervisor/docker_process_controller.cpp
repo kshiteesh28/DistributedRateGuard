@@ -934,7 +934,7 @@ class DockerProcessController final : public IRecoveryProcessController {
   DockerCreateNameResolutionResult ResolveCreateName(
       const DockerCreateIntentIdentity& identity, ControllerDeadline deadline,
       const std::atomic_bool& cancel_requested) noexcept override {
-    if (!ValidCreateIntent(identity)) return Failure(DockerControllerErrorCode::InvalidTarget);
+    if (!ValidateDockerCreateIntentIdentity(identity)) return Failure(DockerControllerErrorCode::InvalidTarget);
     DockerControllerErrorCode deadline_error{};
     if (!ValidateDeadline(clock_, deadline, cancel_requested, false, deadline_error))
       return Failure(deadline_error);
@@ -1071,6 +1071,10 @@ DockerControllerErrorCode MapFactoryHttpFailure(const UnixHttpFailure& failure) 
 }
 
 }  // namespace
+
+bool ValidateDockerCreateIntentIdentity(const DockerCreateIntentIdentity& identity) noexcept {
+  return ValidCreateIntent(identity);
+}
 
 bool ValidateRecoveryContainerTarget(const RecoveryContainerTarget& target) noexcept {
   try {

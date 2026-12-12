@@ -81,7 +81,7 @@ class JournalWriter final {
   ~JournalWriter();
 
   [[nodiscard]] static Result<std::unique_ptr<JournalWriter>> CreateNew(
-      const RuntimeOwner& owner, const GenesisSeed& seed, platform::IClock& clock,
+      const IWitnessArtifactOwner& owner, const GenesisSeed& seed, platform::IClock& clock,
       IJournalIo* test_io = nullptr, JournalWriterLimits test_limits = {}) noexcept;
 
   // deadline is an absolute validated CLOCK_MONOTONIC value. Completion is

@@ -153,7 +153,7 @@ struct WitnessServer::State {
     std::uint64_t token{};authority::WitnessPermit permit;std::optional<Reservation> reservation;BucketImage before;
     bool committed{};bool committing{};std::optional<StrictCommit> commit;std::optional<authority::WitnessReceipt> receipt;
   };
-  RuntimeOwner* owner{};std::shared_ptr<witness_v1::WitnessStateMachine> machine;
+  const IWitnessArtifactOwner* owner{};std::shared_ptr<witness_v1::WitnessStateMachine> machine;
   RegisteredWitnessPeer authority{};platform::IClock* clock{};platform::IRecordedProcessProbe* probe{};
   platform::ClockIdentity server_clock_identity{};std::string socket_path;std::string epoch_name;Fd epoch_fd;Fd listen_fd;
   struct stat epoch_stat{};struct stat socket_stat{};
@@ -181,7 +181,7 @@ state_->cancel.store(true);state_->stopping.store(true);state_->cv.notify_all();
 }
 
 std::variant<std::unique_ptr<WitnessServer>,WitnessServerError> WitnessServer::Create(
-    RuntimeOwner& owner,std::shared_ptr<witness_v1::WitnessStateMachine> machine,
+    const IWitnessArtifactOwner& owner,std::shared_ptr<witness_v1::WitnessStateMachine> machine,
     RegisteredWitnessPeer authority,platform::IClock& clock,platform::IRecordedProcessProbe& probe) noexcept {
 #if !defined(__linux__)
   (void)owner;(void)machine;(void)authority;(void)clock;(void)probe;return WitnessServerError::UnsupportedPlatform;
@@ -189,7 +189,7 @@ std::variant<std::unique_ptr<WitnessServer>,WitnessServerError> WitnessServer::C
   try{
     // The authority domain is checked against the state-machine binding below;
     // boot identity is intentionally not conflated with domain identity.
-    if(!machine||owner.mode()!=RuntimeOwnerMode::Fresh||
+    if(!machine||!owner.AllowsEpoch(machine->header().binding.epoch_id,machine->header().binding.policy_digest)||owner.mode()!=RuntimeOwnerMode::Fresh||
        !std::holds_alternative<std::monostate>(owner.ValidateOwnership())||
        machine->header().binding.domain_id!=owner.domain_id()||
        authority.process.host_pid==0||authority.process.host_pid>static_cast<std::uint64_t>(std::numeric_limits<pid_t>::max())||authority.process.pid_start_ticks==0||
@@ -197,16 +197,16 @@ std::variant<std::unique_ptr<WitnessServer>,WitnessServerError> WitnessServer::C
       return WitnessServerError::InvalidConfiguration;
     auto state=std::make_unique<State>();state->owner=&owner;state->machine=std::move(machine);state->authority=authority;
     state->clock=&clock;state->probe=&probe;state->server_clock_identity=authority.process.clock_identity;
-    auto root=owner.DuplicateRootFd();auto* rootfd=std::get_if<int>(&root);if(!rootfd)return WitnessServerError::OwnershipFailure;
+    auto root=owner.DuplicateEpochFd(state->machine->header().binding.epoch_id,state->machine->header().binding.policy_digest);auto* rootfd=std::get_if<int>(&root);if(!rootfd)return WitnessServerError::OwnershipFailure;
     Fd root_guard(*rootfd);const auto name=epoch_layout_v1::FormatEpochDirectoryName(state->machine->header().binding.epoch_id);
     auto* ename=std::get_if<std::string>(&name);if(!ename)return WitnessServerError::InvalidConfiguration;
     state->epoch_name=*ename;
-    const int epoch=::openat(root_guard.get(),ename->c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+    const int epoch=::fcntl(root_guard.get(),F_DUPFD_CLOEXEC,3);
     if(epoch<0)return WitnessServerError::OwnershipFailure;
     state->epoch_fd.reset(epoch);
     if(::fstat(epoch,&state->epoch_stat)!=0||!S_ISDIR(state->epoch_stat.st_mode)||state->epoch_stat.st_uid!=::geteuid()||
        (state->epoch_stat.st_mode&07777)!=0700)return WitnessServerError::OwnershipFailure;
-    state->socket_path=owner.root_path()+"/"+*ename+"/witness.sock";
+    state->socket_path=owner.EpochPath(state->machine->header().binding.epoch_id)+"/witness.sock";
     sockaddr_un address{};if(state->socket_path.size()>=sizeof(address.sun_path))return WitnessServerError::InvalidConfiguration;
     return std::unique_ptr<WitnessServer>(new WitnessServer(std::move(state)));
   }catch(const std::bad_alloc&){return WitnessServerError::AllocationFailure;}
@@ -227,7 +227,15 @@ WitnessServerError WitnessServer::Start() noexcept {
        !std::holds_alternative<std::monostate>(state_->owner->ValidateOwnership()))return WitnessServerError::OwnershipFailure;
     Fd sock(::socket(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC|SOCK_NONBLOCK,0));if(sock.get()<0)return WitnessServerError::SocketFailure;
     int passcred=1;if(::setsockopt(sock.get(),SOL_SOCKET,SO_PASSCRED,&passcred,sizeof(passcred))!=0)return WitnessServerError::SocketFailure;
-    sockaddr_un address{};address.sun_family=AF_UNIX;std::memcpy(address.sun_path,state_->socket_path.c_str(),state_->socket_path.size()+1);
+    // The delegated epoch descriptor is the sole writable artifact capability.
+    // The canonical runtime-root mount is intentionally read-only in workers.
+    // Bind through that descriptor; clients still resolve the same socket inode
+    // through the canonical, read-only pathname.
+    const auto bind_path="/proc/self/fd/"+std::to_string(state_->epoch_fd.get())+"/witness.sock";
+    sockaddr_un address{};
+    if(bind_path.size()>=sizeof(address.sun_path))return WitnessServerError::InvalidConfiguration;
+    address.sun_family=AF_UNIX;
+    std::memcpy(address.sun_path,bind_path.c_str(),bind_path.size()+1);
     if(::bind(sock.get(),reinterpret_cast<sockaddr*>(&address),sizeof(address))!=0)return WitnessServerError::SocketFailure;
     state_->socket_bound=true;
     struct stat path{};if(::fstatat(state_->epoch_fd.get(),"witness.sock",&path,AT_SYMLINK_NOFOLLOW)!=0||!S_ISSOCK(path.st_mode))
@@ -237,10 +245,10 @@ WitnessServerError WitnessServer::Start() noexcept {
     if(::fstatat(state_->epoch_fd.get(),"witness.sock",&path,AT_SYMLINK_NOFOLLOW)!=0||
        !S_ISSOCK(path.st_mode)||path.st_uid!=::geteuid()||(path.st_mode&07777)!=0600)return WitnessServerError::SocketFailure;
     state_->socket_stat=path;
-    auto root_result=state_->owner->DuplicateRootFd();auto* rootfd=std::get_if<int>(&root_result);if(!rootfd)return WitnessServerError::OwnershipFailure;
+    auto root_result=state_->owner->DuplicateEpochFd(state_->machine->header().binding.epoch_id,state_->machine->header().binding.policy_digest);auto* rootfd=std::get_if<int>(&root_result);if(!rootfd)return WitnessServerError::OwnershipFailure;
     Fd root_guard(*rootfd);struct stat epoch{},epoch_path{},socket_path{};
     if(!std::holds_alternative<std::monostate>(state_->owner->ValidateOwnership())||
-       ::fstat(state_->epoch_fd.get(),&epoch)!=0||::fstatat(root_guard.get(),state_->epoch_name.c_str(),&epoch_path,AT_SYMLINK_NOFOLLOW)!=0||
+       ::fstat(state_->epoch_fd.get(),&epoch)!=0||::fstat(root_guard.get(),&epoch_path)!=0||
        ::fstatat(state_->epoch_fd.get(),"witness.sock",&socket_path,AT_SYMLINK_NOFOLLOW)!=0||
        epoch.st_dev!=state_->epoch_stat.st_dev||epoch.st_ino!=state_->epoch_stat.st_ino||
        epoch_path.st_dev!=state_->epoch_stat.st_dev||epoch_path.st_ino!=state_->epoch_stat.st_ino||
@@ -259,11 +267,11 @@ WitnessServerError WitnessServer::Start() noexcept {
         const auto* packet=std::get_if<Packet>(&decoded);if(!packet||packet->response)continue;
         Creds peer{};if(!PeerCred(fd,peer)||peer.uid!=s->authority.expected_uid||peer.pid!=static_cast<pid_t>(s->authority.process.host_pid)||
           scm.uid!=peer.uid||scm.pid!=peer.pid)continue;
-        auto root_result=s->owner->DuplicateRootFd();auto* rootfd=std::get_if<int>(&root_result);if(!rootfd)continue;
+        auto root_result=s->owner->DuplicateEpochFd(s->machine->header().binding.epoch_id,s->machine->header().binding.policy_digest);auto* rootfd=std::get_if<int>(&root_result);if(!rootfd)continue;
         Fd root_guard(*rootfd);
         struct stat epoch{},epoch_path{},socket_path{};
         if(!std::holds_alternative<std::monostate>(s->owner->ValidateOwnership())||
-           ::fstat(s->epoch_fd.get(),&epoch)!=0||::fstatat(root_guard.get(),s->epoch_name.c_str(),&epoch_path,AT_SYMLINK_NOFOLLOW)!=0||
+           ::fstat(s->epoch_fd.get(),&epoch)!=0||::fstat(root_guard.get(),&epoch_path)!=0||
            ::fstatat(s->epoch_fd.get(),"witness.sock",&socket_path,AT_SYMLINK_NOFOLLOW)!=0||
            epoch.st_dev!=s->epoch_stat.st_dev||epoch.st_ino!=s->epoch_stat.st_ino||
            epoch_path.st_dev!=s->epoch_stat.st_dev||epoch_path.st_ino!=s->epoch_stat.st_ino||

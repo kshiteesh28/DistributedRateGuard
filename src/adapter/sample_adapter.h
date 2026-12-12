@@ -1,6 +1,7 @@
 #pragma once
 
 #include "adapter/forward_attempt.h"
+#include "adapter/trusted_request_context.h"
 #include "rateguard/security/pinned_peer_rpc_client.h"
 #include "supervisor/epoch_gate.h"
 
@@ -18,6 +19,23 @@ namespace rateguard::backend { class IProtectedBackend; }
 namespace rateguard::adapter {
 
 class TrustedRequestContext;
+class SampleAdapter;
+class PreparedAdapterAttempt final {
+ public:
+  PreparedAdapterAttempt(const PreparedAdapterAttempt&)=delete;
+  PreparedAdapterAttempt& operator=(const PreparedAdapterAttempt&)=delete;
+  PreparedAdapterAttempt(PreparedAdapterAttempt&& other) noexcept
+      : owner_(std::exchange(other.owner_,nullptr)),id_(other.id_),context_(std::move(other.context_)) {}
+  PreparedAdapterAttempt& operator=(PreparedAdapterAttempt&&)=delete;
+  const events::AttemptId& id() const noexcept { return id_; }
+ private:
+  friend class SampleAdapter;
+  PreparedAdapterAttempt(const void* owner,events::AttemptId id,TrustedRequestContext context)
+      :owner_(owner),id_(id),context_(std::move(context)){}
+  const void* owner_{};
+  events::AttemptId id_{};
+  TrustedRequestContext context_;
+};
 inline constexpr std::size_t kMaxActiveAdapterAttempts = 1024;
 
 struct SampleAdapterConfig final {
@@ -69,10 +87,21 @@ class SampleAdapter final {
       const TrustedRequestContext& context, MonoDeadline deadline,
       std::chrono::system_clock::time_point system_deadline,
       const std::atomic<bool>& cancelled, backend::IProtectedBackend& backend) noexcept;
+  // Trusted workload assembly can reserve an immutable selector/id before
+  // dispatch. This spends no quota and grants no admission. Tokens are single
+  // use and bound to this adapter's exact registry and context.
+  [[nodiscard]] std::variant<PreparedAdapterAttempt,AdapterOutcome> BeginAttempt(
+      const TrustedRequestContext&) noexcept;
+  [[nodiscard]] AdapterResult HandlePrepared(PreparedAdapterAttempt&&,
+      MonoDeadline,std::chrono::system_clock::time_point,
+      const std::atomic<bool>&,backend::IProtectedBackend&) noexcept;
   [[nodiscard]] AdapterFinalizeResult SealEvents() noexcept;
  private:
   struct Impl;
   explicit SampleAdapter(std::unique_ptr<Impl> impl) noexcept;
+  AdapterResult HandleAcquired(const events::AttemptId&,const TrustedRequestContext&,
+      MonoDeadline,std::chrono::system_clock::time_point,const std::atomic<bool>&,
+      backend::IProtectedBackend&) noexcept;
   std::unique_ptr<Impl> impl_;
 };
 

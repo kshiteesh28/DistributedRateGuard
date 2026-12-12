@@ -4,6 +4,7 @@
 // recovery-mode RuntimeOwner. The result is never a serving or fencing token.
 
 #include "supervisor/bootstrap_inventory.h"
+#include "supervisor/launch_journal.h"
 #include "supervisor/manifest_codec.h"
 #include "supervisor/runtime_owner.h"
 #include "supervisor/witness_protocol.h"
@@ -93,6 +94,13 @@ enum class RecoveryIssueCode : std::uint8_t {
   WitnessJournalDecodeFailure,
   InvalidWitnessSocket,
   WitnessSocketChanged,
+  InvalidLaunchJournal,
+  LaunchJournalChanged,
+  LaunchJournalTemporaryPresent,
+  InvalidHostBootAnchor,
+  HostBootAnchorTemporaryPresent,
+  InvalidRecoveryClose,
+  RecoveryCloseTemporaryPresent,
 };
 
 struct RecoveryEpochDiagnostic final {
@@ -146,6 +154,7 @@ struct BootstrapRecoverySnapshot final {
   // against hostile same-UID mutation; each known inventory is independently
   // decoded and retains its historical clock provenance without current-time
   // comparison.
+  std::shared_ptr<const LaunchJournalSnapshot> launch_journal;
   bool scan_complete{};
   std::vector<RecoveryEpochDiagnostic> epochs;
   std::vector<RecoveryIssue> issues;

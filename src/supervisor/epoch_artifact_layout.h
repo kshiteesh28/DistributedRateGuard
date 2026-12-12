@@ -29,6 +29,8 @@ inline constexpr char kManifestFileName[] = "manifest.json";
 inline constexpr char kManifestTemporaryFileName[] = "manifest.tmp";
 inline constexpr char kWitnessJournalFileName[] = "witness-journal.v1";
 inline constexpr char kWitnessSocketFileName[] = "witness.sock";
+inline constexpr char kRecoveryCloseFileName[] = "recovery-close.v1";
+inline constexpr char kRecoveryCloseTemporaryFileName[] = "recovery-close.tmp";
 
 enum class LayoutError : std::uint8_t {
   ZeroEpochId,
