@@ -119,12 +119,13 @@ ERROR_CLASSIFIER = """def classify(text):
 
 BOOTSTRAP_DIAGNOSTIC = """import json,os,pathlib
 """ + ERROR_CLASSIFIER + """categories=set(); readable=False
-try:
- with pathlib.Path('/var/log/cloud-init-output.log').open('rb') as stream:
-  stream.seek(0,2); size=stream.tell(); stream.seek(0); head=stream.read(32768)
-  stream.seek(max(len(head),size-32768)); tail=stream.read(32768); raw=head+bytes([10])+tail
- readable=True; categories=classify(raw.decode('utf-8',errors='replace'))
-except OSError: pass
+for name in ('/var/log/cloud-init-output.log','/var/log/cloud-init.log','/var/log/apt/term.log'):
+ try:
+  with pathlib.Path(name).open('rb') as stream:
+   stream.seek(0,2); size=stream.tell(); stream.seek(0); head=stream.read(32768)
+   stream.seek(max(len(head),size-32768)); tail=stream.read(32768); raw=head+bytes([10])+tail
+  readable=True; categories.update(classify(raw.decode('utf-8',errors='replace')))
+ except OSError: pass
 value={'log_readable':readable,'error_categories':sorted(categories)}
 try:
  fd=os.open('/var/lib/rateguard-vm-bootstrap-diagnostic.json',os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_NOFOLLOW,0o644)

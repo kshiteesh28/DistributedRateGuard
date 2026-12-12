@@ -78,7 +78,7 @@ class ProvisionTests(unittest.TestCase):
         value = json.loads(output.getvalue())
         self.assertTrue(value['log_readable'])
         self.assertEqual(value['error_categories'], ['apt_package_unavailable', 'apt_pinned_version_unavailable', 'dpkg_postinst_failed'])
-        self.assertEqual(reads, [32768, 32768])
+        self.assertEqual(reads, [32768, 32768] * 3)
         self.assertNotIn('PRIVATE', output.getvalue())
         self.assertEqual(opened.call_args.args[2], 0o644)
         self.assertTrue(opened.call_args.args[1] & vm.os.O_NOFOLLOW)
