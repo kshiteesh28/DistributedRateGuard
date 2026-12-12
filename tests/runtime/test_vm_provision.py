@@ -1,4 +1,5 @@
 import hashlib
+import contextlib
 import importlib.util
 import io
 import json
@@ -7,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -17,6 +19,118 @@ SPEC.loader.exec_module(vm)
 
 
 class ProvisionTests(unittest.TestCase):
+    def remote_probe(self, files, docker='missing', bootstrap=False):
+        class GuestPath:
+            def __init__(self, path):
+                self.path = path
+            def open(self, mode):
+                value = files.get(self.path)
+                if isinstance(value, Exception):
+                    raise value
+                if value is None:
+                    raise FileNotFoundError('PRIVATE_SECRET_KEY')
+                return io.BytesIO(value.encode())
+            def exists(self):
+                return bootstrap
+        def query(argv, **kwargs):
+            if argv[0] == 'dpkg-query':
+                return types.SimpleNamespace(stdout='exact', returncode=0)
+            if docker == 'missing':
+                raise FileNotFoundError('PRIVATE_SECRET_KEY')
+            if docker == 'timeout':
+                raise subprocess.TimeoutExpired(argv, 10, stderr='PRIVATE_SECRET_KEY')
+            return types.SimpleNamespace(stdout='daemon-fixture' if docker == 'ready' else 'PRIVATE_SECRET_KEY',
+                                         returncode=0 if docker == 'ready' else 1)
+        output = io.StringIO()
+        script = vm.guest_probe_script({'docker.io': 'exact'})
+        with mock.patch('pathlib.Path', GuestPath), mock.patch.object(vm.subprocess, 'run', side_effect=query), \
+             contextlib.redirect_stdout(output):
+            exec(compile(script, '<readonly-guest-probe>', 'exec'), {})
+        return output.getvalue()
+
+    def test_remote_probe_missing_docker_unreadable_dmi_and_cloud_errors_emit_partial_json(self):
+        private_uuid = '11111111-1111-4111-8111-111111111111'
+        raw = self.remote_probe({
+            '/etc/machine-id': 'a' * 32,
+            '/sys/class/dmi/id/product_uuid': PermissionError('PRIVATE_SECRET_KEY'),
+            '/run/cloud-init/status.json': json.dumps({'v1': {'modules-final': {
+                'start': 1, 'errors': ['PRIVATE_SECRET_KEY'],
+                'recoverable_errors': {'fixture': ['PRIVATE_SECRET_KEY']}}}})})
+        observed = json.loads(raw)
+        self.assertEqual(observed['docker_state'], 'missing')
+        self.assertIsNone(observed['daemon_id'])
+        self.assertIsNone(observed['product_uuid'])
+        self.assertEqual(observed['cloud_init_status'], 'error')
+        self.assertEqual(observed['cloud_init_error_count'], 2)
+        self.assertNotIn('PRIVATE_SECRET_KEY', raw)
+        with mock.patch.object(vm, 'run', return_value=raw):
+            observed = vm.observe_guest(dict(fixture_uuid=private_uuid, known_hosts='/private/known_hosts',
+                ssh_identity='/private/key', ssh_port=2222, ssh_user='rateguard'), {'docker.io': 'exact'})
+        self.assertTrue(observed['machine_id_valid'])
+        self.assertFalse(observed['product_uuid_readable'])
+        self.assertFalse(observed['product_uuid_matches'])
+        error = vm.Unavailable('guest_bootstrap_timeout')
+        error.phase = 'guest_bootstrap'
+        error.probe_summary = dict(observed, package_pins_match=True, responses=1, attempts=1)
+        public = json.dumps(vm.public_failure(error))
+        for forbidden in ('PRIVATE_SECRET_KEY', private_uuid, 'a' * 32, '/private', 'machine_id"', 'product_uuid"'):
+            self.assertNotIn(forbidden, public)
+        self.assertIn('"product_uuid_readable": false', public)
+        self.assertIn('"cloud_init_error_count": 2', public)
+
+    def test_remote_probe_identity_and_cloud_init_readiness_remain_independent(self):
+        uuid = '11111111-1111-4111-8111-111111111111'
+        files = {'/etc/machine-id': 'a' * 32, '/sys/class/dmi/id/product_uuid': uuid,
+                 '/run/cloud-init/status.json': json.dumps({'v1': {'modules-final': {'start': 1, 'finished': 2}}})}
+        for docker in ('not_ready', 'timeout', 'ready'):
+            with self.subTest(docker=docker):
+                raw = self.remote_probe(files, docker=docker, bootstrap=True)
+                self.assertNotIn('PRIVATE_SECRET_KEY', raw)
+                value = json.loads(raw)
+                self.assertEqual(value['docker_state'], docker)
+                self.assertEqual(value['cloud_init_status'], 'done')
+                self.assertTrue(value['bootstrap_complete'])
+        for cloud_value in ('[]', '{"v1": []}', '{"v1": {"modules-final": {"errors": "PRIVATE_SECRET_KEY"}}}'):
+            files['/run/cloud-init/status.json'] = cloud_value
+            value = json.loads(self.remote_probe(files))
+            self.assertEqual(value['cloud_init_status'], 'invalid')
+            self.assertEqual(value['cloud_init_error_count'], 0)
+
+    def test_public_failure_has_fixed_labels_and_bounded_probe_evidence_only(self):
+        error = vm.Unavailable('guest_bootstrap_timeout')
+        error.phase = 'guest_bootstrap'
+        error.probe_summary = dict(attempts=9, responses=1, last_result='tool_failed:ssh',
+            last_exit_code=1, bootstrap_complete=False, package_pins_match=False,
+            docker_ready=False, stderr='PRIVATE_SECRET_KEY', machine_id='PRIVATE_SECRET_KEY')
+        self.assertEqual(vm.public_failure(error), dict(status='UNKNOWN', reason='guest_bootstrap_timeout',
+            phase='guest_bootstrap', probes=dict(attempts=9, responses=1, last_result='tool_failed:ssh',
+                last_exit_code=1, bootstrap_complete=False, package_pins_match=False, docker_ready=False)))
+        error = vm.Unavailable('PRIVATE_SECRET_KEY')
+        error.phase = 'PRIVATE_SECRET_KEY'
+        error.probe_summary = dict(attempts=902, responses=True, last_result='PRIVATE_SECRET_KEY',
+                                   last_exit_code=256, bootstrap_complete='PRIVATE_SECRET_KEY')
+        self.assertEqual(vm.public_failure(error), dict(status='UNKNOWN', reason='provision_failed', phase='preflight', probes={}))
+        self.assertEqual(vm.public_failure(vm.Unavailable('tool_failed:/private/secret'))['reason'], 'provision_failed')
+        self.assertEqual(vm.public_failure(vm.Unavailable('missing_host_tools:PRIVATE_SECRET_KEY'))['reason'], 'missing_host_tools')
+        self.assertNotIn('PRIVATE_SECRET_KEY', json.dumps(vm.public_failure(OSError('PRIVATE_SECRET_KEY'))))
+
+    def test_cli_unknown_return_keeps_safe_last_probe_without_manifest_path(self):
+        manifest = dict(status='UNKNOWN', reason='guest_package_or_docker_pin_not_observed',
+            workdir='/private/SECRET', secret_resources=['PRIVATE_SECRET_KEY'],
+            probe_summary=dict(docker_state='missing', cloud_init_status='error', cloud_init_error_count=1,
+                               package_pins_match=False, product_uuid_matches=True, raw='PRIVATE_SECRET_KEY'))
+        output = io.StringIO()
+        with mock.patch.object(vm, 'provision', return_value=manifest), contextlib.redirect_stdout(output):
+            code = vm.main(['provision', '--workdir', '/private/SECRET', '--download'])
+        self.assertEqual(code, 2)
+        public = json.loads(output.getvalue())
+        self.assertEqual(public['status'], 'UNKNOWN')
+        self.assertEqual(public['phase'], 'guest_validate')
+        self.assertEqual(public['probes']['docker_state'], 'missing')
+        self.assertEqual(public['probes']['cloud_init_error_count'], 1)
+        self.assertNotIn('/private', output.getvalue())
+        self.assertNotIn('PRIVATE_SECRET_KEY', output.getvalue())
+
     def test_official_image_pin_has_no_floating_fallback(self):
         lock = vm.load_lock()
         self.assertIn('/20261017/', lock['image_url'])
@@ -37,6 +151,32 @@ class ProvisionTests(unittest.TestCase):
                 vm.copy_image(io.BytesIO(b'wrong'), Path(directory) / 'wrong', lock)
             with self.assertRaisesRegex(vm.Unavailable, 'size_cap'):
                 vm.copy_image(io.BytesIO(b'x' * 101), Path(directory) / 'large', lock)
+
+    def test_provision_image_fault_records_safe_phase_and_remains_cleanable(self):
+        exists = Path.exists
+        def fixture_exists(path):
+            return str(path) == '/proc/self/stat' or exists(path)
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory).resolve()
+            image = parent / 'supplied-image'
+            image.write_bytes(b'wrong pinned image')
+            workdir = parent / 'rgvm-image-fault'
+            with mock.patch.object(vm.sys, 'platform', 'linux'), \
+                 mock.patch.object(vm.Path, 'exists', fixture_exists), \
+                 mock.patch.object(vm.shutil, 'which', side_effect=lambda name: '/usr/bin/' + name), \
+                 mock.patch.object(vm, 'run', return_value='QEMU fixture\n'):
+                with self.assertRaises(vm.Unavailable) as caught:
+                    vm.provision(workdir, image=image)
+            public = vm.public_failure(caught.exception)
+            self.assertEqual(public['reason'], 'cloud_image_hash_mismatch')
+            self.assertEqual(public['phase'], 'image')
+            self.assertEqual(public['probes'], dict(attempts=0, responses=0, last_result='not_attempted'))
+            manifest = json.loads((workdir / 'fixture.json').read_text())
+            self.assertEqual(manifest['status'], 'UNKNOWN')
+            self.assertEqual(manifest['failure'], public)
+            vm.cleanup(manifest)
+            self.assertFalse(workdir.exists())
+            self.assertTrue(image.exists())
 
     def test_owned_command_has_only_loopback_forward_and_overlay(self):
         workdir = Path('/tmp/rgvm-fixture')
@@ -63,7 +203,6 @@ class ProvisionTests(unittest.TestCase):
         self.assertFalse(config['users'][0]['sudo'])
         self.assertEqual(config['ssh_keys']['ed25519_private'], secret)
         self.assertEqual(config['packages'], [])
-        self.assertIn(['chmod', '0444', '/sys/class/dmi/id/product_uuid'], config['runcmd'])
         self.assertEqual(vm.SECRET_NAMES, {'client-key', 'host-key', 'user-data', 'seed.img'})
         endpoint = dict(known_hosts='/tmp/rgvm-a/known_hosts', ssh_identity='/tmp/rgvm-a/client-key', ssh_port=2222, ssh_user='rateguard')
         argv = vm.ssh_command(endpoint, 'print(1)')
@@ -71,6 +210,16 @@ class ProvisionTests(unittest.TestCase):
         self.assertIn('GlobalKnownHostsFile=/dev/null', argv)
         self.assertIn('ProxyCommand=none', argv)
         self.assertNotIn(secret, json.dumps(endpoint))
+
+    def test_guest_uuid_visibility_runs_each_boot_without_repeating_bootstrap(self):
+        for packages in ({}, {'docker.io': '1:fixture-exact~1'}):
+            with self.subTest(packages=packages):
+                config = json.loads(vm.cloud_config('ssh-ed25519 C', 'PRIVATE', 'ssh-ed25519 H', packages).split('\n', 1)[1])
+                # bootcmd runs every boot; runcmd runs once per instance.
+                self.assertEqual(config['bootcmd'], [['chmod', '0444', '/sys/class/dmi/id/product_uuid']])
+                once = [['systemctl', 'enable', '--now', 'docker']] if packages else []
+                once.append(['touch', '/var/lib/rateguard-vm-bootstrap-complete'])
+                self.assertEqual(config['runcmd'], once)
 
     def test_explicit_packages_only_no_inferred_versions(self):
         self.assertEqual(vm.package_input(None), {})

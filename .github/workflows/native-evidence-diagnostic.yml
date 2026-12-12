@@ -94,6 +94,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Verify partial probe and safe failure contracts
+        run: python3 -m unittest discover -s tests/runtime -p test_vm_provision.py -v
       - name: Install only pinned disposable-VM host tools
         run: |
           sudo apt-get update -qq
@@ -112,7 +114,7 @@ jobs:
           manifest=None
           try:
               manifest=vm.provision(workdir,download=True,timeout=300)
-              print(json.dumps({'diagnostic_only':True,'scope':'guest_provision_only','status':manifest.get('status'),'reason':manifest.get('reason')},sort_keys=True))
+              print(json.dumps({'diagnostic_only':True,'scope':'guest_provision_only','observation':vm.public_status(manifest)},sort_keys=True))
           except Exception as error:
               print(json.dumps({'diagnostic_only':True,'scope':'guest_provision_only','failure':vm.public_failure(error)},sort_keys=True))
           finally:

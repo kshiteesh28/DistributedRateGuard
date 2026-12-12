@@ -50,12 +50,15 @@ PUBLIC_REASONS = frozenset({
     'supply_image_or_explicit_download', 'bounded_boot_timeout_required',
     'new_safe_rgvm_workdir_required', 'new_workdir_required', 'image_redirect_forbidden',
     'owned_qemu_exited', 'qmp_not_ready', 'guest_bootstrap_timeout',
+    'guest_probe_invalid', 'guest_identity_unreadable', 'guest_identity_mismatch',
     'bootstrap_dependencies_unspecified', 'guest_package_or_docker_pin_not_observed',
     'disposable_guest_only_no_reboot_acceptance_claim',
 }) | frozenset(prefix + ':' + tool for prefix in ('tool_timeout', 'tool_output_cap', 'tool_failed')
               for tool in ('qemu-system-x86_64', 'qemu-img', 'ssh-keygen', 'cloud-localds', 'ssh'))
 PROBE_RESULTS = PUBLIC_REASONS | frozenset({'not_attempted', 'bootstrap_complete',
     'bootstrap_incomplete', 'probe_invalid_response', 'probe_os_error', 'probe_failed'})
+DOCKER_STATES = frozenset({'not_requested', 'missing', 'not_ready', 'ready', 'timeout', 'unavailable', 'output_cap'})
+CLOUD_INIT_STATES = frozenset({'unreadable', 'invalid', 'not_started', 'running', 'done', 'error'})
 
 
 def public_reason(error):
@@ -82,13 +85,31 @@ def public_failure(error):
         value = probes.get('last_result')
         if type(value) is str and value in PROBE_RESULTS:
             summary['last_result'] = value
-        for key in ('bootstrap_complete', 'package_pins_match', 'docker_ready'):
+        for key in ('bootstrap_complete', 'package_pins_match', 'docker_ready', 'machine_id_readable',
+                    'product_uuid_readable', 'machine_id_valid', 'product_uuid_matches'):
             if type(probes.get(key)) is bool:
                 summary[key] = probes[key]
+        for key, allowed in (('docker_state', DOCKER_STATES), ('cloud_init_status', CLOUD_INIT_STATES)):
+            value = probes.get(key)
+            if type(value) is str and value in allowed:
+                summary[key] = value
+        value = probes.get('cloud_init_error_count')
+        if type(value) is int and 0 <= value <= 10000:
+            summary['cloud_init_error_count'] = value
         value = probes.get('last_exit_code')
         if type(value) is int and -128 <= value <= 255:
             summary['last_exit_code'] = value
         result['probes'] = summary
+    return result
+
+
+def public_status(manifest):
+    error = Unavailable(manifest.get('reason', ''))
+    provisioned = manifest.get('status') == 'PROVISIONED'
+    error.phase = 'complete' if provisioned else 'guest_validate'
+    error.probe_summary = manifest.get('probe_summary', {})
+    result = public_failure(error)
+    result['status'] = 'PROVISIONED' if provisioned else 'UNKNOWN'
     return result
 
 
@@ -254,20 +275,61 @@ def ssh_command(endpoint, script):
             endpoint['ssh_user'] + '@127.0.0.1', shlex.join(['python3', '-c', script])]
 
 
-def observe_guest(endpoint, packages):
-    script = """import json,pathlib,platform,subprocess
+def guest_probe_script(packages):
+    return """import json,pathlib,platform,subprocess
 p=pathlib.Path
 packages=PACKAGES
+def read(path,maximum):
+ try:
+  with p(path).open('rb') as stream: raw=stream.read(maximum+1)
+  return raw.decode('utf-8').strip() if len(raw)<=maximum else None
+ except (OSError,UnicodeError): return None
+def query(argv,timeout,maximum):
+ try:
+  r=subprocess.run(argv,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,timeout=timeout)
+  if len(r.stdout)>maximum: return 'output_cap',None
+  return ('ready',r.stdout.strip()) if r.returncode==0 else ('not_ready',None)
+ except FileNotFoundError: return 'missing',None
+ except subprocess.TimeoutExpired: return 'timeout',None
+ except (OSError,UnicodeError): return 'unavailable',None
 actual={}
 for name in packages:
- r=subprocess.run(['dpkg-query','-W','-f=${Version}',name],capture_output=True,text=True,timeout=5)
- actual[name]=r.stdout.strip() if r.returncode==0 else None
-r=subprocess.run(['docker','info','--format','{{.ID}}'],capture_output=True,text=True,timeout=10) if packages else None
-print(json.dumps(dict(machine_id=p('/etc/machine-id').read_text().strip(),product_uuid=p('/sys/class/dmi/id/product_uuid').read_text().strip().lower(),kernel=platform.release(),packages=actual,daemon_id=r.stdout.strip() if r and r.returncode==0 else None,bootstrap_complete=p('/var/lib/rateguard-vm-bootstrap-complete').exists())))
+ state,value=query(['dpkg-query','-W','-f=${Version}',name],5,200)
+ actual[name]=value if state=='ready' else None
+docker_state,daemon=query(['docker','info','--format','{{.ID}}'],10,512) if packages else ('not_requested',None)
+machine=read('/etc/machine-id',128)
+product=read('/sys/class/dmi/id/product_uuid',128)
+try: bootstrap=p('/var/lib/rateguard-vm-bootstrap-complete').exists()
+except OSError: bootstrap=False
+cloud_status='unreadable'; error_count=0
+raw=read('/run/cloud-init/status.json',65536)
+if raw is not None:
+ try:
+  status=json.loads(raw)['v1']
+  assert type(status) is dict
+  stages=[status.get(name,{}) for name in ('init-local','init','modules-config','modules-final')]
+  assert all(type(stage) is dict for stage in stages)
+  for stage in stages:
+   errors=stage.get('errors',[]); recoverable=stage.get('recoverable_errors',{})
+   assert type(errors) is list and type(recoverable) is dict
+   assert all(type(values) is list for values in recoverable.values())
+   error_count=min(10000,error_count+len(errors)+sum(len(values) for values in recoverable.values()))
+  cloud_status='error' if error_count else 'done' if stages[-1].get('finished') else 'running' if any(stage.get('start') for stage in stages) else 'not_started'
+ except (ValueError,KeyError,TypeError,AssertionError,RecursionError): cloud_status='invalid'; error_count=0
+print(json.dumps(dict(machine_id=machine,product_uuid=product.lower() if product is not None else None,kernel=platform.release(),packages=actual,daemon_id=daemon,docker_state=docker_state,bootstrap_complete=bootstrap,cloud_init_status=cloud_status,cloud_init_error_count=error_count)))
 """.replace('PACKAGES', repr(sorted(packages)))
+
+
+def observe_guest(endpoint, packages):
+    script = guest_probe_script(packages)
     observed = json.loads(run(ssh_command(endpoint, script), timeout=25, limit=65536))
-    need(observed['product_uuid'] == endpoint['fixture_uuid'], 'guest_qemu_uuid_mismatch')
-    need(re.fullmatch('[0-9a-f]{32}', observed['machine_id']), 'guest_machine_id_invalid')
+    need(type(observed) is dict and type(observed.get('packages')) is dict and
+         type(observed.get('bootstrap_complete')) is bool, 'guest_probe_invalid')
+    machine, product = observed.get('machine_id'), observed.get('product_uuid')
+    observed['machine_id_readable'] = type(machine) is str
+    observed['product_uuid_readable'] = type(product) is str
+    observed['machine_id_valid'] = type(machine) is str and re.fullmatch('[0-9a-f]{32}', machine) is not None
+    observed['product_uuid_matches'] = type(product) is str and product == endpoint['fixture_uuid']
     return observed
 
 
@@ -368,6 +430,7 @@ def provision(workdir, image=None, download=False, packages=None, timeout=300):
     child = None
     phase = 'image'
     probes = dict(attempts=0, responses=0, last_result='not_attempted')
+    observed = None
     try:
         if image is not None:
             with open(image, 'rb') as source:
@@ -430,19 +493,24 @@ def provision(workdir, image=None, download=False, packages=None, timeout=300):
         os.chmod(qmp, 0o600)
         endpoint['qmp_device'], endpoint['qmp_inode'] = qmp.lstat().st_dev, qmp.lstat().st_ino
         phase = 'guest_bootstrap'
-        observed = None
         while time.monotonic() < until:
             need(child.poll() is None, 'owned_qemu_exited')
             try:
                 probes['attempts'] += 1
                 probes.pop('last_exit_code', None)
                 observed = observe_guest(endpoint, packages)
+                identity_ready = observed['machine_id_valid'] and observed['product_uuid_matches']
                 probes.update(responses=probes['responses'] + 1,
                               bootstrap_complete=observed['bootstrap_complete'] is True,
                               package_pins_match=observed['packages'] == packages,
                               docker_ready=bool(observed['daemon_id']),
-                              last_result='bootstrap_complete' if observed['bootstrap_complete'] else 'bootstrap_incomplete')
-                if observed['bootstrap_complete']:
+                              last_result=('guest_identity_unreadable' if not (observed['machine_id_readable'] and observed['product_uuid_readable'])
+                                  else 'guest_identity_mismatch' if not identity_ready
+                                  else 'bootstrap_complete' if observed['bootstrap_complete'] else 'bootstrap_incomplete'))
+                for key in ('machine_id_readable', 'product_uuid_readable', 'machine_id_valid',
+                            'product_uuid_matches', 'docker_state', 'cloud_init_status', 'cloud_init_error_count'):
+                    probes[key] = observed.get(key)
+                if observed['bootstrap_complete'] and identity_ready:
                     break
             except (Unavailable, ValueError, OSError) as error:
                 probes['last_result'] = (public_reason(error) if type(error) is Unavailable else
@@ -455,6 +523,8 @@ def provision(workdir, image=None, download=False, packages=None, timeout=300):
             time.sleep(1)
         need(observed is not None and observed['bootstrap_complete'], 'guest_bootstrap_timeout')
         phase = 'guest_validate'
+        need(observed['machine_id_valid'], 'guest_machine_id_invalid')
+        need(observed['product_uuid_matches'], 'guest_qemu_uuid_mismatch')
         manifest['observed_guest'] = observed
         endpoint['guest_machine_id'] = observed['machine_id']
         if observed['daemon_id']:
@@ -481,6 +551,8 @@ def provision(workdir, image=None, download=False, packages=None, timeout=300):
                 child.wait(timeout=5)
         manifest['reason'] = public_reason(error)
         manifest['failure'] = public_failure(error)
+        if observed is not None:
+            manifest['observed_guest'] = observed
         if not (workdir / 'fixture.json').exists():
             persist(workdir / 'fixture.json', manifest)
         raise
@@ -504,8 +576,7 @@ def main(argv=None):
             print(json.dumps({'status': 'CLEANED', 'scope': 'owned_child_resources_only'}))
         else:
             result = provision(args.workdir, args.image, args.download, args.guest_package_lock, args.timeout)
-            print(json.dumps({'status': result['status'], 'reason': result['reason'],
-                              'manifest': str(Path(args.workdir) / 'fixture.json')}))
+            print(json.dumps(public_status(result)))
         return 0 if args.action == 'cleanup' or result['status'] == 'PROVISIONED' else 2
     except (Unavailable, OSError, ValueError, subprocess.SubprocessError) as error:
         # Labels only; command output, user-data and private keys never enter reports.
