@@ -62,3 +62,30 @@ jobs:
                       assert entry.file_size<=32768
                       print(json.dumps({'diagnostic_only':True,'file':name,'observations':[json.loads(line) for line in archive.read(entry).decode().splitlines()]},sort_keys=True))
           PYREPORTS
+  guest-input-observation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Observe package origins and existing virtualization access
+        run: |
+          sudo apt-get update -qq
+          python3 - <<'PYINPUTS'
+          import json,os,pathlib,platform,subprocess,urllib.request
+          result={'diagnostic_only':True,'scope':'guest_input_observation','packages':{}}
+          for name in ('docker.io','qemu-system-x86','cloud-image-utils'):
+              r=subprocess.run(['apt-cache','madison',name],capture_output=True,text=True,timeout=20)
+              assert len(r.stdout)<=32768
+              result['packages'][name]={'return_code':r.returncode,'versions':r.stdout.splitlines()}
+          r=subprocess.run(['apt-cache','show','docker.io=29.1.3-0ubuntu3~24.04.2'],capture_output=True,text=True,timeout=20)
+          assert len(r.stdout)<=65536
+          result['selected_docker_metadata']={'return_code':r.returncode,'fields':[line for line in r.stdout.splitlines() if line.startswith(('Package:','Version:','Origin:','Depends:','Filename:','SHA256:'))]}
+          device=pathlib.Path('/dev/kvm')
+          result['kvm']={'exists':device.exists(),'accessible_without_grants':os.access(device,os.R_OK|os.W_OK),'architecture':platform.machine()}
+          request=urllib.request.Request('https://cloud-images.ubuntu.com/noble/20261017/noble-server-cloudimg-amd64.img',method='HEAD')
+          try:
+              with urllib.request.urlopen(request,timeout=30) as response:
+                  result['cloud_image_head']={'status':response.status,'content_length':response.headers.get('Content-Length')}
+          except Exception as error:
+              result['cloud_image_head']={'error_class':type(error).__name__}
+          print(json.dumps(result,sort_keys=True))
+          PYINPUTS
