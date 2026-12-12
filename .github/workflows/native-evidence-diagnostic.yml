@@ -116,7 +116,10 @@ jobs:
           workdir=pathlib.Path('/tmp/rgvm-diagnostic')
           manifest=None
           try:
-              manifest=vm.provision(workdir,download=True,timeout=300)
+              # Diagnostic observation only: distinguish a still-progressing
+              # TCG package transaction from a completed package failure.
+              # The product workflow's boot=300/full=1200 limits are unchanged.
+              manifest=vm.provision(workdir,download=True,timeout=600)
               print(json.dumps({'diagnostic_only':True,'scope':'guest_provision_only','observation':vm.public_status(manifest)},sort_keys=True))
           except Exception as error:
               print(json.dumps({'diagnostic_only':True,'scope':'guest_provision_only','failure':vm.public_failure(error)},sort_keys=True))
