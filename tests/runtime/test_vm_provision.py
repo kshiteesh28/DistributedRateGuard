@@ -50,18 +50,94 @@ class ProvisionTests(unittest.TestCase):
         output = io.StringIO()
         self.last_probe_commands = []
         script = vm.guest_probe_script(packages or {'docker.io': 'exact'}, diagnose=diagnose)
+        filesystem = types.SimpleNamespace(f_frsize=4096, f_blocks=3 * 1024 ** 2, f_bavail=2 * 1024 ** 2)
         with mock.patch('pathlib.Path', GuestPath), mock.patch.object(vm.subprocess, 'run', side_effect=query), \
+             mock.patch.object(vm.os, 'statvfs', return_value=filesystem), \
              contextlib.redirect_stdout(output):
             exec(compile(script, '<readonly-guest-probe>', 'exec'), {})
         return output.getvalue()
 
+    def test_owned_overlay_grows_in_order_and_never_mutates_pinned_base(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory).resolve() / 'rgvm-overlay'
+            work.mkdir(mode=0o700)
+            base, overlay = work / 'base.img', work / 'overlay.qcow2'
+            base.write_bytes(b'pinned original image')
+            base.chmod(0o400)
+            original_hash = hashlib.sha256(base.read_bytes()).hexdigest()
+            calls = []
+            def command(argv, **kwargs):
+                calls.append(argv)
+                if argv[1] == 'create':
+                    overlay.write_bytes(b'new owned overlay')
+                    return ''
+                if argv[1] == 'info':
+                    return json.dumps({'virtual-size': 12 * vm.GIB, 'format': 'qcow2', 'backing-filename': str(base)})
+                return ''
+            with mock.patch.object(vm, 'run', side_effect=command), mock.patch.object(vm.subprocess, 'Popen') as launch:
+                vm.prepare_owned_overlay({'qemu-img': '/usr/bin/qemu-img'}, work, 12 * vm.GIB)
+            self.assertEqual([argv[1] for argv in calls], ['create', 'resize', 'info'])
+            self.assertEqual(calls[1], ['/usr/bin/qemu-img', 'resize', '-q', '-f', 'qcow2', str(overlay), str(12 * vm.GIB)])
+            self.assertNotIn(str(base), calls[1])
+            self.assertEqual(hashlib.sha256(base.read_bytes()).hexdigest(), original_hash)
+            self.assertEqual(base.stat().st_mode & 0o777, 0o400)
+            self.assertEqual(overlay.stat().st_mode & 0o777, 0o600)
+            launch.assert_not_called()
+            with mock.patch.object(vm, 'run') as run:
+                with self.assertRaisesRegex(vm.Unavailable, 'new_owned_overlay_required'):
+                    vm.prepare_owned_overlay({'qemu-img': '/usr/bin/qemu-img'}, work, 12 * vm.GIB)
+                run.assert_not_called()
+
+    def test_overlay_size_mismatch_and_invalid_disk_inputs_fail_before_boot(self):
+        for value in (None, True, '12884901888', 0, 7 * vm.GIB, 16 * vm.GIB + 1):
+            with self.subTest(size=value), mock.patch.object(vm, 'run') as run:
+                with self.assertRaisesRegex(vm.Unavailable, 'bounded_guest_disk_size_required'):
+                    vm.prepare_owned_overlay({}, Path('/does-not-exist/rgvm-overlay'), value)
+                run.assert_not_called()
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory).resolve() / 'rgvm-overlay'
+            work.mkdir(mode=0o700)
+            base, overlay = work / 'base.img', work / 'overlay.qcow2'
+            base.write_bytes(b'preserved base'); base.chmod(0o400)
+            def command(argv, **kwargs):
+                if argv[1] == 'create':
+                    overlay.write_bytes(b'overlay')
+                if argv[1] == 'info':
+                    return json.dumps({'virtual-size': 3 * vm.GIB, 'format': 'qcow2', 'backing-filename': str(base)})
+                return ''
+            with mock.patch.object(vm, 'run', side_effect=command), mock.patch.object(vm.subprocess, 'Popen') as launch:
+                with self.assertRaisesRegex(vm.Unavailable, 'owned_overlay_size_mismatch'):
+                    vm.prepare_owned_overlay({'qemu-img': '/usr/bin/qemu-img'}, work, 12 * vm.GIB)
+                launch.assert_not_called()
+            self.assertEqual(base.read_bytes(), b'preserved base')
+
+    def test_rootfs_growth_and_free_reserve_are_required_and_public_bytes_bounded(self):
+        valid = dict(rootfs_capacity_bytes=12 * vm.GIB - 256 * 1024 ** 2, rootfs_available_bytes=6 * vm.GIB)
+        self.assertTrue(vm.rootfs_ready(valid, 12 * vm.GIB))
+        for change in (dict(rootfs_capacity_bytes=3 * vm.GIB), dict(rootfs_available_bytes=vm.GIB),
+                       dict(rootfs_available_bytes=True), dict(rootfs_capacity_bytes=17 * vm.GIB),
+                       dict(rootfs_available_bytes=16 * vm.GIB)):
+            with self.subTest(change=change):
+                self.assertFalse(vm.rootfs_ready(dict(valid, **change), 12 * vm.GIB))
+        error = vm.Unavailable('guest_rootfs_capacity_not_observed')
+        error.probe_summary = dict(valid, guest_disk_bytes=12 * vm.GIB, private_path='/private/SECRET')
+        self.assertEqual(vm.public_failure(error)['probes'], dict(valid, guest_disk_bytes=12 * vm.GIB))
+        error.probe_summary = dict(rootfs_capacity_bytes=17 * vm.GIB, rootfs_available_bytes=-1, guest_disk_bytes=True)
+        self.assertEqual(vm.public_failure(error)['probes'], {})
+
     def test_root_classifier_reads_only_bounded_tail_and_writes_only_fixed_categories(self):
-        raw = b'PRIVATE_SECRET_KEY' * 5000 + b"\nE: Version '1.2-1' for 'docker.io' was not found\nE: Unable to locate package PRIVATE_HOST\n"
+        raw = (b"E: Version '1.2-1' for 'docker.io' was not found\n" + b'PRIVATE_SECRET_KEY' * 5000 +
+               b"\nE: Unable to locate package PRIVATE_HOST\ninstalled PRIVATE_PACKAGE post-installation script subprocess returned error exit status 1\n")
+        reads = []
+        class LogStream(io.BytesIO):
+            def read(self, maximum=-1):
+                reads.append(maximum)
+                return super().read(maximum)
         class LogPath:
             def __init__(self, path):
                 self.path = path
             def open(self, mode):
-                return io.BytesIO(raw)
+                return LogStream(raw)
         class Writer(io.StringIO):
             def close(self):
                 pass
@@ -71,7 +147,8 @@ class ProvisionTests(unittest.TestCase):
             exec(compile(vm.BOOTSTRAP_DIAGNOSTIC, '<root-bootstrap-classifier>', 'exec'), {})
         value = json.loads(output.getvalue())
         self.assertTrue(value['log_readable'])
-        self.assertEqual(value['error_categories'], ['apt_package_unavailable', 'apt_pinned_version_unavailable'])
+        self.assertEqual(value['error_categories'], ['apt_package_unavailable', 'apt_pinned_version_unavailable', 'dpkg_postinst_failed'])
+        self.assertEqual(reads, [32768, 32768] * 3)
         self.assertNotIn('PRIVATE', output.getvalue())
         self.assertEqual(opened.call_args.args[2], 0o644)
         self.assertTrue(opened.call_args.args[1] & vm.os.O_NOFOLLOW)
@@ -111,7 +188,16 @@ class ProvisionTests(unittest.TestCase):
             'Could not connect to PRIVATE_HOST': 'apt_network_failure',
             'The following packages have unmet dependencies PRIVATE_SECRET': 'apt_dependency_conflict',
             'NO_PUBKEY PRIVATE_SECRET': 'apt_repository_authentication',
-            'Could not get lock /private/secret': 'apt_lock_contention'}
+            'Could not get lock /private/secret': 'apt_lock_contention',
+            'dpkg-deb: error: <decompress> subprocess was killed by signal (Killed)': 'dpkg_decompression_killed',
+            'dpkg-deb: error: unexpected end of file or stream in PRIVATE_ARCHIVE': 'dpkg_archive_truncated',
+            'dpkg: error: trying to overwrite PRIVATE_PATH': 'dpkg_file_conflict',
+            'installed PRIVATE_PACKAGE pre-installation script subprocess returned error exit status 1': 'dpkg_preinst_failed',
+            'PRIVATE_PACKAGE dependency problems - leaving unconfigured': 'dpkg_dependency_unconfigured',
+            'Out of memory: Killed process PRIVATE_PID': 'guest_out_of_memory',
+            'PRIVATE_PATH: Read-only file system': 'guest_rootfs_read_only',
+            'PRIVATE_PATH: Input/output error': 'guest_storage_io_error',
+            'PRIVATE_PATH: No space left on device': 'guest_disk_full'}
         for message, expected in cases.items():
             self.assertIn(expected, namespace['classify'](message))
         self.assertNotIn('apt_pinned_version_unavailable', namespace['classify']('File PRIVATE_SECRET was not found'))
@@ -138,7 +224,8 @@ class ProvisionTests(unittest.TestCase):
         self.assertIsNone(observed['daemon_id'])
         self.assertIsNone(observed['product_uuid'])
         self.assertEqual(observed['cloud_init_status'], 'error')
-        self.assertEqual(observed['cloud_init_error_count'], 2)
+        self.assertEqual(observed['cloud_init_error_count'], 1)
+        self.assertEqual(observed['cloud_init_warning_count'], 1)
         self.assertNotIn('PRIVATE_SECRET_KEY', raw)
         with mock.patch.object(vm, 'run', return_value=raw):
             observed = vm.observe_guest(dict(fixture_uuid=private_uuid, known_hosts='/private/known_hosts',
@@ -153,7 +240,8 @@ class ProvisionTests(unittest.TestCase):
         for forbidden in ('PRIVATE_SECRET_KEY', private_uuid, 'a' * 32, '/private', 'machine_id"', 'product_uuid"'):
             self.assertNotIn(forbidden, public)
         self.assertIn('"product_uuid_readable": false', public)
-        self.assertIn('"cloud_init_error_count": 2', public)
+        self.assertIn('"cloud_init_error_count": 1', public)
+        self.assertIn('"cloud_init_warning_count": 1', public)
 
     def test_remote_probe_identity_and_cloud_init_readiness_remain_independent(self):
         uuid = '11111111-1111-4111-8111-111111111111'
@@ -172,6 +260,37 @@ class ProvisionTests(unittest.TestCase):
             value = json.loads(self.remote_probe(files))
             self.assertEqual(value['cloud_init_status'], 'invalid')
             self.assertEqual(value['cloud_init_error_count'], 0)
+
+    def test_bootstrap_stage_projection_distinguishes_warnings_from_unfinished_install(self):
+        files = {'/run/cloud-init/status.json': json.dumps({'v1': {
+            'init': {'start': 1, 'finished': 2, 'recoverable_errors': {'PRIVATE': ['PRIVATE'] * 3}},
+            'modules-final': {'start': 3, 'finished': None, 'errors': []}}})}
+        observed = json.loads(self.remote_probe(files))
+        self.assertEqual(observed['cloud_init_status'], 'running')
+        self.assertEqual(observed['cloud_init_error_count'], 0)
+        self.assertEqual(observed['cloud_init_warning_count'], 3)
+        self.assertEqual(observed['error_categories'], [])
+        self.assertEqual(observed['cloud_init_stages']['init'],
+                         dict(started=True, finished=True, errors=0, warnings=3))
+        self.assertEqual(observed['cloud_init_stages']['modules-final'],
+                         dict(started=True, finished=False, errors=0, warnings=0))
+        error = vm.Unavailable('guest_bootstrap_timeout')
+        error.probe_summary = dict(observed)
+        error.probe_summary['cloud_init_stages']['PRIVATE'] = {'errors': 1}
+        error.probe_summary['cloud_init_stages']['init']['raw'] = 'PRIVATE'
+        public = json.dumps(vm.public_failure(error))
+        self.assertNotIn('PRIVATE', public)
+        self.assertIn('"warnings": 3', public)
+        files['/run/cloud-init/status.json'] = json.dumps({'v1': {
+            'modules-final': {'start': 1, 'finished': 2,
+                'recoverable_errors': {'WARNING': ['Temporary failure resolving PRIVATE_HOST']}}}})
+        observed = json.loads(self.remote_probe(files, bootstrap=True))
+        self.assertEqual(observed['cloud_init_status'], 'done')
+        self.assertEqual(observed['cloud_init_error_count'], 0)
+        self.assertEqual(observed['cloud_init_warning_count'], 1)
+        self.assertEqual(observed['warning_categories'], ['apt_dns_failure'])
+        self.assertEqual(observed['error_categories'], [])
+        self.assertTrue(observed['bootstrap_complete'])
 
     def test_public_failure_has_fixed_labels_and_bounded_probe_evidence_only(self):
         error = vm.Unavailable('guest_bootstrap_timeout')
@@ -247,7 +366,7 @@ class ProvisionTests(unittest.TestCase):
             public = vm.public_failure(caught.exception)
             self.assertEqual(public['reason'], 'cloud_image_hash_mismatch')
             self.assertEqual(public['phase'], 'image')
-            self.assertEqual(public['probes'], dict(attempts=0, responses=0, last_result='not_attempted'))
+            self.assertEqual(public['probes'], dict(attempts=0, responses=0, last_result='not_attempted', guest_disk_bytes=12 * vm.GIB))
             manifest = json.loads((workdir / 'fixture.json').read_text())
             self.assertEqual(manifest['status'], 'UNKNOWN')
             self.assertEqual(manifest['failure'], public)
@@ -292,6 +411,8 @@ class ProvisionTests(unittest.TestCase):
         for packages in ({}, {'docker.io': '1:fixture-exact~1'}):
             with self.subTest(packages=packages):
                 config = json.loads(vm.cloud_config('ssh-ed25519 C', 'PRIVATE', 'ssh-ed25519 H', packages).split('\n', 1)[1])
+                self.assertEqual(config['growpart'], {'mode': 'auto', 'devices': ['/']})
+                self.assertTrue(config['resize_rootfs'])
                 # bootcmd runs every boot; runcmd runs once per instance.
                 self.assertEqual(config['bootcmd'], [['chmod', '0444', '/sys/class/dmi/id/product_uuid']])
                 once = [['systemctl', 'enable', '--now', 'docker']] if packages else []
