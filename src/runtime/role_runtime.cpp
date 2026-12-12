@@ -46,6 +46,41 @@ namespace rateguard::runtime {
     platform::MonoNanos Now(platform::IClock& clock){
       return Take<platform::MonoNanos>(clock.Now(),"clock_failed");
     }
+    enum class TraceFailure : std::uint8_t {
+      None, OutputSetup, RecorderStopped, MissingMeasurement, Cancelled,
+      OutputFailed, OfferCapacity, OfferPublish, TraceIncomplete, OutputFinish,
+      Unexpected,
+    };
+    const char* TraceFailureName(TraceFailure code) noexcept {
+      switch(code){
+        case TraceFailure::None:return "none";
+        case TraceFailure::OutputSetup:return "output_setup";
+        case TraceFailure::RecorderStopped:return "recorder_stopped";
+        case TraceFailure::MissingMeasurement:return "admission_measurement_missing";
+        case TraceFailure::Cancelled:return "offer_cancelled";
+        case TraceFailure::OutputFailed:return "observation_output_failed";
+        case TraceFailure::OfferCapacity:return "offered_capacity";
+        case TraceFailure::OfferPublish:return "offered_publish";
+        case TraceFailure::TraceIncomplete:return "trace_incomplete";
+        case TraceFailure::OutputFinish:return "output_finish";
+        default:return "unexpected_workload_failure";
+      }
+    }
+    const char* FinalOutcomeName(adapter::AdapterOutcome outcome) noexcept {
+      switch(outcome){
+        case adapter::AdapterOutcome::Forwarded:return "FORWARDED";
+        case adapter::AdapterOutcome::Limited:return "LIMITED";
+        case adapter::AdapterOutcome::Overloaded:return "OVERLOADED";
+        case adapter::AdapterOutcome::Invalid:return "INVALID";
+        case adapter::AdapterOutcome::Unauthenticated:return "UNAUTHENTICATED";
+        case adapter::AdapterOutcome::Forbidden:return "FORBIDDEN";
+        case adapter::AdapterOutcome::DeadlineExceeded:return "DEADLINE_EXCEEDED";
+        case adapter::AdapterOutcome::Cancelled:return "CANCELLED";
+        case adapter::AdapterOutcome::BackendFailure:return "BACKEND_FAILURE";
+        case adapter::AdapterOutcome::IncompleteHistory:return "INCOMPLETE_HISTORY";
+        default:return "UNAVAILABLE";
+      }
+    }
     supervisor::ParticipantRole Role(const std::string& role){
       if(role=="authority")return supervisor::ParticipantRole::Authority;
       if(role=="replica")return supervisor::ParticipantRole::Replica;
@@ -248,6 +283,15 @@ namespace rateguard::runtime {
         0
       }
       ;
+      std::atomic<TraceFailure> trace_failure{TraceFailure::None};
+      std::atomic<const char*> trace_exception{"none"};
+      std::atomic<std::uint64_t> trace_offered{0},trace_invoked{0},trace_scheduled{0},
+          trace_delivered{0},trace_missed{0},trace_output_bytes{0};
+      std::atomic_bool trace_summary_complete{false},trace_summary_observed{false},trace_output_failed{false};
+      void TraceFailed(TraceFailure code) noexcept {
+        auto expected=TraceFailure::None;
+        (void)trace_failure.compare_exchange_strong(expected,code);
+      }
       std::thread work;
       std::vector<evaluation::TraceRow> trace;
       std::vector<adapter::PreparedAdapterAttempt> attempts;
@@ -409,11 +453,26 @@ namespace rateguard::runtime {
         prepared=true;
       }
       nlohmann::json Status(){
-        bool healthy=prepared&&!failed.load()&&clock->Healthy()&&(!wall||wall->Healthy())&&(!recorder||!recorder->stopped())&&(!witness_runtime||witness_runtime->healthy())&&(!engine||!engine->draining());
+        const bool clock_healthy=clock&&clock->Healthy();
+        const bool wall_healthy=!wall||wall->Healthy();
+        const bool recorder_stopped=recorder&&recorder->stopped();
+        const bool witness_healthy=!witness_runtime||witness_runtime->healthy();
+        const bool engine_draining=engine&&engine->draining();
+        const bool workload_failed=failed.load();
+        bool connection_attempted=false,connection_prepared=false;
+        bool healthy=prepared&&!workload_failed&&clock_healthy&&wall_healthy&&!recorder_stopped&&witness_healthy&&!engine_draining;
         if(healthy&&!sealed){
           auto deadline=std::chrono::system_clock::now()+std::chrono::seconds(2);
-          if(authority_client)healthy=std::holds_alternative<security::ClientCallGuardPassed>(authority_client->PrepareConnection(deadline));
-          if(sample)healthy=std::holds_alternative<security::ClientCallGuardPassed>(sample->PrepareConnection(deadline));
+          if(authority_client){
+            connection_attempted=true;
+            healthy=std::holds_alternative<security::ClientCallGuardPassed>(authority_client->PrepareConnection(deadline));
+            connection_prepared=healthy;
+          }
+          if(sample){
+            connection_attempted=true;
+            healthy=std::holds_alternative<security::ClientCallGuardPassed>(sample->PrepareConnection(deadline));
+            connection_prepared=healthy;
+          }
         }
         auto manifest=ReadManifest(c.manifest_file);
         return {
@@ -444,6 +503,18 @@ namespace rateguard::runtime {
           ,{
             "finished",finished.load()
           }
+          ,{"failure_code",TraceFailureName(trace_failure.load())}
+          ,{"failure_detail",trace_exception.load()}
+          ,{"health_flags",{{"clock_healthy",clock_healthy},{"wall_healthy",wall_healthy},
+              {"recorder_stopped",recorder_stopped},{"witness_healthy",witness_healthy},
+              {"engine_draining",engine_draining},{"workload_failed",workload_failed},
+              {"connection_attempted",connection_attempted},{"connection_prepared",connection_prepared}}}
+          ,{"trace_progress",{{"offered",trace_offered.load()},{"invoked",trace_invoked.load()},
+              {"completed_invocations",generated.load()},{"scheduled",trace_scheduled.load()},
+              {"delivered",trace_delivered.load()},{"missed",trace_missed.load()},
+              {"summary_observed",trace_summary_observed.load()},
+              {"summary_complete",trace_summary_complete.load()},{"output_failed",trace_output_failed.load()},
+              {"output_bytes",trace_output_bytes.load()},{"recorder_stopped",recorder&&recorder->stopped()}}}
         }
         ;
       }
@@ -501,10 +572,13 @@ namespace rateguard::runtime {
         if(trace.empty())throw std::runtime_error("trace_empty_partition");
       }
       void WorkTrace() noexcept{
+        TraceFailure phase=TraceFailure::OutputSetup;
+        trace_scheduled.store(trace.size());
         try{
           BoundedOutput output(c.observation_file,c.artifact_byte_limit);
           std::ostream observations(&output);
           auto invoke=[this](const evaluation::TraceRow& row){
+            trace_invoked.fetch_add(1);
             const auto index=trace_index.at(row.ordinal);
             const auto before=Now(*clock);
             const auto deadline=trace_start+row.arrival_ns+row.deadline_duration_ns;
@@ -516,63 +590,104 @@ namespace rateguard::runtime {
               }
             }
             ,system_deadline,cancel,*backend);
-            const auto terminal=Now(*clock);
             generated.fetch_add(1);
+            if(!result.admission_measurement){
+              TraceFailed(TraceFailure::MissingMeasurement);
+              failed.store(true);
+              cancel.store(true);
+              (void)gate->BeginDrain(drain_operation,supervisor::DrainCause::IntegrityFailure);
+              throw std::runtime_error("trace_admission_measurement");
+            }
+            const auto& measurement=*result.admission_measurement;
             std::string outcome;
-            switch(result.outcome){
-              case adapter::AdapterOutcome::Forwarded:outcome="ALLOW";
+            switch(measurement.outcome()){
+              case adapter::AdmissionTerminalOutcome::Allow:outcome="ALLOW";
               break;
-              case adapter::AdapterOutcome::Limited:outcome="LIMITED";
+              case adapter::AdmissionTerminalOutcome::Limited:outcome="LIMITED";
               break;
-              case adapter::AdapterOutcome::Invalid:outcome="INVALID";
+              case adapter::AdmissionTerminalOutcome::Invalid:outcome="INVALID";
               break;
-              case adapter::AdapterOutcome::Unauthenticated:outcome="UNAUTHENTICATED";
+              case adapter::AdmissionTerminalOutcome::Unauthenticated:outcome="UNAUTHENTICATED";
               break;
-              case adapter::AdapterOutcome::Overloaded:outcome="OVERLOADED";
+              case adapter::AdmissionTerminalOutcome::Overloaded:outcome="OVERLOADED";
               break;
-              case adapter::AdapterOutcome::DeadlineExceeded:outcome="TIMEOUT";
+              case adapter::AdmissionTerminalOutcome::DeadlineExceeded:outcome="TIMEOUT";
               break;
-              case adapter::AdapterOutcome::Cancelled:outcome="CANCELLED";
+              case adapter::AdmissionTerminalOutcome::Cancelled:outcome="CANCELLED";
               break;
               default:outcome="UNAVAILABLE";
               break;
             }
             if(recorder->stopped()){
+              TraceFailed(TraceFailure::RecorderStopped);
               failed.store(true);
               cancel.store(true);
               (void)gate->BeginDrain(drain_operation,supervisor::DrainCause::IntegrityFailure);
             }
             return evaluation::TraceResult{
-              before.value,terminal.value,outcome,std::nullopt,Hex(result.attempt_id)
+              measurement.receipt_ns(),measurement.terminal_ns(),outcome,
+              measurement.outcome()==adapter::AdmissionTerminalOutcome::Cancelled
+                  ?std::optional<std::uint64_t>{measurement.terminal_ns()}:std::nullopt,
+              Hex(result.attempt_id),true,FinalOutcomeName(result.outcome)
             }
             ;
           }
           ;
           auto offer=[this,&output](const evaluation::TraceRow& row){
             if(cancel.load()||output.failed()||recorder->stopped()){
+              TraceFailed(output.failed()?TraceFailure::OutputFailed:
+                  recorder->stopped()?TraceFailure::RecorderStopped:TraceFailure::Cancelled);
+              trace_output_failed.store(output.failed());
               failed.store(true);
               cancel.store(true);
               (void)gate->BeginDrain(drain_operation,supervisor::DrainCause::IntegrityFailure);
               throw std::runtime_error("trace_stopped");
             }
-            auto reservation=Take<events::EventRecorder::EventReservation>(offered->Reserve(),"offered_capacity");
+            auto reserved=offered->Reserve();
+            if(!std::holds_alternative<events::EventRecorder::EventReservation>(reserved))
+              TraceFailed(TraceFailure::OfferCapacity);
+            auto reservation=Take<events::EventRecorder::EventReservation>(std::move(reserved),"offered_capacity");
             const auto now=Now(*clock);
             const auto& id=attempts[trace_index.at(row.ordinal)].id();
             if(offered->Publish(std::move(reservation),{
               events::Stage::Offered,events::Outcome::None,id,now.value,row.cost_units
             }
-            )!=events::RecorderError::None)throw std::runtime_error("offered_publish");
+            )!=events::RecorderError::None){
+              TraceFailed(TraceFailure::OfferPublish);
+              throw std::runtime_error("offered_publish");
+            }
+            trace_offered.fetch_add(1);
           }
           ;
+          phase=TraceFailure::Unexpected;
           auto summary=evaluation::RunTrace(trace,64,invoke,[this]{
             return Now(*clock).value;
           }
           ,observations,trace_start,offer);
           observation_bytes=output.bytes();
-          if(!summary.complete)throw std::runtime_error("trace_incomplete");
+          trace_output_bytes.store(observation_bytes);
+          trace_output_failed.store(output.failed());
+          trace_scheduled.store(summary.scheduled);
+          trace_delivered.store(summary.delivered);
+          trace_missed.store(summary.missed);
+          trace_summary_complete.store(summary.complete);
+          trace_summary_observed.store(true);
+          if(!summary.complete){
+            TraceFailed(TraceFailure::TraceIncomplete);
+            throw std::runtime_error("trace_incomplete");
+          }
+          phase=TraceFailure::OutputFinish;
           output.Finish();
         }
+        catch(const std::exception& error){
+          TraceFailed(phase);
+          trace_exception.store(DiagnosticCode(error.what()).data());
+          failed.store(true);
+          cancel.store(true);
+          (void)gate->BeginDrain(drain_operation,supervisor::DrainCause::IntegrityFailure);
+        }
         catch(...){
+          TraceFailed(phase);
           failed.store(true);
           cancel.store(true);
           (void)gate->BeginDrain(drain_operation,supervisor::DrainCause::IntegrityFailure);

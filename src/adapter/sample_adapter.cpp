@@ -49,6 +49,20 @@ events::Outcome EventOutcome(AdapterOutcome outcome) noexcept {
     default: return events::Outcome::Unavailable;
   }
 }
+AdmissionTerminalOutcome MeasurementOutcome(AdapterOutcome outcome) noexcept {
+  switch (outcome) {
+    case AdapterOutcome::Forwarded: return AdmissionTerminalOutcome::Allow;
+    case AdapterOutcome::Limited: return AdmissionTerminalOutcome::Limited;
+    case AdapterOutcome::Overloaded: return AdmissionTerminalOutcome::Overloaded;
+    case AdapterOutcome::Invalid: return AdmissionTerminalOutcome::Invalid;
+    case AdapterOutcome::Unauthenticated: return AdmissionTerminalOutcome::Unauthenticated;
+    case AdapterOutcome::Forbidden: return AdmissionTerminalOutcome::Forbidden;
+    case AdapterOutcome::DeadlineExceeded: return AdmissionTerminalOutcome::DeadlineExceeded;
+    case AdapterOutcome::Cancelled: return AdmissionTerminalOutcome::Cancelled;
+    case AdapterOutcome::IncompleteHistory: return AdmissionTerminalOutcome::IncompleteHistory;
+    default: return AdmissionTerminalOutcome::Unavailable;
+  }
+}
 
 bool ValidDecision(const rateguard::v1::AdmissionDecision& response,
                    const security::CertificateRegistry& registry,
@@ -179,6 +193,7 @@ SampleAdapter::PrepareConnection(std::chrono::system_clock::time_point deadline)
 AdapterResult SampleAdapter::Handle(const TrustedRequestContext& context, MonoDeadline deadline,
     std::chrono::system_clock::time_point system_deadline, const std::atomic<bool>& cancelled,
     backend::IProtectedBackend& backend) noexcept {
+  const auto receipt = impl_->Now();
   events::AttemptId id{};
   {
     std::lock_guard lock(impl_->lifecycle);
@@ -193,7 +208,7 @@ AdapterResult SampleAdapter::Handle(const TrustedRequestContext& context, MonoDe
       id[i + 8] = static_cast<std::uint8_t>(counter >> ((7 - i) * 8));
     }
   }
-  return HandleAcquired(id,context,deadline,system_deadline,cancelled,backend);
+  return HandleAcquired(id,context,deadline,system_deadline,cancelled,backend,receipt);
 }
 
 std::variant<PreparedAdapterAttempt,AdapterOutcome> SampleAdapter::BeginAttempt(
@@ -218,6 +233,7 @@ std::variant<PreparedAdapterAttempt,AdapterOutcome> SampleAdapter::BeginAttempt(
 AdapterResult SampleAdapter::HandlePrepared(PreparedAdapterAttempt&& prepared,
     MonoDeadline deadline,std::chrono::system_clock::time_point system_deadline,
     const std::atomic<bool>& cancelled,backend::IProtectedBackend& backend) noexcept {
+  const auto receipt = impl_->Now();
   if(prepared.owner_!=impl_.get()) return Result(AdapterOutcome::Invalid);
   prepared.owner_=nullptr;
   {
@@ -226,32 +242,45 @@ AdapterResult SampleAdapter::HandlePrepared(PreparedAdapterAttempt&& prepared,
     if(impl_->handlers>=kMaxActiveAdapterAttempts) return Result(AdapterOutcome::Overloaded,prepared.id_);
     ++impl_->handlers;
   }
-  return HandleAcquired(prepared.id_,prepared.context_,deadline,system_deadline,cancelled,backend);
+  return HandleAcquired(prepared.id_,prepared.context_,deadline,system_deadline,cancelled,backend,receipt);
 }
 
 AdapterResult SampleAdapter::HandleAcquired(const events::AttemptId& id,
     const TrustedRequestContext& context,MonoDeadline deadline,
     std::chrono::system_clock::time_point system_deadline,const std::atomic<bool>& cancelled,
-    backend::IProtectedBackend& backend) noexcept {
+    backend::IProtectedBackend& backend,std::optional<platform::MonoNanos> receipt) noexcept {
   struct HandlerLease final {
     Impl& impl;
     ~HandlerLease() { std::lock_guard lock(impl.lifecycle); --impl.handlers; }
   } handler{*impl_};
   ForwardAttempt attempt(id, deadline);
+  std::optional<AdmissionMeasurement> measurement;
+  auto finish = [&](AdapterOutcome outcome) {
+    auto result = Result(outcome, id);
+    // Error paths before a Received reservation still retain a real sample
+    // when available; missing owner history independently invalidates the run.
+    if (!measurement && receipt) {
+      const auto now = impl_->Now();
+      if (now && now->value >= receipt->value)
+        measurement = AdmissionMeasurement(receipt->value, now->value, MeasurementOutcome(outcome));
+    }
+    result.admission_measurement = measurement;
+    return result;
+  };
   try {
     if (context.registry().get() != impl_->registry.get() ||
         context.adapter_uri() != impl_->adapter_uri ||
         !impl_->registry->policy().IsAuthorized(impl_->adapter_uri, policy::PrincipalRole::Adapter,
                                               context.tenant_id(), context.operation_id()))
-      return Result(AdapterOutcome::Forbidden, id);
+      return finish(AdapterOutcome::Forbidden);
     const auto* tenant = impl_->registry->policy().FindTenant(context.tenant_id());
     const auto* operation = tenant ? tenant->FindOperation(context.operation_id()) : nullptr;
     if (!operation || operation->cost_units != context.cost_units())
-      return Result(AdapterOutcome::Invalid, id);
+      return finish(AdapterOutcome::Invalid);
     auto received_result = impl_->producer.Reserve();
     if (std::holds_alternative<events::RecorderError>(received_result)) {
       impl_->incomplete.store(true, std::memory_order_release);
-      return Result(AdapterOutcome::IncompleteHistory, id);
+      return finish(AdapterOutcome::IncompleteHistory);
     }
     auto received = std::move(std::get<events::EventRecorder::EventReservation>(received_result));
     auto terminal = [&](AdapterOutcome outcome) {
@@ -260,9 +289,11 @@ AdapterResult SampleAdapter::HandleAcquired(const events::AttemptId& id,
       if (!now || !impl_->Publish(std::move(received), events::Stage::Received,
               EventOutcome(outcome), id, context.cost_units(), *now)) {
         impl_->incomplete.store(true, std::memory_order_release);
-        return Result(AdapterOutcome::IncompleteHistory, id);
+        return finish(AdapterOutcome::IncompleteHistory);
       }
-      return Result(outcome, id);
+      if (receipt && now->value >= receipt->value)
+        measurement = AdmissionMeasurement(receipt->value, now->value, MeasurementOutcome(outcome));
+      return finish(outcome);
     };
     auto now = impl_->Now();
     if (!now) return terminal(AdapterOutcome::Unavailable);
@@ -323,27 +354,29 @@ AdapterResult SampleAdapter::HandleAcquired(const events::AttemptId& id,
     if (!impl_->Publish(std::move(received), events::Stage::Received, events::Outcome::Allow,
                         id, context.cost_units(), *now)) {
       attempt.Fail();
-      return Result(AdapterOutcome::IncompleteHistory, id);
+      return finish(AdapterOutcome::IncompleteHistory);
     }
+    if (receipt && now->value >= receipt->value)
+      measurement = AdmissionMeasurement(receipt->value, now->value, AdmissionTerminalOutcome::Allow);
     // A forwarding slot is reserved only for a validated timely ALLOW. Denied
     // attempts have no synthetic Forwarded stage and consume no second slot.
     auto forwarded_result = impl_->producer.Reserve();
     if (std::holds_alternative<events::RecorderError>(forwarded_result)) {
       impl_->incomplete.store(true, std::memory_order_release);
       attempt.Fail();
-      return Result(AdapterOutcome::IncompleteHistory, id);
+      return finish(AdapterOutcome::IncompleteHistory);
     }
     auto forwarded = std::move(std::get<events::EventRecorder::EventReservation>(forwarded_result));
     if (std::holds_alternative<security::ClientCallGuardFailure>(
             impl_->client.ValidateBeforeForward(invocation))) {
       impl_->incomplete.store(true, std::memory_order_release);
-      return Result(AdapterOutcome::IncompleteHistory, id);
+      return finish(AdapterOutcome::IncompleteHistory);
     }
     {
       auto transition_result = impl_->gate.TryAcquireActiveTransition(impl_->registry->epoch_id());
       if (std::holds_alternative<supervisor::GateError>(transition_result)) {
         impl_->incomplete.store(true, std::memory_order_release);
-        return Result(AdapterOutcome::IncompleteHistory, id);
+        return finish(AdapterOutcome::IncompleteHistory);
       }
       auto transition = std::move(std::get<supervisor::ActiveTransitionGuard>(transition_result));
       (void)transition;
@@ -355,17 +388,18 @@ AdapterResult SampleAdapter::HandleAcquired(const events::AttemptId& id,
               cancelled.load(std::memory_order_acquire) ||
               system_deadline <= std::chrono::system_clock::now())) {
         impl_->incomplete.store(true, std::memory_order_release);
-        return Result(AdapterOutcome::IncompleteHistory, id);
+        return finish(AdapterOutcome::IncompleteHistory);
       }
     }
     if (!impl_->Publish(std::move(forwarded), events::Stage::Forwarded, events::Outcome::Allow,
                         id, context.cost_units(), *now))
-      return Result(AdapterOutcome::IncompleteHistory, id);
+      return finish(AdapterOutcome::IncompleteHistory);
     // Exactly one backend call; failure cannot refund quota or retry this attempt.
     const auto completion = backend.Forward(context, id, deadline.at);
     auto result = Result(completion.status == backend::BackendStatus::Completed
         ? AdapterOutcome::Forwarded : AdapterOutcome::BackendFailure, id);
     result.backend_invoked = true;
+    result.admission_measurement = measurement;
     if (completion.status == backend::BackendStatus::RecorderFailure) {
       impl_->incomplete.store(true, std::memory_order_release);
       result.outcome = AdapterOutcome::IncompleteHistory;
@@ -375,7 +409,7 @@ AdapterResult SampleAdapter::HandleAcquired(const events::AttemptId& id,
   } catch (...) {
     attempt.Fail();
     impl_->incomplete.store(true, std::memory_order_release);
-    return Result(AdapterOutcome::IncompleteHistory, id);
+    return finish(AdapterOutcome::IncompleteHistory);
   }
 }
 
@@ -391,3 +425,4 @@ AdapterFinalizeResult SampleAdapter::SealEvents() noexcept {
   return incomplete ? AdapterFinalizeResult::SealedIncomplete : AdapterFinalizeResult::SealedComplete;
 }
 }  // namespace rateguard::adapter
+

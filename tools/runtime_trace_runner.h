@@ -26,6 +26,10 @@ struct TraceResult {
   std::string outcome;
   std::optional<std::uint64_t> cancellation_ns;
   std::string attempt_id;
+  // Explicit source-owned semantics; legacy injected fixtures stay labelled
+  // post-Handle until they supply first-admission-boundary measurements.
+  bool first_terminal_admission{false};
+  std::string adapter_final_outcome{};
 };
 struct TraceSummary { std::uint64_t scheduled{}, delivered{}, missed{}; bool complete{}; };
 
@@ -98,6 +102,14 @@ inline TraceSummary RunTrace(const std::vector<TraceRow>& rows, std::size_t work
           result.outcome == "UNAVAILABLE" || result.outcome == "OVERLOADED" ||
           result.outcome == "ERROR" || result.outcome == "TIMEOUT" || result.outcome == "CANCELLED";
       if (!valid_outcome) { result.outcome = "ERROR"; complete = false; }
+      const bool valid_final = result.adapter_final_outcome.empty() ||
+          result.adapter_final_outcome == "FORWARDED" || result.adapter_final_outcome == "LIMITED" ||
+          result.adapter_final_outcome == "UNAVAILABLE" || result.adapter_final_outcome == "OVERLOADED" ||
+          result.adapter_final_outcome == "INVALID" || result.adapter_final_outcome == "UNAUTHENTICATED" ||
+          result.adapter_final_outcome == "FORBIDDEN" || result.adapter_final_outcome == "DEADLINE_EXCEEDED" ||
+          result.adapter_final_outcome == "CANCELLED" || result.adapter_final_outcome == "BACKEND_FAILURE" ||
+          result.adapter_final_outcome == "INCOMPLETE_HISTORY";
+      if (!valid_final) { result.adapter_final_outcome = "UNAVAILABLE"; complete = false; }
       bool valid_id = result.attempt_id.size() == 32;
       bool nonzero = false;
       for (const char ch : result.attempt_id) {
@@ -110,6 +122,10 @@ inline TraceSummary RunTrace(const std::vector<TraceRow>& rows, std::size_t work
           << result.adapter_receipt_ns << ",\"terminal_ns\":" << result.terminal_ns
           << ",\"delivery_delay_ns\":" << (now - start_ns > row.arrival_ns ? now - start_ns - row.arrival_ns : 0)
           << ",\"outcome\":\"" << result.outcome << "\",\"attempt_id\":\"" << result.attempt_id << "\"";
+      observations << ",\"measurement\":\"" << (result.first_terminal_admission
+          ? "first_terminal_admission_v1" : "post_handle_v1") << "\"";
+      if (!result.adapter_final_outcome.empty())
+        observations << ",\"adapter_final_outcome\":\"" << result.adapter_final_outcome << "\"";
       if (result.cancellation_ns) observations << ",\"cancellation_ns\":" << *result.cancellation_ns;
       observations << "}\n";
       if (!observations) complete = false;
@@ -147,3 +163,4 @@ inline TraceSummary RunTrace(const std::vector<TraceRow>& rows, std::size_t work
   return {static_cast<std::uint64_t>(rows.size()), delivered.load(), missed.load(), complete.load() && bool(observations)};
 }
 }  // namespace rateguard::evaluation
+

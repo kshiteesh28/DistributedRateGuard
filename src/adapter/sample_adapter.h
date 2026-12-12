@@ -53,12 +53,33 @@ enum class AdapterOutcome : std::uint8_t {
   Forwarded, Limited, Unavailable, Overloaded, Invalid, Unauthenticated,
   Forbidden, DeadlineExceeded, Cancelled, BackendFailure, IncompleteHistory,
 };
+enum class AdmissionTerminalOutcome : std::uint8_t {
+  Allow, Limited, Unavailable, Overloaded, Invalid, Unauthenticated,
+  Forbidden, DeadlineExceeded, Cancelled, IncompleteHistory,
+};
+// An immutable observation of this adapter's admission boundary. A later
+// backend or forwarding failure cannot rewrite the first admission outcome.
+// Absent evidence is never replaced with an end-to-end handler duration.
+class AdmissionMeasurement final {
+ public:
+  std::uint64_t receipt_ns() const noexcept { return receipt_ns_; }
+  std::uint64_t terminal_ns() const noexcept { return terminal_ns_; }
+  AdmissionTerminalOutcome outcome() const noexcept { return outcome_; }
+ private:
+  friend class SampleAdapter;
+  AdmissionMeasurement(std::uint64_t receipt, std::uint64_t terminal,
+      AdmissionTerminalOutcome outcome) noexcept
+      : receipt_ns_(receipt), terminal_ns_(terminal), outcome_(outcome) {}
+  std::uint64_t receipt_ns_, terminal_ns_;
+  AdmissionTerminalOutcome outcome_;
+};
 struct AdapterResult final {
   AdapterOutcome outcome{AdapterOutcome::Unavailable};
   std::uint16_t http_status{503};
   events::AttemptId attempt_id{};
   std::optional<std::uint64_t> retry_delay_ns;
   bool backend_invoked{false};
+  std::optional<AdmissionMeasurement> admission_measurement;
 };
 enum class AdapterFinalizeResult : std::uint8_t {
   SealedComplete, ActiveEpoch, Busy, RecorderFailure, AlreadyFinalized,
@@ -101,8 +122,9 @@ class SampleAdapter final {
   explicit SampleAdapter(std::unique_ptr<Impl> impl) noexcept;
   AdapterResult HandleAcquired(const events::AttemptId&,const TrustedRequestContext&,
       MonoDeadline,std::chrono::system_clock::time_point,const std::atomic<bool>&,
-      backend::IProtectedBackend&) noexcept;
+      backend::IProtectedBackend&,std::optional<platform::MonoNanos>) noexcept;
   std::unique_ptr<Impl> impl_;
 };
 
 }  // namespace rateguard::adapter
+

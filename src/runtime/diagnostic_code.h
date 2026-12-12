@@ -4,6 +4,9 @@ namespace rateguard::runtime {
 // Finite source-owned labels only; arbitrary exception text is never emitted.
 inline std::string_view DiagnosticCode(std::string_view text) noexcept {
   constexpr std::string_view allowed[] = {
+    "none", "output_setup", "recorder_stopped", "admission_measurement_missing",
+    "offer_cancelled", "observation_output_failed", "output_finish",
+    "unexpected_workload_failure", "trace_admission_measurement",
     "control_process_not_live",
     "control_peer_credentials",
     "control_peer_uid",

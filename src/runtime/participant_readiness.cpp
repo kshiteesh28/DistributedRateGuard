@@ -136,7 +136,40 @@ namespace rateguard::runtime {
         }
         )!=Hex(c.epoch_id)||result.value("policy_digest",std::string{
         }
-        )!=Hex(c.policy_digest))return false;
+        )!=Hex(c.policy_digest)){
+          nlohmann::json diagnostic{{"readiness_stage","Ready"},{"role",static_cast<unsigned>(p.role)},
+                                    {"healthy",result.value("healthy",false)},
+                                    {"finished",result.value("finished",false)}};
+          for(const auto* key:{"generated","scheduled","delivered","missed"}){
+            const auto found=result.find(key);
+            if(found!=result.end()&&found->is_number_unsigned())diagnostic[key]=*found;
+          }
+          for(const auto* key:{"failure_code","failure_detail"}){
+            const auto found=result.find(key);
+            if(found!=result.end()&&found->is_string())
+              diagnostic[key]=DiagnosticCode(found->get<std::string>()).data();
+          }
+          const auto progress=result.find("trace_progress");
+          if(progress!=result.end()&&progress->is_object()){
+            for(const auto* key:{"offered","invoked","completed_invocations","scheduled","delivered","missed","output_bytes"}){
+              const auto found=progress->find(key);
+              if(found!=progress->end()&&found->is_number_unsigned())diagnostic["trace_progress"][key]=*found;
+            }
+            for(const auto* key:{"summary_observed","summary_complete","output_failed","recorder_stopped"}){
+              const auto found=progress->find(key);
+              if(found!=progress->end()&&found->is_boolean())diagnostic["trace_progress"][key]=*found;
+            }
+          }
+          const auto health=result.find("health_flags");
+          if(health!=result.end()&&health->is_object()){
+            for(const auto* key:{"clock_healthy","wall_healthy","recorder_stopped","witness_healthy","engine_draining","workload_failed","connection_attempted","connection_prepared"}){
+              const auto found=health->find(key);
+              if(found!=health->end()&&found->is_boolean())diagnostic["health_flags"][key]=*found;
+            }
+          }
+          std::cerr<<diagnostic.dump()<<'\n';
+          return false;
+        }
       }
       return true;
     }
