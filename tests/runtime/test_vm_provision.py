@@ -173,6 +173,23 @@ class ProvisionTests(unittest.TestCase):
             self.assertEqual(value['cloud_init_status'], 'invalid')
             self.assertEqual(value['cloud_init_error_count'], 0)
 
+    def test_bootstrap_stage_projection_distinguishes_warnings_from_unfinished_install(self):
+        files = {'/run/cloud-init/status.json': json.dumps({'v1': {
+            'init': {'start': 1, 'finished': 2, 'recoverable_errors': {'PRIVATE': ['PRIVATE'] * 3}},
+            'modules-final': {'start': 3, 'finished': None, 'errors': []}}})}
+        observed = json.loads(self.remote_probe(files))
+        self.assertEqual(observed['cloud_init_stages']['init'],
+                         dict(started=True, finished=True, errors=0, warnings=3))
+        self.assertEqual(observed['cloud_init_stages']['modules-final'],
+                         dict(started=True, finished=False, errors=0, warnings=0))
+        error = vm.Unavailable('guest_bootstrap_timeout')
+        error.probe_summary = dict(observed)
+        error.probe_summary['cloud_init_stages']['PRIVATE'] = {'errors': 1}
+        error.probe_summary['cloud_init_stages']['init']['raw'] = 'PRIVATE'
+        public = json.dumps(vm.public_failure(error))
+        self.assertNotIn('PRIVATE', public)
+        self.assertIn('"warnings": 3', public)
+
     def test_public_failure_has_fixed_labels_and_bounded_probe_evidence_only(self):
         error = vm.Unavailable('guest_bootstrap_timeout')
         error.phase = 'guest_bootstrap'

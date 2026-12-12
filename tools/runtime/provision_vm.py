@@ -59,6 +59,7 @@ PROBE_RESULTS = PUBLIC_REASONS | frozenset({'not_attempted', 'bootstrap_complete
     'bootstrap_incomplete', 'probe_invalid_response', 'probe_os_error', 'probe_failed'})
 DOCKER_STATES = frozenset({'not_requested', 'missing', 'not_ready', 'ready', 'timeout', 'unavailable', 'output_cap'})
 CLOUD_INIT_STATES = frozenset({'unreadable', 'invalid', 'not_started', 'running', 'done', 'error'})
+CLOUD_INIT_STAGES = ('init-local', 'init', 'modules-config', 'modules-final')
 ERROR_CATEGORIES = frozenset({'apt_pinned_version_unavailable', 'apt_package_unavailable', 'apt_downgrade_refused',
     'apt_dependency_conflict', 'apt_dns_failure', 'apt_network_failure', 'apt_fetch_failed',
     'apt_http_not_found', 'apt_repository_authentication', 'apt_source_configuration',
@@ -145,6 +146,18 @@ def public_failure(error):
         value = probes.get('cloud_init_error_count')
         if type(value) is int and 0 <= value <= 10000:
             summary['cloud_init_error_count'] = value
+        stages = probes.get('cloud_init_stages')
+        if type(stages) is dict:
+            bounded = {}
+            for name in CLOUD_INIT_STAGES:
+                record = stages.get(name)
+                if type(record) is not dict:
+                    continue
+                fields = {key: record[key] for key in ('started', 'finished') if type(record.get(key)) is bool}
+                fields.update({key: record[key] for key in ('errors', 'warnings')
+                               if type(record.get(key)) is int and 0 <= record[key] <= 10000})
+                bounded[name] = fields
+            summary['cloud_init_stages'] = bounded
         values = probes.get('error_categories')
         if type(values) is list:
             summary['error_categories'] = sorted({value for value in values if type(value) is str and value in ERROR_CATEGORIES})
@@ -380,7 +393,7 @@ machine=read('/etc/machine-id',128)
 product=read('/sys/class/dmi/id/product_uuid',128)
 try: bootstrap=p('/var/lib/rateguard-vm-bootstrap-complete').exists()
 except OSError: bootstrap=False
-cloud_status='unreadable'; error_count=0; error_categories=set(); log_readable=False
+cloud_status='unreadable'; error_count=0; error_categories=set(); log_readable=False; stage_states={}
 raw=read('/run/cloud-init/status.json',65536)
 if raw is not None:
  try:
@@ -388,15 +401,16 @@ if raw is not None:
   assert type(status) is dict
   stages=[status.get(name,{}) for name in ('init-local','init','modules-config','modules-final')]
   assert all(type(stage) is dict for stage in stages)
-  for stage in stages:
+  for name,stage in zip(('init-local','init','modules-config','modules-final'),stages):
    errors=stage.get('errors',[]); recoverable=stage.get('recoverable_errors',{})
    assert type(errors) is list and type(recoverable) is dict
    assert all(type(values) is list for values in recoverable.values())
+   stage_states[name]={'started':bool(stage.get('start')),'finished':bool(stage.get('finished')),'errors':min(10000,len(errors)),'warnings':min(10000,sum(len(values) for values in recoverable.values()))}
    error_count=min(10000,error_count+len(errors)+sum(len(values) for values in recoverable.values()))
    for message in errors+[message for values in recoverable.values() for message in values]:
     if type(message) is str: error_categories.update(classify(message))
   cloud_status='error' if error_count else 'done' if stages[-1].get('finished') else 'running' if any(stage.get('start') for stage in stages) else 'not_started'
- except (ValueError,KeyError,TypeError,AssertionError,RecursionError): cloud_status='invalid'; error_count=0
+ except (ValueError,KeyError,TypeError,AssertionError,RecursionError): cloud_status='invalid'; error_count=0; stage_states={}
 raw=read('/var/lib/rateguard-vm-bootstrap-diagnostic.json',4096)
 if raw is not None:
  try:
@@ -414,7 +428,7 @@ if DIAGNOSE and bootstrap:
    parts=line.split('|')
    if len(parts)>1 and parts[0].strip() in available: available[parts[0].strip()].add(parts[1].strip())
   for name,version in packages.items(): package_states[name]['exact_pin_available']=version in available[name]
-print(json.dumps(dict(machine_id=machine,product_uuid=product.lower() if product is not None else None,kernel=platform.release(),packages=actual,daemon_id=daemon,docker_state=docker_state,bootstrap_complete=bootstrap,cloud_init_status=cloud_status,cloud_init_error_count=error_count,error_categories=sorted(error_categories),bootstrap_log_readable=log_readable,package_states=package_states)))
+print(json.dumps(dict(machine_id=machine,product_uuid=product.lower() if product is not None else None,kernel=platform.release(),packages=actual,daemon_id=daemon,docker_state=docker_state,bootstrap_complete=bootstrap,cloud_init_status=cloud_status,cloud_init_error_count=error_count,cloud_init_stages=stage_states,error_categories=sorted(error_categories),bootstrap_log_readable=log_readable,package_states=package_states)))
 """.replace('PACKAGES', repr(dict(sorted(packages.items())))).replace('CLASSIFIER', ERROR_CLASSIFIER).replace('ALLOWED_CATEGORIES', repr(sorted(ERROR_CATEGORIES))).replace('DIAGNOSE', repr(diagnose))
 
 
@@ -606,7 +620,7 @@ def provision(workdir, image=None, download=False, packages=None, timeout=300):
                                   else 'guest_identity_mismatch' if not identity_ready
                                   else 'bootstrap_complete' if observed['bootstrap_complete'] else 'bootstrap_incomplete'))
                 for key in ('machine_id_readable', 'product_uuid_readable', 'machine_id_valid',
-                            'product_uuid_matches', 'docker_state', 'cloud_init_status', 'cloud_init_error_count',
+                            'product_uuid_matches', 'docker_state', 'cloud_init_status', 'cloud_init_error_count', 'cloud_init_stages',
                             'error_categories', 'bootstrap_log_readable', 'package_states'):
                     probes[key] = observed.get(key)
                 if observed['bootstrap_complete'] and identity_ready:
