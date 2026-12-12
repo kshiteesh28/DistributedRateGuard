@@ -1,0 +1,159 @@
+{
+  "schema_version": 1,
+  "scope": "sdk_package_input_observation_only",
+  "qualified": false,
+  "workflow_run": 48926921193,
+  "job_id": 150479555670,
+  "workflow_head_commit": "81f92ddaa28b0f2fdf6d760410b4a49aff1e3cff",
+  "stock_image_id": "sha256:c847a562cd51fccc7a4a756c7afe6fba01e5249a7c8d611e7501137f4bcbb7bd",
+  "stock_repo_digest": "sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391",
+  "selected": {
+    "git": "1:2.43.0-1ubuntu7.5",
+    "openssl": "3.0.13-0ubuntu3.18",
+    "libssl-dev": "3.0.13-0ubuntu3.18",
+    "libssl3t64": "3.0.13-0ubuntu3.18"
+  },
+  "available_versions": {
+    "git": [
+      {
+        "version": "1:2.43.0-1ubuntu7.5",
+        "origin": "http://archive.ubuntu.com/ubuntu noble-updates/main amd64 Packages"
+      },
+      {
+        "version": "1:2.43.0-1ubuntu7.5",
+        "origin": "http://security.ubuntu.com/ubuntu noble-security/main amd64 Packages"
+      },
+      {
+        "version": "1:2.43.0-1ubuntu7",
+        "origin": "http://archive.ubuntu.com/ubuntu noble/main amd64 Packages"
+      }
+    ],
+    "openssl": [
+      {
+        "version": "3.0.13-0ubuntu3.18",
+        "origin": "http://archive.ubuntu.com/ubuntu noble-updates/main amd64 Packages"
+      },
+      {
+        "version": "3.0.13-0ubuntu3.18",
+        "origin": "http://security.ubuntu.com/ubuntu noble-security/main amd64 Packages"
+      },
+      {
+        "version": "3.0.13-0ubuntu3",
+        "origin": "http://archive.ubuntu.com/ubuntu noble/main amd64 Packages"
+      }
+    ],
+    "libssl-dev": [
+      {
+        "version": "3.0.13-0ubuntu3.18",
+        "origin": "http://archive.ubuntu.com/ubuntu noble-updates/main amd64 Packages"
+      },
+      {
+        "version": "3.0.13-0ubuntu3.18",
+        "origin": "http://security.ubuntu.com/ubuntu noble-security/main amd64 Packages"
+      },
+      {
+        "version": "3.0.13-0ubuntu3",
+        "origin": "http://archive.ubuntu.com/ubuntu noble/main amd64 Packages"
+      }
+    ],
+    "libssl3t64": [
+      {
+        "version": "3.0.13-0ubuntu3.18",
+        "origin": "http://archive.ubuntu.com/ubuntu noble-updates/main amd64 Packages"
+      },
+      {
+        "version": "3.0.13-0ubuntu3.18",
+        "origin": "http://security.ubuntu.com/ubuntu noble-security/main amd64 Packages"
+      },
+      {
+        "version": "3.0.13-0ubuntu3",
+        "origin": "http://archive.ubuntu.com/ubuntu noble/main amd64 Packages"
+      }
+    ],
+    "libgrpc++-dev": [
+      {
+        "version": "1.51.1-4.1build5",
+        "origin": "http://archive.ubuntu.com/ubuntu noble/universe amd64 Packages"
+      }
+    ],
+    "libgrpc-dev": [
+      {
+        "version": "1.51.1-4.1build5",
+        "origin": "http://archive.ubuntu.com/ubuntu noble/universe amd64 Packages"
+      }
+    ],
+    "libprotobuf-dev": [
+      {
+        "version": "3.21.12-8.2ubuntu0.4",
+        "origin": "http://archive.ubuntu.com/ubuntu noble-updates/main amd64 Packages"
+      },
+      {
+        "version": "3.21.12-8.2ubuntu0.4",
+        "origin": "http://security.ubuntu.com/ubuntu noble-security/main amd64 Packages"
+      },
+      {
+        "version": "3.21.12-8.2build1",
+        "origin": "http://archive.ubuntu.com/ubuntu noble/main amd64 Packages"
+      }
+    ],
+    "protobuf-compiler": [
+      {
+        "version": "3.21.12-8.2ubuntu0.4",
+        "origin": "http://archive.ubuntu.com/ubuntu noble-updates/universe amd64 Packages"
+      },
+      {
+        "version": "3.21.12-8.2ubuntu0.4",
+        "origin": "http://security.ubuntu.com/ubuntu noble-security/universe amd64 Packages"
+      },
+      {
+        "version": "3.21.12-8.2build1",
+        "origin": "http://archive.ubuntu.com/ubuntu noble/universe amd64 Packages"
+      }
+    ],
+    "protobuf-compiler-grpc": [
+      {
+        "version": "1.51.1-4.1build5",
+        "origin": "http://archive.ubuntu.com/ubuntu noble/universe amd64 Packages"
+      }
+    ],
+    "zlib1g-dev": [
+      {
+        "version": "1:1.3.dfsg-3.1ubuntu2.3",
+        "origin": "http://archive.ubuntu.com/ubuntu noble-updates/main amd64 Packages"
+      },
+      {
+        "version": "1:1.3.dfsg-3.1ubuntu2.3",
+        "origin": "http://security.ubuntu.com/ubuntu noble-security/main amd64 Packages"
+      },
+      {
+        "version": "1:1.3.dfsg-3.1ubuntu2",
+        "origin": "http://archive.ubuntu.com/ubuntu noble/main amd64 Packages"
+      }
+    ],
+    "nlohmann-json3-dev": [
+      {
+        "version": "3.11.3-1",
+        "origin": "http://archive.ubuntu.com/ubuntu noble/universe amd64 Packages"
+      }
+    ],
+    "docker.io": [
+      {
+        "version": "29.1.3-0ubuntu3~24.04.2",
+        "origin": "http://archive.ubuntu.com/ubuntu noble-updates/universe amd64 Packages"
+      },
+      {
+        "version": "29.1.3-0ubuntu3~24.04.2",
+        "origin": "http://security.ubuntu.com/ubuntu noble-security/universe amd64 Packages"
+      },
+      {
+        "version": "24.0.7-0ubuntu4",
+        "origin": "http://archive.ubuntu.com/ubuntu noble/universe amd64 Packages"
+      }
+    ]
+  },
+  "limitations": [
+    "Archive metadata establishes availability, not successful guest installation or SDK qualification.",
+    "The prior SDK qualification is retained as historical evidence only.",
+    "Full existing build, sanitizer, native, reproducibility and release gates remain required."
+  ]
+}
