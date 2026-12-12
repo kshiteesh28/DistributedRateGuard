@@ -1,0 +1,16 @@
+name: credit-model-preparation
+on:
+  push:
+    branches: [preparation/credit-assurance-model]
+    paths: [model/**, tests/model/**, .github/workflows/credit-model-preparation.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  bounded-model-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Check preparatory model and seeded faults (not release acceptance)
+        run: python3 -m unittest discover -s tests/model -p 'test_*.py' -v
