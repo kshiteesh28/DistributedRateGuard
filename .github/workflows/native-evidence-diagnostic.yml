@@ -90,6 +90,7 @@ jobs:
           print(json.dumps(result,sort_keys=True))
           PYINPUTS
   provision-only-diagnostic:
+    if: ${{ !contains(github.event.head_commit.message, '[metadata-only]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -126,3 +127,18 @@ jobs:
               except Exception as error:
                   print(json.dumps({'diagnostic_only':True,'cleanup_completed':False,'error_class':type(error).__name__}))
           PYPROVISION
+  stock-ubuntu-sdk-inputs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Observe current stock Ubuntu package candidates
+        run: |
+          docker pull ubuntu:24.04
+          rg_apt_image=$(docker image inspect ubuntu:24.04 --format '{{.Id}}')
+          test "${#rg_apt_image}" -eq 71
+          docker image inspect "$rg_apt_image" --format '{{json .Id}}'
+          docker run --rm --name "rateguard-apt-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" --label io.rateguard.diagnostic=apt-metadata --memory 1g --cpus 1 --pids-limit 128 --security-opt no-new-privileges "$rg_apt_image" /bin/bash -ec '
+          apt-get update -qq
+          apt-cache policy git openssl libssl-dev libssl3t64
+          apt-cache madison git openssl libssl-dev libssl3t64 libgrpc++-dev libgrpc-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc zlib1g-dev nlohmann-json3-dev docker.io
+          '
