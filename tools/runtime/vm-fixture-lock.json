@@ -10,13 +10,13 @@
     "libprotobuf-dev": "3.21.12-8.2ubuntu0.4",
     "protobuf-compiler": "3.21.12-8.2ubuntu0.4",
     "protobuf-compiler-grpc": "1.51.1-4.1build5",
-    "libssl-dev": "3.0.13-0ubuntu3.16",
+    "libssl-dev": "3.0.13-0ubuntu3.18",
     "zlib1g-dev": "1:1.3.dfsg-3.1ubuntu2.3",
     "nlohmann-json3-dev": "3.11.3-1",
     "docker.io": "29.1.3-0ubuntu3~24.04.2",
-    "git": "1:2.43.0-1ubuntu7.4",
-    "openssl": "3.0.13-0ubuntu3.16",
-    "libssl3t64": "3.0.13-0ubuntu3.16"
+    "git": "1:2.43.0-1ubuntu7.5",
+    "openssl": "3.0.13-0ubuntu3.18",
+    "libssl3t64": "3.0.13-0ubuntu3.18"
   },
   "guest_package_policy": "Supply an explicit package-name to exact Debian-version JSON mapping. No versions are inferred and no floating image or package fallback is permitted. Docker requires an explicitly pinned docker.io or docker-ce package.",
   "host_tools": [
@@ -37,9 +37,9 @@
     "scope": "Ubuntu24.04 APT candidates and existing SDK lock; guest installation not yet verified"
   },
   "guest_cli_package_observation": {
-    "run_id": 48786432994,
-    "job_id": 149987896323,
-    "evidence": "docs/evidence/vm-package-inputs-48786432994.json",
-    "scope": "APT pocket/dependency metadata only; guest installation unverified"
+    "run_id": 48926921193,
+    "job_id": 150479555670,
+    "evidence": "docs/evidence/sdk-package-refresh-48926921193.json",
+    "scope": "Fresh stock Ubuntu archive metadata; installed guest and SDK qualification pending"
   }
 }
