@@ -57,7 +57,11 @@ jobs:
               value=subprocess.run(["apt-cache","madison",package],capture_output=True,text=True,timeout=20)
               if len(value.stdout)>32768: raise SystemExit("package metadata cap")
               result["madison"][package]={"return_code":value.returncode,"output":value.stdout}
-          for package in ("openssl", "libssl-dev=3.0.13-0ubuntu3.16", "libssl3t64=3.0.13-0ubuntu3.16"):
+          sdk=json.loads(pathlib.Path("build-lock.json").read_text())
+          guest=json.loads(pathlib.Path("tools/runtime/vm-fixture-lock.json").read_text())
+          package_specs=("openssl", "libssl-dev="+sdk["dependencies"]["package_versions"]["libssl-dev"],
+                         "libssl3t64="+guest["guest_packages"]["libssl3t64"])
+          for package in package_specs:
               value=subprocess.run(["apt-cache","show",package],capture_output=True,text=True,timeout=20)
               if len(value.stdout)>65536: raise SystemExit("package metadata cap")
               result["show"][package]={"return_code":value.returncode,"output":value.stdout}
@@ -163,17 +167,6 @@ jobs:
           do
             python3 tools/runtime/faults.py --build-dir "$(realpath build)" --output-dir "$GITHUB_WORKSPACE/build/fault-$rg_target" --image-manifest "$GITHUB_WORKSPACE/build/runtime-image.json" --source-revision "$GITHUB_SHA" --target "$rg_target" --replicas 3
           done
-
-      - name: Qualify controlled disposable-VM reboot recovery
-        if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
-        run: |
-          python3 - <<'PYVMHOST'
-          import json, subprocess
-          lock = json.load(open("tools/runtime/vm-fixture-lock.json"))
-          packages = [name + "=" + version for name, version in lock["host_packages"].items()]
-          subprocess.run(["sudo", "apt-get", "install", "--yes", *packages], check=True)
-          PYVMHOST
-          python3 tools/runtime/vm_ci.py --source-root "$GITHUB_WORKSPACE" --build-dir "$GITHUB_WORKSPACE/build" --image-manifest "$GITHUB_WORKSPACE/build/runtime-image.json" --work-dir "/tmp/rgvm-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" --output-dir "$GITHUB_WORKSPACE/build/controlled-vm-ci" --download --deadline-seconds 1200 --boot-timeout 300
 
       - name: Check one million actual strict commits independently
         if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
@@ -364,6 +357,17 @@ jobs:
       - name: Verify exact observed toolchain against the frozen lock
         if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
         run: python3 tools/verify_build_manifest.py --lock build-lock.json --manifest build/build-manifest.json
+
+      - name: Qualify controlled disposable-VM reboot recovery
+        if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+        run: |
+          python3 - <<'PYVMHOST'
+          import json, subprocess
+          lock = json.load(open("tools/runtime/vm-fixture-lock.json"))
+          packages = [name + "=" + version for name, version in lock["host_packages"].items()]
+          subprocess.run(["sudo", "apt-get", "install", "--yes", *packages], check=True)
+          PYVMHOST
+          python3 tools/runtime/vm_ci.py --source-root "$GITHUB_WORKSPACE" --build-dir "$GITHUB_WORKSPACE/build" --image-manifest "$GITHUB_WORKSPACE/build/runtime-image.json" --work-dir "/tmp/rgvm-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" --output-dir "$GITHUB_WORKSPACE/build/controlled-vm-ci" --download --deadline-seconds 1200 --boot-timeout 300
 
       - name: Record draft feedback scope
         if: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
