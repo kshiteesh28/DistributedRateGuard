@@ -37,6 +37,61 @@ class Unavailable(ValueError):
     pass
 
 
+# Public diagnostics use fixed vocabulary, never exception text from tools/SSH.
+PHASES = frozenset({'preflight', 'image', 'overlay', 'keys', 'seed', 'qemu_launch',
+                    'qmp_ready', 'guest_bootstrap', 'guest_validate', 'complete'})
+PUBLIC_REASONS = frozenset({
+    'manifest_size_cap', 'unsupported_fixture_lock', 'fixed_image_url_required',
+    'fixed_image_hash_required', 'cloud_image_copy_timeout', 'cloud_image_size_cap',
+    'cloud_image_hash_mismatch', 'package_lock_cap', 'exact_guest_package_mapping_required',
+    'package_name', 'exact_package_version_required', 'explicit_docker_package_required',
+    'ed25519_keys_required', 'unprivileged_loopback_port_required', 'qmp_path_cap',
+    'guest_qemu_uuid_mismatch', 'guest_machine_id_invalid', 'linux_owned_qemu_host_required',
+    'supply_image_or_explicit_download', 'bounded_boot_timeout_required',
+    'new_safe_rgvm_workdir_required', 'new_workdir_required', 'image_redirect_forbidden',
+    'owned_qemu_exited', 'qmp_not_ready', 'guest_bootstrap_timeout',
+    'bootstrap_dependencies_unspecified', 'guest_package_or_docker_pin_not_observed',
+    'disposable_guest_only_no_reboot_acceptance_claim',
+}) | frozenset(prefix + ':' + tool for prefix in ('tool_timeout', 'tool_output_cap', 'tool_failed')
+              for tool in ('qemu-system-x86_64', 'qemu-img', 'ssh-keygen', 'cloud-localds', 'ssh'))
+PROBE_RESULTS = PUBLIC_REASONS | frozenset({'not_attempted', 'bootstrap_complete',
+    'bootstrap_incomplete', 'probe_invalid_response', 'probe_os_error', 'probe_failed'})
+
+
+def public_reason(error):
+    reason = str(error) if type(error) is Unavailable else ''
+    if reason in PUBLIC_REASONS:
+        return reason
+    if reason.startswith('missing_host_tools:'):
+        return 'missing_host_tools'
+    return 'provision_io_error' if isinstance(error, OSError) else 'provision_failed'
+
+
+def public_failure(error):
+    """Bounded failure evidence safe to publish outside the private workdir."""
+    result = dict(status='UNKNOWN', reason=public_reason(error))
+    phase = getattr(error, 'phase', 'preflight')
+    result['phase'] = phase if type(phase) is str and phase in PHASES else 'preflight'
+    probes = getattr(error, 'probe_summary', None)
+    if type(probes) is dict:
+        summary = {}
+        for key in ('attempts', 'responses'):
+            value = probes.get(key)
+            if type(value) is int and 0 <= value <= 901:
+                summary[key] = value
+        value = probes.get('last_result')
+        if type(value) is str and value in PROBE_RESULTS:
+            summary['last_result'] = value
+        for key in ('bootstrap_complete', 'package_pins_match', 'docker_ready'):
+            if type(probes.get(key)) is bool:
+                summary[key] = probes[key]
+        value = probes.get('last_exit_code')
+        if type(value) is int and -128 <= value <= 255:
+            summary['last_exit_code'] = value
+        result['probes'] = summary
+    return result
+
+
 def need(value, reason):
     if not value:
         raise Unavailable(reason)
@@ -82,7 +137,10 @@ def run(argv, timeout=30, limit=CAP):
                         output.extend(data)
                         need(len(output) <= limit, 'tool_output_cap:' + Path(argv[0]).name)
         process.wait(timeout=max(0.01, until - time.monotonic()))
-        need(process.returncode == 0, 'tool_failed:' + Path(argv[0]).name)
+        if process.returncode != 0:
+            error = Unavailable('tool_failed:' + Path(argv[0]).name)
+            error.tool_returncode = process.returncode
+            raise error
         return output.decode('utf-8', errors='strict')
     except subprocess.TimeoutExpired:
         if process.poll() is None:
@@ -155,8 +213,9 @@ def cloud_config(client_public, host_private, host_public, packages):
         'ssh_keys': {'ed25519_private': host_private, 'ed25519_public': host_public},
         'ssh_genkeytypes': [], 'package_update': docker, 'package_upgrade': False,
         'packages': [[name, version] for name, version in sorted(packages.items())],
-        # Guest-only visibility, used to bind guest identity to QMP UUID.
-        'runcmd': [['chmod', '0444', '/sys/class/dmi/id/product_uuid']],
+        # Guest sysfs permissions reset on boot; keep nonroot QMP UUID binding readable.
+        'bootcmd': [['chmod', '0444', '/sys/class/dmi/id/product_uuid']],
+        'runcmd': [],
     }
     if docker:
         config['groups'] = ['docker']
@@ -307,6 +366,8 @@ def provision(workdir, image=None, download=False, packages=None, timeout=300):
                     image_url=lock['image_url'], guest_package_input=packages,
                     qemu_version=qemu_version)
     child = None
+    phase = 'image'
+    probes = dict(attempts=0, responses=0, last_result='not_attempted')
     try:
         if image is not None:
             with open(image, 'rb') as source:
@@ -320,13 +381,16 @@ def provision(workdir, image=None, download=False, packages=None, timeout=300):
             with opener.open(request, timeout=30) as source:
                 need(source.geturl() == lock['image_url'], 'image_redirect_forbidden')
                 manifest['image_bytes'] = copy_image(source, workdir / 'base.img', lock)
+        phase = 'overlay'
         run([tools['qemu-img'], 'create', '-q', '-f', 'qcow2', '-F', 'qcow2', '-b',
              str(workdir / 'base.img'), str(workdir / 'overlay.qcow2')])
         os.chmod(workdir / 'overlay.qcow2', 0o600)
+        phase = 'keys'
         for prefix in ('client-key', 'host-key'):
             run([tools['ssh-keygen'], '-q', '-t', 'ed25519', '-N', '', '-C', '', '-f', str(workdir / prefix)])
             os.chmod(workdir / prefix, 0o600)
             os.chmod(workdir / (prefix + '.pub'), 0o600)
+        phase = 'seed'
         client_public = (workdir / 'client-key.pub').read_text().strip()
         host_public = (workdir / 'host-key.pub').read_text().strip()
         private_write(workdir / 'user-data', cloud_config(client_public, (workdir / 'host-key').read_text(), host_public, packages))
@@ -341,6 +405,7 @@ def provision(workdir, image=None, download=False, packages=None, timeout=300):
                         ssh_user='rateguard', ssh_identity=str(workdir / 'client-key'), known_hosts=str(workdir / 'known_hosts'))
         private_write(workdir / 'known_hosts', '[127.0.0.1]:' + str(port) + ' ' + ' '.join(host_public.split()[:2]) + '\n')
         argv = qemu_command(tools, workdir, fixture_uuid, name, port)
+        phase = 'qemu_launch'
         child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL, start_new_session=True, umask=0o077)
         endpoint['qemu_pid'] = child.pid
@@ -355,6 +420,7 @@ def provision(workdir, image=None, download=False, packages=None, timeout=300):
             marker.flush()
             os.fsync(marker.fileno())
         manifest['ownership_sha256'] = hashlib.sha256((workdir / 'ownership.json').read_bytes()).hexdigest()
+        phase = 'qmp_ready'
         until = time.monotonic() + timeout
         while not (workdir / 'qmp.sock').exists() and time.monotonic() < until:
             need(child.poll() is None, 'owned_qemu_exited')
@@ -363,17 +429,32 @@ def provision(workdir, image=None, download=False, packages=None, timeout=300):
         need(qmp.exists() and stat.S_ISSOCK(qmp.lstat().st_mode), 'qmp_not_ready')
         os.chmod(qmp, 0o600)
         endpoint['qmp_device'], endpoint['qmp_inode'] = qmp.lstat().st_dev, qmp.lstat().st_ino
+        phase = 'guest_bootstrap'
         observed = None
         while time.monotonic() < until:
             need(child.poll() is None, 'owned_qemu_exited')
             try:
+                probes['attempts'] += 1
+                probes.pop('last_exit_code', None)
                 observed = observe_guest(endpoint, packages)
+                probes.update(responses=probes['responses'] + 1,
+                              bootstrap_complete=observed['bootstrap_complete'] is True,
+                              package_pins_match=observed['packages'] == packages,
+                              docker_ready=bool(observed['daemon_id']),
+                              last_result='bootstrap_complete' if observed['bootstrap_complete'] else 'bootstrap_incomplete')
                 if observed['bootstrap_complete']:
                     break
-            except (Unavailable, ValueError, OSError):
-                pass
+            except (Unavailable, ValueError, OSError) as error:
+                probes['last_result'] = (public_reason(error) if type(error) is Unavailable else
+                    'probe_os_error' if isinstance(error, OSError) else 'probe_invalid_response')
+                if probes['last_result'] not in PROBE_RESULTS:
+                    probes['last_result'] = 'probe_failed'
+                code = getattr(error, 'tool_returncode', None)
+                if type(code) is int and -128 <= code <= 255:
+                    probes['last_exit_code'] = code
             time.sleep(1)
         need(observed is not None and observed['bootstrap_complete'], 'guest_bootstrap_timeout')
+        phase = 'guest_validate'
         manifest['observed_guest'] = observed
         endpoint['guest_machine_id'] = observed['machine_id']
         if observed['daemon_id']:
@@ -385,9 +466,11 @@ def provision(workdir, image=None, download=False, packages=None, timeout=300):
         else:
             manifest['status'] = 'PROVISIONED'
             manifest['reason'] = 'disposable_guest_only_no_reboot_acceptance_claim'
+        manifest['probe_summary'] = probes
         persist(workdir / 'fixture.json', manifest)
         return manifest
-    except Exception:
+    except Exception as error:
+        error.phase, error.probe_summary = phase, probes
         # The direct Popen child is ours; no PID from untrusted input is killed.
         if child is not None and child.poll() is None:
             child.terminate()
@@ -396,7 +479,8 @@ def provision(workdir, image=None, download=False, packages=None, timeout=300):
             except subprocess.TimeoutExpired:
                 child.kill()
                 child.wait(timeout=5)
-        manifest['reason'] = 'provision_failed_owned_files_retained'
+        manifest['reason'] = public_reason(error)
+        manifest['failure'] = public_failure(error)
         if not (workdir / 'fixture.json').exists():
             persist(workdir / 'fixture.json', manifest)
         raise
@@ -425,7 +509,7 @@ def main(argv=None):
         return 0 if args.action == 'cleanup' or result['status'] == 'PROVISIONED' else 2
     except (Unavailable, OSError, ValueError, subprocess.SubprocessError) as error:
         # Labels only; command output, user-data and private keys never enter reports.
-        print(json.dumps({'status': 'UNKNOWN', 'reason': str(error) if isinstance(error, Unavailable) else type(error).__name__}))
+        print(json.dumps(public_failure(error)))
         return 2
 
 

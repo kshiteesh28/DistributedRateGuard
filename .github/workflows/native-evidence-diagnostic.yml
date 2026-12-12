@@ -89,3 +89,38 @@ jobs:
               result['cloud_image_head']={'error_class':type(error).__name__}
           print(json.dumps(result,sort_keys=True))
           PYINPUTS
+  provision-only-diagnostic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Install only pinned disposable-VM host tools
+        run: |
+          sudo apt-get update -qq
+          python3 - <<'PYHOSTTOOLS'
+          import json,subprocess
+          lock=json.load(open('tools/runtime/vm-fixture-lock.json'))
+          subprocess.run(['sudo','apt-get','install','--yes',*[name+'='+version for name,version in lock['host_packages'].items()]],check=True)
+          PYHOSTTOOLS
+      - name: Diagnose owned disposable guest bootstrap without native rebuild
+        run: |
+          python3 - <<'PYPROVISION'
+          import importlib.util,json,pathlib
+          spec=importlib.util.spec_from_file_location('diagnostic_provision',pathlib.Path('tools/runtime/provision_vm.py'))
+          vm=importlib.util.module_from_spec(spec);spec.loader.exec_module(vm)
+          workdir=pathlib.Path('/tmp/rgvm-diagnostic')
+          manifest=None
+          try:
+              manifest=vm.provision(workdir,download=True,timeout=300)
+              print(json.dumps({'diagnostic_only':True,'scope':'guest_provision_only','status':manifest.get('status'),'reason':manifest.get('reason')},sort_keys=True))
+          except Exception as error:
+              print(json.dumps({'diagnostic_only':True,'scope':'guest_provision_only','failure':vm.public_failure(error)},sort_keys=True))
+          finally:
+              try:
+                  fixture=workdir/'fixture.json'
+                  if manifest is None and fixture.exists(): manifest=json.loads(fixture.read_text())
+                  if manifest is not None: vm.cleanup(manifest)
+                  print(json.dumps({'diagnostic_only':True,'cleanup_completed':True}))
+              except Exception as error:
+                  print(json.dumps({'diagnostic_only':True,'cleanup_completed':False,'error_class':type(error).__name__}))
+          PYPROVISION
