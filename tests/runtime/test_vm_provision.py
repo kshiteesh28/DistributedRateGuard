@@ -19,7 +19,7 @@ SPEC.loader.exec_module(vm)
 
 
 class ProvisionTests(unittest.TestCase):
-    def remote_probe(self, files, docker='missing', bootstrap=False):
+    def remote_probe(self, files, docker='missing', bootstrap=False, packages=None, versions=None, madison='', diagnose=False):
         class GuestPath:
             def __init__(self, path):
                 self.path = path
@@ -33,8 +33,14 @@ class ProvisionTests(unittest.TestCase):
             def exists(self):
                 return bootstrap
         def query(argv, **kwargs):
+            self.last_probe_commands.append(list(argv))
             if argv[0] == 'dpkg-query':
+                if versions is not None:
+                    value = versions.get(argv[-1])
+                    return types.SimpleNamespace(stdout=value or '', returncode=0 if value is not None else 1)
                 return types.SimpleNamespace(stdout='exact', returncode=0)
+            if argv[0] == 'apt-cache':
+                return types.SimpleNamespace(stdout=madison, returncode=0)
             if docker == 'missing':
                 raise FileNotFoundError('PRIVATE_SECRET_KEY')
             if docker == 'timeout':
@@ -42,11 +48,82 @@ class ProvisionTests(unittest.TestCase):
             return types.SimpleNamespace(stdout='daemon-fixture' if docker == 'ready' else 'PRIVATE_SECRET_KEY',
                                          returncode=0 if docker == 'ready' else 1)
         output = io.StringIO()
-        script = vm.guest_probe_script({'docker.io': 'exact'})
+        self.last_probe_commands = []
+        script = vm.guest_probe_script(packages or {'docker.io': 'exact'}, diagnose=diagnose)
         with mock.patch('pathlib.Path', GuestPath), mock.patch.object(vm.subprocess, 'run', side_effect=query), \
              contextlib.redirect_stdout(output):
             exec(compile(script, '<readonly-guest-probe>', 'exec'), {})
         return output.getvalue()
+
+    def test_root_classifier_reads_only_bounded_tail_and_writes_only_fixed_categories(self):
+        raw = b'PRIVATE_SECRET_KEY' * 5000 + b"\nE: Version '1.2-1' for 'docker.io' was not found\nE: Unable to locate package PRIVATE_HOST\n"
+        class LogPath:
+            def __init__(self, path):
+                self.path = path
+            def open(self, mode):
+                return io.BytesIO(raw)
+        class Writer(io.StringIO):
+            def close(self):
+                pass
+        output = Writer()
+        with mock.patch('pathlib.Path', LogPath), mock.patch.object(vm.os, 'open', return_value=42) as opened, \
+             mock.patch.object(vm.os, 'fdopen', return_value=output):
+            exec(compile(vm.BOOTSTRAP_DIAGNOSTIC, '<root-bootstrap-classifier>', 'exec'), {})
+        value = json.loads(output.getvalue())
+        self.assertTrue(value['log_readable'])
+        self.assertEqual(value['error_categories'], ['apt_package_unavailable', 'apt_pinned_version_unavailable'])
+        self.assertNotIn('PRIVATE', output.getvalue())
+        self.assertEqual(opened.call_args.args[2], 0o644)
+        self.assertTrue(opened.call_args.args[1] & vm.os.O_NOFOLLOW)
+        config = json.loads(vm.cloud_config('ssh-ed25519 C', 'PRIVATE', 'ssh-ed25519 H', {}).split('\n', 1)[1])
+        self.assertEqual(config['write_files'][0]['owner'], 'root:root')
+        self.assertEqual(config['write_files'][0]['permissions'], '0700')
+        self.assertEqual(config['write_files'][0]['content'], vm.BOOTSTRAP_DIAGNOSTIC)
+
+    def test_post_bootstrap_package_states_and_exact_apt_availability_are_safe_and_finite(self):
+        files = {'/etc/machine-id': 'a' * 32,
+            '/sys/class/dmi/id/product_uuid': '11111111-1111-4111-8111-111111111111',
+            '/run/cloud-init/status.json': json.dumps({'v1': {'modules-final': {
+                'finished': 2, 'errors': ['package_update_upgrade_install failed PRIVATE_SECRET_KEY']}}}),
+            '/var/lib/rateguard-vm-bootstrap-diagnostic.json': json.dumps({'log_readable': True,
+                'error_categories': ['apt_pinned_version_unavailable', 'PRIVATE_SECRET_KEY']})}
+        packages = {'docker.io': '1.2-1', 'git': '2.0-1', 'openssl': '3.0-1'}
+        versions = {'git': '1.0-1', 'openssl': '3.0-1'}
+        raw = self.remote_probe(files, bootstrap=True, packages=packages, versions=versions, diagnose=True,
+            madison='docker.io | 1.2-1 | https://PRIVATE_HOST/repo\ngit | 1.0-1 | https://PRIVATE_HOST/repo\nopenssl | 3.0-1 | PRIVATE_SECRET_KEY\n')
+        value = json.loads(raw)
+        self.assertEqual(value['package_states'], {
+            'docker.io': {'state': 'missing', 'exact_pin_available': True},
+            'git': {'state': 'version_mismatch', 'observed_version': '1.0-1', 'exact_pin_available': False},
+            'openssl': {'state': 'matched', 'observed_version': '3.0-1', 'exact_pin_available': True}})
+        self.assertEqual(value['error_categories'], ['apt_pinned_version_unavailable', 'package_module_failed'])
+        self.assertTrue(value['bootstrap_log_readable'])
+        self.assertEqual(sum(command[0] == 'apt-cache' for command in self.last_probe_commands), 1)
+        self.assertNotIn('PRIVATE', raw)
+        self.remote_probe(files, bootstrap=True, packages=packages, versions=versions)
+        self.assertFalse(any(command[0] == 'apt-cache' for command in self.last_probe_commands))
+
+    def test_apt_failure_categories_and_package_projection_reject_private_fields(self):
+        namespace = {}
+        exec(vm.ERROR_CLASSIFIER, namespace)
+        cases = {'Temporary failure resolving PRIVATE_HOST': 'apt_dns_failure',
+            'E: Packages were downgraded and -y was used without --allow-downgrades.': 'apt_downgrade_refused',
+            'Could not connect to PRIVATE_HOST': 'apt_network_failure',
+            'The following packages have unmet dependencies PRIVATE_SECRET': 'apt_dependency_conflict',
+            'NO_PUBKEY PRIVATE_SECRET': 'apt_repository_authentication',
+            'Could not get lock /private/secret': 'apt_lock_contention'}
+        for message, expected in cases.items():
+            self.assertIn(expected, namespace['classify'](message))
+        self.assertNotIn('apt_pinned_version_unavailable', namespace['classify']('File PRIVATE_SECRET was not found'))
+        error = vm.Unavailable('guest_package_or_docker_pin_not_observed')
+        error.probe_summary = dict(error_categories=['apt_dns_failure', 'PRIVATE_SECRET_KEY'],
+            package_states={'docker.io': {'state': 'missing', 'observed_version': 'PRIVATE_SECRET_KEY', 'raw': 'PRIVATE_SECRET_KEY'},
+                'git': {'state': 'version_mismatch', 'observed_version': '1:2.43.0-1ubuntu7.4'},
+                'PRIVATE_HOST': {'state': 'missing'}})
+        public = vm.public_failure(error)
+        self.assertEqual(public['probes']['package_states'], {'docker.io': {'state': 'missing'},
+            'git': {'state': 'version_mismatch', 'observed_version': '1:2.43.0-1ubuntu7.4'}})
+        self.assertNotIn('PRIVATE', json.dumps(public))
 
     def test_remote_probe_missing_docker_unreadable_dmi_and_cloud_errors_emit_partial_json(self):
         private_uuid = '11111111-1111-4111-8111-111111111111'
@@ -218,6 +295,7 @@ class ProvisionTests(unittest.TestCase):
                 # bootcmd runs every boot; runcmd runs once per instance.
                 self.assertEqual(config['bootcmd'], [['chmod', '0444', '/sys/class/dmi/id/product_uuid']])
                 once = [['systemctl', 'enable', '--now', 'docker']] if packages else []
+                once.append(['python3', '/usr/local/lib/rateguard-bootstrap-diagnostic.py'])
                 once.append(['touch', '/var/lib/rateguard-vm-bootstrap-complete'])
                 self.assertEqual(config['runcmd'], once)
 

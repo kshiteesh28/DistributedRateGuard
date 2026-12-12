@@ -59,6 +59,55 @@ PROBE_RESULTS = PUBLIC_REASONS | frozenset({'not_attempted', 'bootstrap_complete
     'bootstrap_incomplete', 'probe_invalid_response', 'probe_os_error', 'probe_failed'})
 DOCKER_STATES = frozenset({'not_requested', 'missing', 'not_ready', 'ready', 'timeout', 'unavailable', 'output_cap'})
 CLOUD_INIT_STATES = frozenset({'unreadable', 'invalid', 'not_started', 'running', 'done', 'error'})
+ERROR_CATEGORIES = frozenset({'apt_pinned_version_unavailable', 'apt_package_unavailable', 'apt_downgrade_refused',
+    'apt_dependency_conflict', 'apt_dns_failure', 'apt_network_failure', 'apt_fetch_failed',
+    'apt_http_not_found', 'apt_repository_authentication', 'apt_source_configuration',
+    'apt_lock_contention', 'apt_update_failed', 'package_module_failed', 'dpkg_failure',
+    'guest_disk_full', 'bootstrap_command_failed', 'cloud_init_other_error'})
+PUBLIC_PACKAGE_NAMES = frozenset({'libgrpc++-dev', 'libgrpc-dev', 'libprotobuf-dev',
+    'protobuf-compiler', 'protobuf-compiler-grpc', 'libssl-dev', 'zlib1g-dev',
+    'nlohmann-json3-dev', 'docker.io', 'git', 'openssl', 'libssl3t64'})
+
+# Shared by the root bootstrap classifier and the unprivileged read-only probe.
+# Only category labels leave this function; input strings are never returned.
+ERROR_CLASSIFIER = """def classify(text):
+ text=text.lower(); labels=set()
+ if any(('version ' in line and 'was not found' in line) or 'version is not available' in line for line in text.splitlines()): labels.add('apt_pinned_version_unavailable')
+ rules=(
+  ('apt_downgrade_refused',('packages were downgraded and -y was used without --allow-downgrades',)),
+  ('apt_package_unavailable',('unable to locate package','has no installation candidate')),
+  ('apt_dependency_conflict',('unmet dependencies','held broken packages','but it is not installable','but it is not going to be installed')),
+  ('apt_dns_failure',('temporary failure resolving','could not resolve')),
+  ('apt_network_failure',('network is unreachable','connection timed out','could not connect','connection refused')),
+  ('apt_fetch_failed',('failed to fetch',)),
+  ('apt_http_not_found',('404 not found',)),
+  ('apt_repository_authentication',('no_pubkey','is not signed','does not have a release file','signatures couldn')),
+  ('apt_source_configuration',('conflicting values set for option','malformed entry')),
+  ('apt_lock_contention',('could not get lock','unable to acquire the dpkg frontend lock')),
+  ('apt_update_failed',('apt update failed','apt-get update failed','package update failed','package update/upgrade failed')),
+  ('package_module_failed',('package_update_upgrade_install','package installation failed','failed to install packages')),
+  ('dpkg_failure',('dpkg was interrupted','dpkg: error','sub-process /usr/bin/dpkg returned an error')),
+  ('guest_disk_full',('no space left on device',)),
+  ('bootstrap_command_failed',('unexpected error while running command','failed to run module')),
+ )
+ for label,patterns in rules:
+  if any(pattern in text for pattern in patterns): labels.add(label)
+ return labels
+"""
+
+BOOTSTRAP_DIAGNOSTIC = """import json,os,pathlib
+""" + ERROR_CLASSIFIER + """categories=set(); readable=False
+try:
+ with pathlib.Path('/var/log/cloud-init-output.log').open('rb') as stream:
+  stream.seek(0,2); size=stream.tell(); stream.seek(max(0,size-65536)); raw=stream.read(65536)
+ readable=True; categories=classify(raw.decode('utf-8',errors='replace'))
+except OSError: pass
+value={'log_readable':readable,'error_categories':sorted(categories)}
+try:
+ fd=os.open('/var/lib/rateguard-vm-bootstrap-diagnostic.json',os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_NOFOLLOW,0o644)
+ with os.fdopen(fd,'w') as stream: json.dump(value,stream,sort_keys=True)
+except OSError: pass
+"""
 
 
 def public_reason(error):
@@ -86,7 +135,7 @@ def public_failure(error):
         if type(value) is str and value in PROBE_RESULTS:
             summary['last_result'] = value
         for key in ('bootstrap_complete', 'package_pins_match', 'docker_ready', 'machine_id_readable',
-                    'product_uuid_readable', 'machine_id_valid', 'product_uuid_matches'):
+                    'product_uuid_readable', 'machine_id_valid', 'product_uuid_matches', 'apt_diagnostic_completed'):
             if type(probes.get(key)) is bool:
                 summary[key] = probes[key]
         for key, allowed in (('docker_state', DOCKER_STATES), ('cloud_init_status', CLOUD_INIT_STATES)):
@@ -96,6 +145,29 @@ def public_failure(error):
         value = probes.get('cloud_init_error_count')
         if type(value) is int and 0 <= value <= 10000:
             summary['cloud_init_error_count'] = value
+        values = probes.get('error_categories')
+        if type(values) is list:
+            summary['error_categories'] = sorted({value for value in values if type(value) is str and value in ERROR_CATEGORIES})
+        if type(probes.get('bootstrap_log_readable')) is bool:
+            summary['bootstrap_log_readable'] = probes['bootstrap_log_readable']
+        records = probes.get('package_states')
+        if type(records) is dict:
+            states = {}
+            for name in sorted(PUBLIC_PACKAGE_NAMES & records.keys()):
+                record = records[name]
+                if type(record) is not dict:
+                    continue
+                state = record.get('state')
+                if type(state) is not str or state not in ('missing', 'matched', 'version_mismatch', 'unobserved'):
+                    continue
+                item = dict(state=state)
+                version = record.get('observed_version')
+                if state in ('matched', 'version_mismatch') and type(version) is str and re.fullmatch(r'[0-9][A-Za-z0-9.+:~_-]{0,199}', version):
+                    item['observed_version'] = version
+                if type(record.get('exact_pin_available')) is bool:
+                    item['exact_pin_available'] = record['exact_pin_available']
+                states[name] = item
+            summary['package_states'] = states
         value = probes.get('last_exit_code')
         if type(value) is int and -128 <= value <= 255:
             summary['last_exit_code'] = value
@@ -236,11 +308,15 @@ def cloud_config(client_public, host_private, host_public, packages):
         'packages': [[name, version] for name, version in sorted(packages.items())],
         # Guest sysfs permissions reset on boot; keep nonroot QMP UUID binding readable.
         'bootcmd': [['chmod', '0444', '/sys/class/dmi/id/product_uuid']],
+        'write_files': [{'path': '/usr/local/lib/rateguard-bootstrap-diagnostic.py', 'owner': 'root:root',
+                         'permissions': '0700', 'content': BOOTSTRAP_DIAGNOSTIC}],
         'runcmd': [],
     }
     if docker:
         config['groups'] = ['docker']
         config['runcmd'].append(['systemctl', 'enable', '--now', 'docker'])
+    # Root reads only a bounded tail and writes fixed labels, never raw logs.
+    config['runcmd'].append(['python3', '/usr/local/lib/rateguard-bootstrap-diagnostic.py'])
     config['runcmd'].append(['touch', '/var/lib/rateguard-vm-bootstrap-complete'])
     return '#cloud-config\n' + json.dumps(config, sort_keys=True) + '\n'
 
@@ -275,8 +351,9 @@ def ssh_command(endpoint, script):
             endpoint['ssh_user'] + '@127.0.0.1', shlex.join(['python3', '-c', script])]
 
 
-def guest_probe_script(packages):
-    return """import json,pathlib,platform,subprocess
+def guest_probe_script(packages, diagnose=False):
+    return """import json,pathlib,platform,re,subprocess
+CLASSIFIER
 p=pathlib.Path
 packages=PACKAGES
 def read(path,maximum):
@@ -292,16 +369,18 @@ def query(argv,timeout,maximum):
  except FileNotFoundError: return 'missing',None
  except subprocess.TimeoutExpired: return 'timeout',None
  except (OSError,UnicodeError): return 'unavailable',None
-actual={}
+actual={}; package_states={}
 for name in packages:
  state,value=query(['dpkg-query','-W','-f=${Version}',name],5,200)
  actual[name]=value if state=='ready' else None
+ package_states[name]={'state':'matched' if value==packages[name] and state=='ready' else 'version_mismatch' if state=='ready' else 'missing' if state=='not_ready' else 'unobserved'}
+ if state=='ready' and re.fullmatch(r'[0-9][A-Za-z0-9.+:~_-]{0,199}',value): package_states[name]['observed_version']=value
 docker_state,daemon=query(['docker','info','--format','{{.ID}}'],10,512) if packages else ('not_requested',None)
 machine=read('/etc/machine-id',128)
 product=read('/sys/class/dmi/id/product_uuid',128)
 try: bootstrap=p('/var/lib/rateguard-vm-bootstrap-complete').exists()
 except OSError: bootstrap=False
-cloud_status='unreadable'; error_count=0
+cloud_status='unreadable'; error_count=0; error_categories=set(); log_readable=False
 raw=read('/run/cloud-init/status.json',65536)
 if raw is not None:
  try:
@@ -314,15 +393,34 @@ if raw is not None:
    assert type(errors) is list and type(recoverable) is dict
    assert all(type(values) is list for values in recoverable.values())
    error_count=min(10000,error_count+len(errors)+sum(len(values) for values in recoverable.values()))
+   for message in errors+[message for values in recoverable.values() for message in values]:
+    if type(message) is str: error_categories.update(classify(message))
   cloud_status='error' if error_count else 'done' if stages[-1].get('finished') else 'running' if any(stage.get('start') for stage in stages) else 'not_started'
  except (ValueError,KeyError,TypeError,AssertionError,RecursionError): cloud_status='invalid'; error_count=0
-print(json.dumps(dict(machine_id=machine,product_uuid=product.lower() if product is not None else None,kernel=platform.release(),packages=actual,daemon_id=daemon,docker_state=docker_state,bootstrap_complete=bootstrap,cloud_init_status=cloud_status,cloud_init_error_count=error_count)))
-""".replace('PACKAGES', repr(sorted(packages)))
+raw=read('/var/lib/rateguard-vm-bootstrap-diagnostic.json',4096)
+if raw is not None:
+ try:
+  diagnostic=json.loads(raw)
+  log_readable=diagnostic.get('log_readable') is True
+  values=diagnostic.get('error_categories',[])
+  if type(values) is list: error_categories.update(value for value in values if type(value) is str and value in ALLOWED_CATEGORIES)
+ except (ValueError,AttributeError,RecursionError): pass
+if error_count and not error_categories: error_categories.add('cloud_init_other_error')
+if DIAGNOSE and bootstrap:
+ state,value=query(['apt-cache','madison']+sorted(packages),2,65536)
+ if state=='ready':
+  available={name:set() for name in packages}
+  for line in value.splitlines():
+   parts=line.split('|')
+   if len(parts)>1 and parts[0].strip() in available: available[parts[0].strip()].add(parts[1].strip())
+  for name,version in packages.items(): package_states[name]['exact_pin_available']=version in available[name]
+print(json.dumps(dict(machine_id=machine,product_uuid=product.lower() if product is not None else None,kernel=platform.release(),packages=actual,daemon_id=daemon,docker_state=docker_state,bootstrap_complete=bootstrap,cloud_init_status=cloud_status,cloud_init_error_count=error_count,error_categories=sorted(error_categories),bootstrap_log_readable=log_readable,package_states=package_states)))
+""".replace('PACKAGES', repr(dict(sorted(packages.items())))).replace('CLASSIFIER', ERROR_CLASSIFIER).replace('ALLOWED_CATEGORIES', repr(sorted(ERROR_CATEGORIES))).replace('DIAGNOSE', repr(diagnose))
 
 
-def observe_guest(endpoint, packages):
-    script = guest_probe_script(packages)
-    observed = json.loads(run(ssh_command(endpoint, script), timeout=25, limit=65536))
+def observe_guest(endpoint, packages, diagnose=False, timeout=25):
+    script = guest_probe_script(packages, diagnose)
+    observed = json.loads(run(ssh_command(endpoint, script), timeout=timeout, limit=65536))
     need(type(observed) is dict and type(observed.get('packages')) is dict and
          type(observed.get('bootstrap_complete')) is bool, 'guest_probe_invalid')
     machine, product = observed.get('machine_id'), observed.get('product_uuid')
@@ -508,7 +606,8 @@ def provision(workdir, image=None, download=False, packages=None, timeout=300):
                                   else 'guest_identity_mismatch' if not identity_ready
                                   else 'bootstrap_complete' if observed['bootstrap_complete'] else 'bootstrap_incomplete'))
                 for key in ('machine_id_readable', 'product_uuid_readable', 'machine_id_valid',
-                            'product_uuid_matches', 'docker_state', 'cloud_init_status', 'cloud_init_error_count'):
+                            'product_uuid_matches', 'docker_state', 'cloud_init_status', 'cloud_init_error_count',
+                            'error_categories', 'bootstrap_log_readable', 'package_states'):
                     probes[key] = observed.get(key)
                 if observed['bootstrap_complete'] and identity_ready:
                     break
@@ -525,6 +624,20 @@ def provision(workdir, image=None, download=False, packages=None, timeout=300):
         phase = 'guest_validate'
         need(observed['machine_id_valid'], 'guest_machine_id_invalid')
         need(observed['product_uuid_matches'], 'guest_qemu_uuid_mismatch')
+        if observed['packages'] != packages or not observed['daemon_id']:
+            # One optional read-only diagnosis; it cannot extend the boot deadline
+            # or change the readiness observation/identity used below.
+            probes['apt_diagnostic_completed'] = False
+            remaining = min(15, until - time.monotonic())
+            if remaining > 0:
+                try:
+                    diagnosed = observe_guest(endpoint, packages, diagnose=True, timeout=remaining)
+                    manifest['post_bootstrap_diagnostic'] = diagnosed
+                    for key in ('error_categories', 'bootstrap_log_readable', 'package_states'):
+                        probes[key] = diagnosed.get(key)
+                    probes['apt_diagnostic_completed'] = True
+                except (Unavailable, OSError, json.JSONDecodeError):
+                    pass
         manifest['observed_guest'] = observed
         endpoint['guest_machine_id'] = observed['machine_id']
         if observed['daemon_id']:
