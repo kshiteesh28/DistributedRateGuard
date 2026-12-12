@@ -112,10 +112,16 @@ class ProvisionTests(unittest.TestCase):
             self.assertEqual(base.read_bytes(), b'preserved base')
 
     def test_rootfs_growth_and_free_reserve_are_required_and_public_bytes_bounded(self):
-        valid = dict(rootfs_capacity_bytes=12 * vm.GIB - 256 * 1024 ** 2, rootfs_available_bytes=6 * vm.GIB)
+        # Actual observation from a verified 12 GiB overlay, including filesystem overhead.
+        valid = dict(rootfs_capacity_bytes=11362635776, rootfs_available_bytes=8568745984)
         self.assertTrue(vm.rootfs_ready(valid, 12 * vm.GIB))
-        for change in (dict(rootfs_capacity_bytes=3 * vm.GIB), dict(rootfs_available_bytes=vm.GIB),
+        self.assertTrue(vm.rootfs_ready(dict(rootfs_capacity_bytes=8 * vm.GIB,
+            rootfs_available_bytes=4 * vm.GIB), 12 * vm.GIB))
+        self.assertTrue(vm.rootfs_ready(dict(rootfs_capacity_bytes=12 * vm.GIB,
+            rootfs_available_bytes=4 * vm.GIB), 12 * vm.GIB))
+        for change in (dict(rootfs_capacity_bytes=8 * vm.GIB - 1), dict(rootfs_available_bytes=4 * vm.GIB - 1),
                        dict(rootfs_available_bytes=True), dict(rootfs_capacity_bytes=17 * vm.GIB),
+                       dict(rootfs_capacity_bytes=12 * vm.GIB + 1),
                        dict(rootfs_available_bytes=16 * vm.GIB)):
             with self.subTest(change=change):
                 self.assertFalse(vm.rootfs_ready(dict(valid, **change), 12 * vm.GIB))

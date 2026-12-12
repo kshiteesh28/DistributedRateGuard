@@ -28,6 +28,7 @@ import uuid
 CAP = 1024 * 1024
 GIB = 1024 ** 3
 MAX_GUEST_DISK_BYTES = 16 * GIB
+MIN_GUEST_ROOTFS_BYTES = 8 * GIB
 MIN_GUEST_FREE_BYTES = 4 * GIB
 LOCK = Path(__file__).with_name('vm-fixture-lock.json')
 NAMES = frozenset({'base.img', 'overlay.qcow2', 'seed.img', 'user-data', 'meta-data',
@@ -337,7 +338,7 @@ def prepare_owned_overlay(tools, workdir, size):
 def rootfs_ready(observed, size):
     capacity, available = observed.get('rootfs_capacity_bytes'), observed.get('rootfs_available_bytes')
     return (type(capacity) is int and type(available) is int and
-            size - GIB <= capacity <= MAX_GUEST_DISK_BYTES and
+            MIN_GUEST_ROOTFS_BYTES <= capacity <= size and
             MIN_GUEST_FREE_BYTES <= available <= capacity)
 
 
