@@ -64,7 +64,12 @@ ERROR_CATEGORIES = frozenset({'apt_pinned_version_unavailable', 'apt_package_una
     'apt_dependency_conflict', 'apt_dns_failure', 'apt_network_failure', 'apt_fetch_failed',
     'apt_http_not_found', 'apt_repository_authentication', 'apt_source_configuration',
     'apt_lock_contention', 'apt_update_failed', 'package_module_failed', 'dpkg_failure',
-    'guest_disk_full', 'bootstrap_command_failed', 'cloud_init_other_error'})
+    'dpkg_archive_invalid', 'dpkg_archive_missing', 'dpkg_archive_truncated',
+    'dpkg_decompression_failed', 'dpkg_decompression_killed', 'dpkg_tar_failed',
+    'dpkg_file_conflict', 'dpkg_postinst_failed', 'dpkg_preinst_failed',
+    'dpkg_prerm_failed', 'dpkg_postrm_failed', 'dpkg_maintscript_helper_failed',
+    'dpkg_dependency_unconfigured', 'guest_out_of_memory', 'guest_rootfs_read_only',
+    'guest_storage_io_error', 'guest_disk_full', 'bootstrap_command_failed', 'cloud_init_other_error'})
 PUBLIC_PACKAGE_NAMES = frozenset({'libgrpc++-dev', 'libgrpc-dev', 'libprotobuf-dev',
     'protobuf-compiler', 'protobuf-compiler-grpc', 'libssl-dev', 'zlib1g-dev',
     'nlohmann-json3-dev', 'docker.io', 'git', 'openssl', 'libssl3t64'})
@@ -88,7 +93,23 @@ ERROR_CLASSIFIER = """def classify(text):
   ('apt_update_failed',('apt update failed','apt-get update failed','package update failed','package update/upgrade failed')),
   ('package_module_failed',('package_update_upgrade_install','package installation failed','failed to install packages')),
   ('dpkg_failure',('dpkg was interrupted','dpkg: error','sub-process /usr/bin/dpkg returned an error')),
-  ('guest_disk_full',('no space left on device',)),
+  ('dpkg_archive_invalid',('not a debian format archive','archive has premature member','archive is not in debian format')),
+  ('dpkg_archive_missing',('cannot access archive',)),
+  ('dpkg_archive_truncated',('unexpected end of file or stream','unexpected end of file in archive','unexpected end of archive')),
+  ('dpkg_decompression_failed',('lzma error','zstd error','decompression error','decompressing archive member:')),
+  ('dpkg_decompression_killed',('decompress> subprocess was killed by signal','decompress subprocess was killed by signal')),
+  ('dpkg_tar_failed',('tar subprocess returned error exit status',)),
+  ('dpkg_file_conflict',('trying to overwrite',)),
+  ('dpkg_postinst_failed',('post-installation script subprocess returned error','post-installation script returned error')),
+  ('dpkg_preinst_failed',('pre-installation script subprocess returned error','pre-installation script returned error')),
+  ('dpkg_prerm_failed',('pre-removal script subprocess returned error','pre-removal script returned error')),
+  ('dpkg_postrm_failed',('post-removal script subprocess returned error','post-removal script returned error')),
+  ('dpkg_maintscript_helper_failed',('dpkg-maintscript-helper: error',)),
+  ('dpkg_dependency_unconfigured',('dependency problems - leaving unconfigured','dependency problems prevent configuration')),
+  ('guest_out_of_memory',('out of memory: killed process','out-of-memory: killed process','oom-kill:')),
+  ('guest_rootfs_read_only',('read-only file system',)),
+  ('guest_storage_io_error',('input/output error',)),
+  ('guest_disk_full',('no space left on device','not enough free space',)),
   ('bootstrap_command_failed',('unexpected error while running command','failed to run module')),
  )
  for label,patterns in rules:
@@ -100,7 +121,8 @@ BOOTSTRAP_DIAGNOSTIC = """import json,os,pathlib
 """ + ERROR_CLASSIFIER + """categories=set(); readable=False
 try:
  with pathlib.Path('/var/log/cloud-init-output.log').open('rb') as stream:
-  stream.seek(0,2); size=stream.tell(); stream.seek(max(0,size-65536)); raw=stream.read(65536)
+  stream.seek(0,2); size=stream.tell(); stream.seek(0); head=stream.read(32768)
+  stream.seek(max(len(head),size-32768)); tail=stream.read(32768); raw=head+bytes([10])+tail
  readable=True; categories=classify(raw.decode('utf-8',errors='replace'))
 except OSError: pass
 value={'log_readable':readable,'error_categories':sorted(categories)}
@@ -143,9 +165,10 @@ def public_failure(error):
             value = probes.get(key)
             if type(value) is str and value in allowed:
                 summary[key] = value
-        value = probes.get('cloud_init_error_count')
-        if type(value) is int and 0 <= value <= 10000:
-            summary['cloud_init_error_count'] = value
+        for key in ('cloud_init_error_count', 'cloud_init_warning_count'):
+            value = probes.get(key)
+            if type(value) is int and 0 <= value <= 10000:
+                summary[key] = value
         stages = probes.get('cloud_init_stages')
         if type(stages) is dict:
             bounded = {}
@@ -158,9 +181,10 @@ def public_failure(error):
                                if type(record.get(key)) is int and 0 <= record[key] <= 10000})
                 bounded[name] = fields
             summary['cloud_init_stages'] = bounded
-        values = probes.get('error_categories')
-        if type(values) is list:
-            summary['error_categories'] = sorted({value for value in values if type(value) is str and value in ERROR_CATEGORIES})
+        for key in ('error_categories', 'warning_categories'):
+            values = probes.get(key)
+            if type(values) is list:
+                summary[key] = sorted({value for value in values if type(value) is str and value in ERROR_CATEGORIES})
         if type(probes.get('bootstrap_log_readable')) is bool:
             summary['bootstrap_log_readable'] = probes['bootstrap_log_readable']
         records = probes.get('package_states')
@@ -393,7 +417,7 @@ machine=read('/etc/machine-id',128)
 product=read('/sys/class/dmi/id/product_uuid',128)
 try: bootstrap=p('/var/lib/rateguard-vm-bootstrap-complete').exists()
 except OSError: bootstrap=False
-cloud_status='unreadable'; error_count=0; error_categories=set(); log_readable=False; stage_states={}
+cloud_status='unreadable'; error_count=0; warning_count=0; error_categories=set(); warning_categories=set(); log_readable=False; stage_states={}
 raw=read('/run/cloud-init/status.json',65536)
 if raw is not None:
  try:
@@ -406,11 +430,15 @@ if raw is not None:
    assert type(errors) is list and type(recoverable) is dict
    assert all(type(values) is list for values in recoverable.values())
    stage_states[name]={'started':bool(stage.get('start')),'finished':bool(stage.get('finished')),'errors':min(10000,len(errors)),'warnings':min(10000,sum(len(values) for values in recoverable.values()))}
-   error_count=min(10000,error_count+len(errors)+sum(len(values) for values in recoverable.values()))
-   for message in errors+[message for values in recoverable.values() for message in values]:
+   error_count=min(10000,error_count+len(errors))
+   warning_count=min(10000,warning_count+sum(len(values) for values in recoverable.values()))
+   for message in errors:
     if type(message) is str: error_categories.update(classify(message))
+   for values in recoverable.values():
+    for message in values:
+     if type(message) is str: warning_categories.update(classify(message))
   cloud_status='error' if error_count else 'done' if stages[-1].get('finished') else 'running' if any(stage.get('start') for stage in stages) else 'not_started'
- except (ValueError,KeyError,TypeError,AssertionError,RecursionError): cloud_status='invalid'; error_count=0; stage_states={}
+ except (ValueError,KeyError,TypeError,AssertionError,RecursionError): cloud_status='invalid'; error_count=0; warning_count=0; stage_states={}
 raw=read('/var/lib/rateguard-vm-bootstrap-diagnostic.json',4096)
 if raw is not None:
  try:
@@ -428,7 +456,7 @@ if DIAGNOSE and bootstrap:
    parts=line.split('|')
    if len(parts)>1 and parts[0].strip() in available: available[parts[0].strip()].add(parts[1].strip())
   for name,version in packages.items(): package_states[name]['exact_pin_available']=version in available[name]
-print(json.dumps(dict(machine_id=machine,product_uuid=product.lower() if product is not None else None,kernel=platform.release(),packages=actual,daemon_id=daemon,docker_state=docker_state,bootstrap_complete=bootstrap,cloud_init_status=cloud_status,cloud_init_error_count=error_count,cloud_init_stages=stage_states,error_categories=sorted(error_categories),bootstrap_log_readable=log_readable,package_states=package_states)))
+print(json.dumps(dict(machine_id=machine,product_uuid=product.lower() if product is not None else None,kernel=platform.release(),packages=actual,daemon_id=daemon,docker_state=docker_state,bootstrap_complete=bootstrap,cloud_init_status=cloud_status,cloud_init_error_count=error_count,cloud_init_warning_count=warning_count,cloud_init_stages=stage_states,error_categories=sorted(error_categories),warning_categories=sorted(warning_categories),bootstrap_log_readable=log_readable,package_states=package_states)))
 """.replace('PACKAGES', repr(dict(sorted(packages.items())))).replace('CLASSIFIER', ERROR_CLASSIFIER).replace('ALLOWED_CATEGORIES', repr(sorted(ERROR_CATEGORIES))).replace('DIAGNOSE', repr(diagnose))
 
 
@@ -620,8 +648,8 @@ def provision(workdir, image=None, download=False, packages=None, timeout=300):
                                   else 'guest_identity_mismatch' if not identity_ready
                                   else 'bootstrap_complete' if observed['bootstrap_complete'] else 'bootstrap_incomplete'))
                 for key in ('machine_id_readable', 'product_uuid_readable', 'machine_id_valid',
-                            'product_uuid_matches', 'docker_state', 'cloud_init_status', 'cloud_init_error_count', 'cloud_init_stages',
-                            'error_categories', 'bootstrap_log_readable', 'package_states'):
+                            'product_uuid_matches', 'docker_state', 'cloud_init_status', 'cloud_init_error_count', 'cloud_init_warning_count', 'cloud_init_stages',
+                            'error_categories', 'warning_categories', 'bootstrap_log_readable', 'package_states'):
                     probes[key] = observed.get(key)
                 if observed['bootstrap_complete'] and identity_ready:
                     break

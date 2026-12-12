@@ -9,6 +9,7 @@ permissions:
   actions: read
 jobs:
   inspect-retained-reports:
+    if: ${{ !contains(github.event.head_commit.message, '[guest-only]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -63,6 +64,7 @@ jobs:
                       print(json.dumps({'diagnostic_only':True,'file':name,'observations':[json.loads(line) for line in archive.read(entry).decode().splitlines()]},sort_keys=True))
           PYREPORTS
   guest-input-observation:
+    if: ${{ contains(github.event.head_commit.message, '[guest-inputs]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -128,6 +130,7 @@ jobs:
                   print(json.dumps({'diagnostic_only':True,'cleanup_completed':False,'error_class':type(error).__name__}))
           PYPROVISION
   stock-ubuntu-sdk-inputs:
+    if: ${{ contains(github.event.head_commit.message, '[sdk-inputs]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

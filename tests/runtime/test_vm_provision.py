@@ -56,12 +56,18 @@ class ProvisionTests(unittest.TestCase):
         return output.getvalue()
 
     def test_root_classifier_reads_only_bounded_tail_and_writes_only_fixed_categories(self):
-        raw = b'PRIVATE_SECRET_KEY' * 5000 + b"\nE: Version '1.2-1' for 'docker.io' was not found\nE: Unable to locate package PRIVATE_HOST\n"
+        raw = (b"E: Version '1.2-1' for 'docker.io' was not found\n" + b'PRIVATE_SECRET_KEY' * 5000 +
+               b"\nE: Unable to locate package PRIVATE_HOST\ninstalled PRIVATE_PACKAGE post-installation script subprocess returned error exit status 1\n")
+        reads = []
+        class LogStream(io.BytesIO):
+            def read(self, maximum=-1):
+                reads.append(maximum)
+                return super().read(maximum)
         class LogPath:
             def __init__(self, path):
                 self.path = path
             def open(self, mode):
-                return io.BytesIO(raw)
+                return LogStream(raw)
         class Writer(io.StringIO):
             def close(self):
                 pass
@@ -71,7 +77,8 @@ class ProvisionTests(unittest.TestCase):
             exec(compile(vm.BOOTSTRAP_DIAGNOSTIC, '<root-bootstrap-classifier>', 'exec'), {})
         value = json.loads(output.getvalue())
         self.assertTrue(value['log_readable'])
-        self.assertEqual(value['error_categories'], ['apt_package_unavailable', 'apt_pinned_version_unavailable'])
+        self.assertEqual(value['error_categories'], ['apt_package_unavailable', 'apt_pinned_version_unavailable', 'dpkg_postinst_failed'])
+        self.assertEqual(reads, [32768, 32768])
         self.assertNotIn('PRIVATE', output.getvalue())
         self.assertEqual(opened.call_args.args[2], 0o644)
         self.assertTrue(opened.call_args.args[1] & vm.os.O_NOFOLLOW)
@@ -111,7 +118,16 @@ class ProvisionTests(unittest.TestCase):
             'Could not connect to PRIVATE_HOST': 'apt_network_failure',
             'The following packages have unmet dependencies PRIVATE_SECRET': 'apt_dependency_conflict',
             'NO_PUBKEY PRIVATE_SECRET': 'apt_repository_authentication',
-            'Could not get lock /private/secret': 'apt_lock_contention'}
+            'Could not get lock /private/secret': 'apt_lock_contention',
+            'dpkg-deb: error: <decompress> subprocess was killed by signal (Killed)': 'dpkg_decompression_killed',
+            'dpkg-deb: error: unexpected end of file or stream in PRIVATE_ARCHIVE': 'dpkg_archive_truncated',
+            'dpkg: error: trying to overwrite PRIVATE_PATH': 'dpkg_file_conflict',
+            'installed PRIVATE_PACKAGE pre-installation script subprocess returned error exit status 1': 'dpkg_preinst_failed',
+            'PRIVATE_PACKAGE dependency problems - leaving unconfigured': 'dpkg_dependency_unconfigured',
+            'Out of memory: Killed process PRIVATE_PID': 'guest_out_of_memory',
+            'PRIVATE_PATH: Read-only file system': 'guest_rootfs_read_only',
+            'PRIVATE_PATH: Input/output error': 'guest_storage_io_error',
+            'PRIVATE_PATH: No space left on device': 'guest_disk_full'}
         for message, expected in cases.items():
             self.assertIn(expected, namespace['classify'](message))
         self.assertNotIn('apt_pinned_version_unavailable', namespace['classify']('File PRIVATE_SECRET was not found'))
@@ -138,7 +154,8 @@ class ProvisionTests(unittest.TestCase):
         self.assertIsNone(observed['daemon_id'])
         self.assertIsNone(observed['product_uuid'])
         self.assertEqual(observed['cloud_init_status'], 'error')
-        self.assertEqual(observed['cloud_init_error_count'], 2)
+        self.assertEqual(observed['cloud_init_error_count'], 1)
+        self.assertEqual(observed['cloud_init_warning_count'], 1)
         self.assertNotIn('PRIVATE_SECRET_KEY', raw)
         with mock.patch.object(vm, 'run', return_value=raw):
             observed = vm.observe_guest(dict(fixture_uuid=private_uuid, known_hosts='/private/known_hosts',
@@ -153,7 +170,8 @@ class ProvisionTests(unittest.TestCase):
         for forbidden in ('PRIVATE_SECRET_KEY', private_uuid, 'a' * 32, '/private', 'machine_id"', 'product_uuid"'):
             self.assertNotIn(forbidden, public)
         self.assertIn('"product_uuid_readable": false', public)
-        self.assertIn('"cloud_init_error_count": 2', public)
+        self.assertIn('"cloud_init_error_count": 1', public)
+        self.assertIn('"cloud_init_warning_count": 1', public)
 
     def test_remote_probe_identity_and_cloud_init_readiness_remain_independent(self):
         uuid = '11111111-1111-4111-8111-111111111111'
@@ -178,6 +196,10 @@ class ProvisionTests(unittest.TestCase):
             'init': {'start': 1, 'finished': 2, 'recoverable_errors': {'PRIVATE': ['PRIVATE'] * 3}},
             'modules-final': {'start': 3, 'finished': None, 'errors': []}}})}
         observed = json.loads(self.remote_probe(files))
+        self.assertEqual(observed['cloud_init_status'], 'running')
+        self.assertEqual(observed['cloud_init_error_count'], 0)
+        self.assertEqual(observed['cloud_init_warning_count'], 3)
+        self.assertEqual(observed['error_categories'], [])
         self.assertEqual(observed['cloud_init_stages']['init'],
                          dict(started=True, finished=True, errors=0, warnings=3))
         self.assertEqual(observed['cloud_init_stages']['modules-final'],
@@ -189,6 +211,16 @@ class ProvisionTests(unittest.TestCase):
         public = json.dumps(vm.public_failure(error))
         self.assertNotIn('PRIVATE', public)
         self.assertIn('"warnings": 3', public)
+        files['/run/cloud-init/status.json'] = json.dumps({'v1': {
+            'modules-final': {'start': 1, 'finished': 2,
+                'recoverable_errors': {'WARNING': ['Temporary failure resolving PRIVATE_HOST']}}}})
+        observed = json.loads(self.remote_probe(files, bootstrap=True))
+        self.assertEqual(observed['cloud_init_status'], 'done')
+        self.assertEqual(observed['cloud_init_error_count'], 0)
+        self.assertEqual(observed['cloud_init_warning_count'], 1)
+        self.assertEqual(observed['warning_categories'], ['apt_dns_failure'])
+        self.assertEqual(observed['error_categories'], [])
+        self.assertTrue(observed['bootstrap_complete'])
 
     def test_public_failure_has_fixed_labels_and_bounded_probe_evidence_only(self):
         error = vm.Unavailable('guest_bootstrap_timeout')
