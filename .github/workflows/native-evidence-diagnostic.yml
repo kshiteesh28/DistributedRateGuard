@@ -19,8 +19,8 @@ jobs:
         run: |
           python3 - <<'PYREPORTS'
           import hashlib, io, json, os, urllib.error, urllib.parse, urllib.request, zipfile
-          artifact_id=16525995112
-          expected='e6ea0d0b33b4ce998b489e325eac2a0efc459f7833f7dfb71db6844c1766345b'
+          artifact_id=16596483065
+          expected='3ea0ea6c364e91453fa26f5923bbf03882a085a0ffdabe1e7612f4a9a31df91b'
           class NoRedirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self, *args): return None
           url='https://api.github.com/repos/'+os.environ['GH_REPOSITORY']+'/actions/artifacts/'+str(artifact_id)+'/zip'
@@ -42,7 +42,7 @@ jobs:
                   data.extend(chunk)
                   assert len(data)<=16*1024*1024
           assert hashlib.sha256(data).hexdigest()==expected
-          selected=('build/runtime-smoke/history-report.json','build/runtime-smoke/history-command-result.json','build/runtime-smoke/supervisor-result.json','build/runtime-smoke/acceptance-manifest.json')
+          selected=('build/strict-correctness/campaign-result.json','build/strict-correctness/epoch-00-n1/result.json','build/strict-correctness/epoch-00-n1/history-report.json','build/runtime-smoke/closed-manifest.json')
           with zipfile.ZipFile(io.BytesIO(data)) as archive:
               assert len(archive.infolist())<=4096
               for name in selected:
@@ -51,7 +51,7 @@ jobs:
                       print(json.dumps({'diagnostic_only':True,'missing':name}));continue
                   assert entry.file_size<=1024*1024 and not entry.is_dir()
                   value=json.loads(archive.read(entry))
-                  print(json.dumps({'diagnostic_only':True,'run_id':48788916715,'artifact_id':artifact_id,'file':name,'evidence':value},sort_keys=True))
+                  print(json.dumps({'diagnostic_only':True,'run_id':48927876579,'artifact_id':artifact_id,'file':name,'evidence':value},sort_keys=True))
               for entry in archive.infolist():
                   name=entry.filename
                   if name.startswith('build/runtime-smoke/histories/') and name.endswith('.ndjson'):
