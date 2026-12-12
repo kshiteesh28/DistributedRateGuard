@@ -309,11 +309,12 @@ class WorkloadTests(unittest.TestCase):
 
     def test_population_and_response_gates(self):
         rows = list(trace.performance())
-        observations = [{'ordinal': r['ordinal'], 'delivered': True, 'adapter_receipt_ns': r['arrival_ns'], 'delivery_delay_ns': 0, 'terminal_ns': r['arrival_ns'] + 1_000_000, 'outcome': 'ALLOW'} for r in rows]
+        observations = [{'ordinal': r['ordinal'], 'delivered': True, 'adapter_receipt_ns': r['arrival_ns'], 'delivery_delay_ns': 0, 'terminal_ns': r['arrival_ns'] + 1_000_000, 'outcome': 'ALLOW', 'measurement': 'first_terminal_admission_v1', 'adapter_final_outcome': 'FORWARDED'} for r in rows]
         self.assertEqual(report.evaluate(rows, observations)['verdict'], 'PASS')
         # Fast errors keep a fast p99 but fail service acceptance.
         for row in observations:
             row['outcome'] = 'ERROR'
+            row['adapter_final_outcome'] = 'UNAVAILABLE'
         result = report.evaluate(rows, observations)
         self.assertEqual(result['latency']['p99_ns'], 1_000_000)
         self.assertFalse(result['gates']['timely_terminal'])
@@ -353,3 +354,4 @@ class ReplayTests(unittest.TestCase):
 from collections import Counter
 if __name__ == '__main__':
     unittest.main()
+

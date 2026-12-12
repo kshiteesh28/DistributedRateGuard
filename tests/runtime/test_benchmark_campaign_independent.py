@@ -19,6 +19,7 @@ class IndependentBenchmarkGateTests(unittest.TestCase):
     def fixture(self, workload='performance', replicas=3):
         measured = 300000 if workload == 'performance' else 66000
         frozen = dict(workload=workload, replicas=replicas, measured=measured,
+                      measurement='first_terminal_admission_v1',
                       scheduled=450000 if workload == 'performance' else 99000,
                       source_revision='a' * 40, image_digest='sha256:' + 'b' * 64)
         digest = hashlib.sha256(subject.canonical(frozen)).hexdigest()
@@ -38,6 +39,7 @@ class IndependentBenchmarkGateTests(unittest.TestCase):
                 counts=dict(scheduled=measured, delivered=measured, missed=0, responded=measured,
                             timely_allow_or_limited=measured, timed_out=0, quota_limited=0,
                             dependency_errors=0, cancelled=0), outcomes={'ALLOW': measured},
+                measurement='first_terminal_admission_v1',adapter_final_outcomes={'FORWARDED':measured},
                 conforming_offered={'conforming-a': 3000, 'conforming-b': 3000, 'hot': 60000} if workload == 'service' else {},
                 conforming_timely_allow={'conforming-a': 3000, 'conforming-b': 3000, 'hot': 6000} if workload == 'service' else {}))
         return frozen, records
@@ -90,6 +92,7 @@ class IndependentBenchmarkGateTests(unittest.TestCase):
         run['counts'].update(delivered=298499, missed=1501, responded=298499,
                              timely_allow_or_limited=298499)
         run['outcomes'] = {'ALLOW': 298499}
+        run['adapter_final_outcomes'] = {'FORWARDED':298499}
         run['gates']['delivery'] = False
         run['verdict'] = 'FAIL'
         self.assertEqual(subject.aggregate(frozen, records)['verdict'], 'FAIL')
@@ -103,6 +106,7 @@ class IndependentBenchmarkGateTests(unittest.TestCase):
             if outcome == 'CANCELLED':
                 run['counts']['responded'] = 296999
             run['outcomes'] = {'ALLOW': 296999, outcome: 3001}
+            run['adapter_final_outcomes'] = {'FORWARDED':296999,outcome:3001}
             run['gates']['timely_terminal'] = False
             run['verdict'] = 'FAIL'
             self.assertEqual(subject.aggregate(frozen, records)['verdict'], 'FAIL')
@@ -204,7 +208,7 @@ class IndependentBenchmarkGateTests(unittest.TestCase):
                 collected, cleaned = 0, 0
                 def provenance(self):
                     return image, {}, {'cpu_count': 1 if self.collected < 5 else 2}
-                def collect(self, output, workload, replicas, seconds):
+                def collect(self, output, workload, replicas, seconds, capacity_verification=None):
                     self.collected += 1
                     output.mkdir(mode=0o700)
                     result = dict(verdict='PASS', scope='single_benchmark_run', workload=workload,

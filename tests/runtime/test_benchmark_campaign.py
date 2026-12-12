@@ -22,12 +22,14 @@ class CampaignArtifactTests(unittest.TestCase):
         trace = [dict(ordinal=i, measured=True) for i in range(3)]
         trace_bytes = b''.join(campaign.canonical(row) for row in trace)
         frozen = dict(workload='performance', replicas=3, source_revision='6' * 40,
+            measurement='first_terminal_admission_v1',
             image_digest=image, image_manifest_sha256='7' * 64, scheduled=3, measured=3,
             routing='uniform', warmup_ns=30_000_000_000, measurement_ns=60_000_000_000,
             automatic_retries=0, schedule_sha256=hashlib.sha256(trace_bytes).hexdigest(),
             host_observation={'native_observation': {'clock_identity': {'boot_uuid': '8' * 32}}})
         report = dict(verdict='PASS', counts={'scheduled': 3, 'delivered': 3, 'responded': 3, 'timely_allow_or_limited': 3},
             outcomes={'ALLOW': 3}, latency={'p50_ns': 1, 'p95_ns': 2, 'p99_ns': 3},
+            measurement='first_terminal_admission_v1', adapter_final_outcomes={'FORWARDED': 3},
             generator_delay_p99_ns=0, gates={'delivery': True, 'timely_terminal': True, 'latency': True},
             conforming_offered={}, conforming_timely_allow={})
         result = dict(scope='single_benchmark_run', workload='performance', replicas=3, attempts=3,
@@ -39,6 +41,11 @@ class CampaignArtifactTests(unittest.TestCase):
         acceptance = dict(mode='strict', policy={'mode': 'strict', 'tenants': campaign.strict_tenants('performance')},
             budget_bytes=10000, epoch_id=epoch, domain_id=domain, authority_incarnation=authority,
             policy_digest=policy, attempts=[{'attempt_id': str(i)} for i in range(3)], not_delivered_attempt_ids=[])
+        acceptance['producers']=[dict(file='authority',owner=2,index=0,capacity=3)]
+        for slot in range(3):
+            acceptance['producers'].append(dict(file=f'replica{slot:02d}',owner=3,index=slot,capacity=3))
+            acceptance['producers'].extend(dict(file=f'adapter{slot:02d}',owner=owner,index=slot,capacity=3)
+                                           for owner in (1,4,5))
         plan = dict(epoch_id=epoch, authority_incarnation=authority, domain_id=domain, policy_digest=policy,
             containers=[{'image': image}])
         closed = {'manifest': {key: plan[key] for key in ('epoch_id', 'authority_incarnation', 'domain_id', 'policy_digest')}}
@@ -54,9 +61,14 @@ class CampaignArtifactTests(unittest.TestCase):
         for name, value in files.items():
             (path / name).write_text(json.dumps(value))
         (path / 'frozen.jsonl').write_bytes(trace_bytes)
-        (path / 'observations.ndjson').write_bytes(b''.join(campaign.canonical(dict(ordinal=i, delivered=True, attempt_id=str(i))) for i in range(3)))
+        (path / 'observations.ndjson').write_bytes(b''.join(campaign.canonical(dict(ordinal=i, delivered=True, attempt_id=str(i),
+            measurement='first_terminal_admission_v1', adapter_final_outcome='FORWARDED')) for i in range(3)))
         (path / 'witness-journal.v1').write_bytes(b'synthetic, not a native journal')
         (path / 'histories').mkdir()
+        for producer in acceptance['producers']:
+            raw=path/'histories'/producer['file']/'events.ndjson'
+            raw.parent.mkdir(exist_ok=True)
+            raw.write_text('synthetic raw bytes; not executable history evidence\n')
         return frozen, report, trace
 
     def change(self, path, name, callback):
@@ -68,8 +80,12 @@ class CampaignArtifactTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
             frozen, report, trace = self.fixture(path)
-            with mock.patch.object(campaign, 'rows', return_value=trace), mock.patch.object(campaign, 'evaluate', return_value=report):
+            # Deliberately fake raw bytes exercise artifact joins only. Actual
+            # independent parser rejection is tested separately without a mock.
+            with mock.patch.object(campaign, 'rows', return_value=trace), mock.patch.object(campaign, 'evaluate', return_value=report), \
+                 mock.patch.object(campaign, 'recheck_history') as recheck:
                 value = campaign.qualify_run(path, frozen)
+            recheck.assert_called_once()
             self.assertTrue(value['evidence_complete'])
             self.assertEqual(value['counts']['timed_out'], 0)
             self.assertEqual(value['counts']['missed'], 0)
@@ -158,7 +174,8 @@ class NativeCleanupTests(unittest.TestCase):
 class RealFrozenServiceEvaluationTests(unittest.TestCase):
     def observations(self, trace):
         return [dict(ordinal=row['ordinal'], delivered=True, adapter_receipt_ns=0,
-                     delivery_delay_ns=0, terminal_ns=1_000_000, outcome='ALLOW') for row in trace]
+                     delivery_delay_ns=0, terminal_ns=1_000_000, outcome='ALLOW',
+                     measurement='first_terminal_admission_v1',adapter_final_outcome='FORWARDED') for row in trace]
 
     def test_errors_timeout_and_generator_misses_keep_required_denominators(self):
         trace = list(campaign.service(3))
@@ -167,9 +184,9 @@ class RealFrozenServiceEvaluationTests(unittest.TestCase):
         for ordinal in measured[:400]:
             observations[ordinal]['delivered'] = False
         for ordinal in measured[400:1400]:
-            observations[ordinal].update(outcome='UNAVAILABLE')
+            observations[ordinal].update(outcome='UNAVAILABLE',adapter_final_outcome='UNAVAILABLE')
         for ordinal in measured[1400:2400]:
-            observations[ordinal]['terminal_ns'] = None
+            observations[ordinal].update(terminal_ns=None,adapter_final_outcome='DEADLINE_EXCEEDED')
         report = campaign.evaluate(trace, observations, 'service', False)
         counts = campaign.published_counts(report)
         self.assertEqual(counts['scheduled'], 66000)
@@ -195,6 +212,7 @@ class CampaignExecutionTests(unittest.TestCase):
         (root / 'image.json').write_text(json.dumps(image))
         (root / 'host.json').write_text(json.dumps({'schema_version': 1} if notes is None else notes))
         frozen = dict(workload='performance', replicas=3, measured=300000, scheduled=450000, source_revision=image['source_commit'],
+            measurement='first_terminal_admission_v1',
             image_digest=image['image_id'], image_manifest_sha256=campaign.sha(root / 'image.json'),
             host_manifest_sha256=campaign.sha(root / 'host.json'))
         state = {'collected': 0, 'cleaned': 0, 'contexts': []}
@@ -203,7 +221,7 @@ class CampaignExecutionTests(unittest.TestCase):
                 if preflight_fault:
                     raise campaign.CampaignError('synthetic_preflight_failure')
                 return image, {'tool': 'c' * 64}, {'actual': 'synthetic host'}
-            def collect(self, directory, workload, replicas, seconds):
+            def collect(self, directory, workload, replicas, seconds, capacity_verification=None):
                 state['collected'] += 1
                 directory.mkdir()
                 value = {'verdict': 'PASS'}
@@ -230,7 +248,8 @@ class CampaignExecutionTests(unittest.TestCase):
                 source_revision=manifest['source_revision'], image_digest=manifest['image_digest'], history_verdict='PASS',
                 gates={'delivery': True, 'timely_terminal': True, 'latency': True},
                 counts={'scheduled': 300000, 'delivered': 300000, 'responded': 300000, 'timely_allow_or_limited': 300000},
-                outcomes={'ALLOW': 300000}, latency={'p50_ns': 1, 'p95_ns': 2, 'p99_ns': 3})
+                outcomes={'ALLOW': 300000}, measurement='first_terminal_admission_v1',
+                adapter_final_outcomes={'FORWARDED':300000}, latency={'p50_ns': 1, 'p95_ns': 2, 'p99_ns': 3})
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.object(campaign, 'freeze', return_value=frozen))
             qualifier = stack.enter_context(mock.patch.object(campaign, 'qualify_run', side_effect=qualify))

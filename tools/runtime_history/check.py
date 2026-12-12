@@ -21,6 +21,15 @@ class EvidenceError(ValueError):
     pass
 
 
+class IncompleteEvidence(EvidenceError):
+    """Required observations are unavailable; no safety conclusion is possible."""
+
+
+def complete(condition, reason):
+    if not condition:
+        raise IncompleteEvidence(reason)
+
+
 def require(condition, reason):
     if not condition:
         raise EvidenceError(reason)
@@ -72,6 +81,117 @@ def load_json(path):
     return json.loads(Path(path).read_text(), object_pairs_hook=pairs)
 
 
+def clock_identity(value):
+    """Independent normalization of D4 clock evidence, never a live clock probe."""
+    keys = {'boot_uuid', 'namespace_device', 'namespace_inode', 'clock_id',
+            'monotonic_offset_seconds', 'monotonic_offset_nanoseconds',
+            'boottime_offset_seconds', 'boottime_offset_nanoseconds'}
+    complete(type(value) is dict and set(value) == keys, 'clock provenance missing/incomplete')
+    complete(type(value['boot_uuid']) is str and
+             re.fullmatch('[0-9a-f]{32}', value['boot_uuid']) and
+             any(bytes.fromhex(value['boot_uuid'])), 'clock boot provenance unavailable')
+    result = {'boot_uuid': value['boot_uuid']}
+    for key in keys - {'boot_uuid'}:
+        item = value[key]
+        complete(type(item) in (int, str), 'clock provenance invalid type')
+        encoded = str(item)
+        complete(re.fullmatch('-?(0|[1-9][0-9]{0,19})', encoded) and encoded != '-0',
+                 'clock provenance invalid encoding')
+        number = int(encoded)
+        if key.endswith('_seconds'):
+            valid = -(1 << 63) <= number < (1 << 63)
+        elif key.endswith('_nanoseconds'):
+            valid = 0 <= number < SCALE
+        elif key == 'clock_id':
+            valid = number == 1
+        else:
+            valid = 0 < number < (1 << 64)
+        complete(valid, 'clock provenance invalid range')
+        result[key] = number
+    return result
+
+
+def runtime_provenance(manifest, plan_path, closed_path):
+    """Join frozen launch and native CLOSED evidence before runtime conclusions.
+
+    Evidence files are trusted recorded observations, not a hostile-host proof.
+    Neither virtual-time fixtures nor a caller's Boolean can replace this join.
+    """
+    require(type(manifest) is dict, 'invalid runtime manifest')
+    complete(plan_path is not None and closed_path is not None, 'runtime provenance files required')
+    values = []
+    for path in (plan_path, closed_path):
+        complete(Path(path).is_file(), 'runtime provenance file unavailable')
+        require(Path(path).stat().st_size <= 4 * 1024 * 1024, 'runtime provenance file cap')
+        values.append(load_json(path))
+    plan, envelope = values
+    require(type(plan) is dict and type(envelope) is dict, 'invalid runtime provenance objects')
+    native = envelope.get('manifest')
+    complete(type(native) is dict, 'native closed manifest unavailable')
+    require(plan.get('schema_version') == 1 and native.get('phase') == 'CLOSED',
+            'runtime provenance schema/phase contradiction')
+    for key, size in (('epoch_id', 16), ('policy_digest', 32), ('authority_incarnation', 16)):
+        complete(all(key in value for value in (manifest, plan, native)), 'runtime binding missing:' + key)
+        require(any(fixed(manifest[key], size)) and manifest[key] == plan[key] == native[key],
+                'runtime binding contradiction:' + key)
+    common = clock_identity(plan.get('clock_identity'))
+    complete(clock_identity(native.get('clock_identity')) == common, 'native clock provenance mismatch')
+    frozen, observed = plan.get('containers'), native.get('participants')
+    complete(type(frozen) is list and frozen and type(observed) is list and observed,
+             'participant provenance inventory unavailable')
+    require(len(frozen) <= 1024 and len(observed) <= 1024, 'participant provenance cap')
+    def roster(rows, native_rows):
+        result = {}
+        for row in rows:
+            require(type(row) is dict, 'invalid participant provenance')
+            complete(all(key in row for key in ('participant_id', 'role', 'slot_id', 'incarnation')),
+                     'participant provenance fields missing')
+            name, role = row['participant_id'], row['role']
+            require(type(name) is str and 0 < len(name) <= 128 and
+                    re.fullmatch('[A-Za-z0-9_.-]+', name) and name not in result,
+                    'duplicate/invalid participant identity')
+            require(type(role) is str and role in
+                    (('AUTHORITY', 'WITNESS', 'REPLICA', 'ADAPTER') if native_rows else
+                     ('authority', 'witness', 'replica', 'adapter')), 'invalid participant role')
+            slot = policy_number(row['slot_id'])
+            require(slot <= 7 and any(fixed(row['incarnation'], 16)), 'invalid participant slot/incarnation')
+            if native_rows:
+                complete(clock_identity(row.get('clock_identity')) == common,
+                         'participant clock provenance mismatch:' + name)
+            result[name] = (role.lower(), slot, row['incarnation'])
+        return result
+    expected, actual = roster(frozen, False), roster(observed, True)
+    require(expected == actual, 'participant provenance roster contradiction')
+    replica_slots = [slot for role, slot, _ in expected.values() if role == 'replica']
+    require(len(set(replica_slots)) == len(replica_slots), 'duplicate replica provenance slot')
+    roles = Counter(value[0] for value in expected.values())
+    require(roles['authority'] == roles['witness'] == 1 and
+            1 <= roles['replica'] <= 8 and 1 <= roles['adapter'] <= 8,
+            'participant provenance topology contradiction')
+    for name, (role, slot, incarnation) in expected.items():
+        if role == 'authority':
+            require(incarnation == manifest['authority_incarnation'], 'authority provenance contradiction')
+        if role not in ('replica', 'adapter'):
+            require(slot == 0, 'non-slotted participant contradiction')
+    adapter_indices = {}
+    for producer in manifest['producers']:
+        require(producer['file'] in expected, 'unregistered history participant')
+        role, slot, _ = expected[producer['file']]
+        owner = producer['owner']
+        require((role == 'authority' and owner == 2 and producer['index'] == 0) or
+                (role == 'replica' and owner == 3 and producer['index'] == slot) or
+                (role == 'adapter' and owner in (1, 4, 5) and
+                 type(producer['index']) is int and 0 <= producer['index'] < 8),
+                'history participant ownership contradiction')
+        if role == 'adapter':
+            previous = adapter_indices.setdefault(producer['file'], producer['index'])
+            require(previous == producer['index'], 'adapter producer index contradiction')
+    return {'clock_identity': common,
+            'launch_plan_sha256': hashlib.sha256(Path(plan_path).read_bytes()).hexdigest(),
+            'closed_manifest_sha256': hashlib.sha256(Path(closed_path).read_bytes()).hexdigest(),
+            'participants': len(expected)}
+
+
 def read_history(path, manifest, roster, expected_budget=None, reader_path=None):
     """Recompute frozen RGHIST01 checksums including implicit unused slots."""
     require(Path(path).stat().st_size <= MAX_BYTES, "history exceeds resource cap")
@@ -101,10 +221,12 @@ def read_history(path, manifest, roster, expected_budget=None, reader_path=None)
                 require(expected is not None and all(expected[k] == row[k] for k in ('tenant_id', 'operation_id')), "selector mismatch")
             else:
                 raise EvidenceError("unknown history row")
-    require(header is not None, "missing header")
+    complete(header is not None, "missing header")
     require(number(header['schema_version'], 32) == 1 and header['epoch_id'] == manifest['epoch_id'] and header['policy_digest'] == manifest['policy_digest'], "header binding mismatch")
     expected = {(r['owner'], r['index']): r['capacity'] for r in roster}
-    require(len(expected) == len(roster) and expected.keys() == producers.keys(), "expected producer inventory mismatch")
+    require(len(expected) == len(roster), "duplicate expected producer")
+    require(not (producers.keys() - expected.keys()), "unexpected producer inventory")
+    complete(expected.keys() == producers.keys(), "missing expected producer inventory")
     extent = 97 + sum(39 + 51 * number(cap) for cap in expected.values())
     require(97 <= header['budget_bytes'] <= MAX_BYTES and extent < MAX_BYTES and extent <= header['budget_bytes'] and header['planned_bytes'] == extent, "bad extent/budget")
     require(header['budget_bytes'] == (manifest['budget_bytes'] if expected_budget is None else expected_budget), "expected budget mismatch")
@@ -115,12 +237,16 @@ def read_history(path, manifest, roster, expected_budget=None, reader_path=None)
         cap = number(p['capacity'])
         count = number(p['reserved_count'])
         require(cap == expected[key] and cap > 0 and count <= cap, "capacity mismatch")
-        require(p['sealed'] is True and p['incomplete'] is False and number(p['published_count']) == count, "unsealed/incomplete producer")
-        require(len(slots) == count and (not slots or min(slots) == 1 and max(slots) == count), "unpublished/reservation gap")
+        require(type(p['sealed']) is bool and type(p['incomplete']) is bool, "invalid producer completeness flags")
+        require(number(p['published_count']) <= count and len(slots) <= count, "producer count contradiction")
+        complete(p['sealed'] and not p['incomplete'] and p['published_count'] == count, "unsealed/incomplete producer")
+        complete(len(slots) == count and (not slots or min(slots) == 1 and max(slots) == count), "unpublished/reservation gap")
         hbytes = bytearray(b'RGPS1' + u(owner, 1) + u(index, 4) + u(cap) + u(count) + u(count) + flag(p['sealed']) + flag(p['incomplete']))
         for seq in range(1, count + 1):
             e = slots[seq]
-            require(e['status'] == 2 and 1 <= e['stage'] <= 6 and 0 <= e['outcome'] <= 7, "invalid/unpublished event")
+            require(e['status'] in (1, 2, 3), "invalid event status")
+            complete(e['status'] == 2, "reserved unpublished event")
+            require(1 <= e['stage'] <= 6 and 0 <= e['outcome'] <= 7, "invalid event")
             require(owner == (1, 2, 3, 4, 4, 5)[e['stage'] - 1], "stage owner mismatch")
             payload = b'RGEV1' + u(e['stage'], 1) + u(e['outcome'], 1) + fixed(e['attempt_id'], 16) + u(e['timestamp_ns']) + u(e['cost_units'])
             require(fnv(payload) == e['checksum64'], "event checksum mismatch")
@@ -131,7 +257,9 @@ def read_history(path, manifest, roster, expected_budget=None, reader_path=None)
         require(fnv(hbytes) == p['seal_checksum64'], "producer checksum mismatch")
         seals += u(owner, 1) + u(index, 4) + u(cap) + u(p['seal_checksum64'])
     checksum = fnv(b'RGRN1' + u(1, 4) + fixed(header['epoch_id'], 16) + fixed(header['policy_digest'], 32) + u(len(producers), 4) + u(extent) + u(header['budget_bytes']) + seals + flag(header['complete']))
-    require(header['complete'] is True and checksum == header['checksum64'], "snapshot checksum/incomplete")
+    require(type(header['complete']) is bool, "invalid snapshot completeness flag")
+    complete(header['complete'], "incomplete snapshot")
+    require(checksum == header['checksum64'], "snapshot checksum mismatch")
     if reader_path is not None:
         # The existing independently implemented C++ binary reader must agree.
         # Re-encoding preserves checksums; it never repairs or recalculates them.
@@ -162,7 +290,8 @@ class Reader:
         self.data, self.pos = data, 0
 
     def raw(self, n):
-        require(0 <= n <= len(self.data) - self.pos, "truncated journal")
+        require(n >= 0, "negative journal extent")
+        complete(n <= len(self.data) - self.pos, "truncated journal")
         result = self.data[self.pos:self.pos + n]
         self.pos += n
         return result
@@ -265,7 +394,106 @@ def read_journal(path, manifest):
     return genesis, commits
 
 
-def evaluate(manifest, history_paths, journal_path, reader_path=None):
+def observation_binding(manifest, stages, path):
+    """Check independent native observations against recorded owner stages.
+
+    Native receipt/terminal samples are owned by the workload adapter. The
+    first_terminal_admission_v1 marker binds terminal exactly to Stage4 and
+    reports backend results separately. Legacy post-HandlePrepared samples
+    include backend execution and cannot establish exact admission latency.
+    These JSON artifacts do not authenticate a hostile host or independently
+    recreate the source-owned initial receipt sample.
+    """
+    complete(Path(path).is_file(), 'native observations unavailable')
+    require(Path(path).stat().st_size <= MAX_BYTES, 'observation artifact cap')
+    attempts, seen = manifest['attempts'], set()
+    missed = set(manifest.get('not_delivered_attempt_ids', []))
+    delivered, measurements, final_outcomes = 0, set(), Counter()
+    with Path(path).open() as stream:
+        for line in iter(lambda: stream.readline(16385), ''):
+            require(len(line.encode()) <= 16384 and len(seen) < len(attempts), 'observation row/count cap')
+            observation = json.loads(line, object_pairs_hook=pairs)
+            require(type(observation) is dict and type(observation.get('ordinal')) is int and
+                    0 <= observation['ordinal'] < len(attempts) and observation['ordinal'] not in seen and
+                    type(observation.get('delivered')) is bool, 'invalid/duplicate observation inventory')
+            ordinal = observation['ordinal']; seen.add(ordinal)
+            attempt = attempts[ordinal]; aid = attempt['attempt_id']
+            require(observation['delivered'] == (aid not in missed), 'observation delivery contradicts manifest')
+            if not observation['delivered']:
+                continue
+            delivered += 1
+            complete(all(key in observation for key in ('attempt_id', 'adapter_receipt_ns',
+                     'terminal_ns', 'delivery_delay_ns', 'outcome')), 'native observation fields incomplete')
+            require(observation.get('attempt_id') == aid, 'observation attempt identity contradiction')
+            receipt = number(observation.get('adapter_receipt_ns'))
+            terminal, cancellation = observation.get('terminal_ns'), observation.get('cancellation_ns')
+            complete(terminal is not None, 'native terminal observation unavailable')
+            terminal = number(terminal)
+            require(terminal >= receipt and number(observation.get('delivery_delay_ns')) >= 0,
+                    'observation time contradiction')
+            if cancellation is not None:
+                require(number(cancellation) >= receipt, 'observation cancellation before receipt')
+            row = stages.get(aid, {})
+            complete(1 in row and 4 in row, 'observation owner-stage evidence incomplete')
+            marker = observation.get('measurement', 'post_handle_v1')
+            require(marker in ('post_handle_v1', 'first_terminal_admission_v1'), 'unknown observation measurement')
+            measurements.add(marker)
+            exact = marker == 'first_terminal_admission_v1'
+            require(row[1]['timestamp_ns'] <= receipt <= row[4]['timestamp_ns'] <= terminal and
+                    (terminal == row[4]['timestamp_ns'] if exact else
+                     all(event['timestamp_ns'] <= terminal for event in row.values())),
+                    'observation timestamps contradict owner stages')
+            outcome = observation.get('outcome')
+            mapping = {'ALLOW': 1, 'LIMITED': 2, 'INVALID': 3, 'UNAUTHENTICATED': 4, 'OVERLOADED': 6}
+            require(outcome in (*mapping, 'UNAVAILABLE', 'ERROR', 'TIMEOUT', 'CANCELLED'),
+                    'invalid observation outcome')
+            if outcome in mapping:
+                require(row[4]['outcome'] == mapping[outcome], 'observation outcome contradicts receipt')
+            else:
+                # Backend failure may follow a valid ALLOW; no refund follows.
+                require(row[4]['outcome'] in (1, 5, 7), 'observation error contradicts receipt')
+            if exact:
+                complete('adapter_final_outcome' in observation, 'final adapter outcome unavailable')
+                final = observation['adapter_final_outcome']
+                allowed = {'ALLOW': {'FORWARDED', 'BACKEND_FAILURE', 'INCOMPLETE_HISTORY'},
+                           'LIMITED': {'LIMITED'}, 'INVALID': {'INVALID'},
+                           'UNAUTHENTICATED': {'UNAUTHENTICATED'}, 'OVERLOADED': {'OVERLOADED'},
+                           'UNAVAILABLE': {'UNAVAILABLE', 'FORBIDDEN', 'INCOMPLETE_HISTORY'},
+                           'TIMEOUT': {'DEADLINE_EXCEEDED'}, 'CANCELLED': {'CANCELLED'}, 'ERROR': set()}
+                require(type(final) is str and final in allowed[outcome], 'final adapter outcome contradicts admission')
+                complete(final != 'INCOMPLETE_HISTORY', 'final adapter reports incomplete history')
+                require((outcome == 'CANCELLED' and cancellation == terminal) or
+                        (outcome != 'CANCELLED' and cancellation is None), 'exact cancellation sample contradiction')
+                final_outcomes[final] += 1
+                if final == 'FORWARDED':
+                    complete(5 in row and 6 in row, 'forwarded observation missing backend evidence')
+                if final == 'BACKEND_FAILURE':
+                    complete(5 in row, 'backend failure missing invocation evidence')
+                    require(6 not in row, 'backend failure contradicts completed stage')
+            elif outcome == 'ALLOW':
+                complete(5 in row and 6 in row, 'forwarded observation missing backend evidence')
+            if outcome == 'LIMITED':
+                require(5 not in row and 6 not in row, 'limited observation has backend effects')
+    complete(len(seen) == len(attempts), 'native observation inventory incomplete')
+    digest = hashlib.sha256()
+    with Path(path).open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+    exact = delivered > 0 and measurements == {'first_terminal_admission_v1'}
+    return dict(status='CONSISTENT', observations_sha256=digest.hexdigest(),
+                delivered=delivered, missed=len(missed),
+                measurement='first_terminal_admission_v1' if exact else 'legacy_or_mixed_post_handle_v1',
+                final_adapter_outcomes=dict(final_outcomes),
+                exact_admission_response_latency='SAMPLED_AT_FIRST_TERMINAL_ADMISSION' if exact else 'NOT_ESTABLISHED',
+                limitation='Ordering/outcome consistency does not authenticate host-controlled artifacts or independently reproduce the initial receipt sample.')
+
+
+def evaluate(manifest, history_paths, journal_path, reader_path=None, observations_path=None):
+    """Check supplied integer-time histories; runtime provenance is a separate join.
+
+    The pure fixture/oracle entry point deliberately cannot claim runtime safety.
+    The CLI adds the mandatory frozen/native provenance join before promotion.
+    """
     require(manifest['schema_version'] == 1 and manifest.get('mode', 'strict') == 'strict', "unsupported manifest")
     attempts = manifest['attempts']
     require(0 < len(attempts) <= 1_000_000, "attempt count cap")
@@ -302,7 +530,9 @@ def evaluate(manifest, history_paths, journal_path, reader_path=None):
     require(len(not_delivered) == len(not_delivered_ids), 'duplicate non-delivered attempt')
     inventory = manifest['producers']
     require(len({(p['owner'], p['index']) for p in inventory}) == len(inventory), 'duplicate global producer identity')
-    require(set(history_paths) == {p['file'] for p in inventory}, "process history inventory mismatch")
+    expected_files = {p['file'] for p in inventory}
+    require(not (set(history_paths) - expected_files), "unexpected process history inventory")
+    complete(set(history_paths) == expected_files, "missing process history inventory")
     require(97 <= number(manifest['budget_bytes']) <= MAX_BYTES and sum(Path(path).stat().st_size for path in history_paths.values()) + Path(journal_path).stat().st_size <= manifest['budget_bytes'], 'aggregate serialized artifact budget exceeded')
     file_budgets = manifest.get('file_budgets')
     if file_budgets is not None:
@@ -413,7 +643,18 @@ def evaluate(manifest, history_paths, journal_path, reader_path=None):
         else:
             counts['terminal_errors'] += 1
     require(commits, "no real commits: reject-all/empty evidence")
-    return {'schema_version': 1, 'verdict': 'UNKNOWN' if unknown else 'PASS', 'scope': 'strict_runtime_history', 'epoch_id': manifest['epoch_id'], 'counts': dict(counts), 'commits': len(commits), 'model_hash': model_hash.hexdigest(), 'actual_hash': actual_hash.hexdigest(), 'per_tenant': {name: {'evaluated_versions': state[name][0], 'model_hash': hashes[0].hexdigest(), 'actual_hash': hashes[1].hexdigest()} for name, hashes in tenant_hashes.items()}, 'performance_acceptance': 'NOT_EVALUATED'}
+    observations = observation_binding(manifest, stages, observations_path) if observations_path is not None else {'status': 'NOT_EVALUATED'}
+    return {'schema_version': 1, 'verdict': 'UNKNOWN' if unknown else 'PASS', 'scope': 'strict_supplied_timestamp_history', 'runtime_safety_acceptance': 'NOT_EVALUATED', 'epoch_id': manifest['epoch_id'], 'counts': dict(counts), 'commits': len(commits), 'model_hash': model_hash.hexdigest(), 'actual_hash': actual_hash.hexdigest(), 'per_tenant': {name: {'evaluated_versions': state[name][0], 'model_hash': hashes[0].hexdigest(), 'actual_hash': hashes[1].hexdigest()} for name, hashes in tenant_hashes.items()}, 'observation_binding': observations, 'performance_acceptance': 'NOT_EVALUATED'}
+
+
+def evaluate_runtime(manifest, history_paths, journal_path, reader_path, launch_plan,
+                     closed_manifest, observations_path=None):
+    """Independent offline runtime join used identically by CLI and consumers."""
+    provenance = runtime_provenance(manifest, launch_plan, closed_manifest)
+    report = evaluate(manifest, history_paths, journal_path, reader_path, observations_path)
+    report.update(scope='strict_runtime_history', runtime_safety_acceptance=report['verdict'],
+                  provenance=provenance)
+    return report
 
 
 def main():
@@ -422,12 +663,20 @@ def main():
     p.add_argument('--history', action='append', required=True, help='manifest-file-name=local-path')
     p.add_argument('--journal', required=True)
     p.add_argument('--reader', required=True, help='qualified rateguard_history_inspect executable')
+    p.add_argument('--launch-plan', help='frozen source-bound launch plan; required for runtime safety')
+    p.add_argument('--closed-manifest', help='native CLOSED manifest; required for runtime safety')
+    p.add_argument('--observations', help='native workload observations to join to owner stages')
     args = p.parse_args()
     try:
         paths = dict(arg.split('=', 1) for arg in args.history)
         require(len(paths) == len(args.history), "duplicate history input")
-        report = evaluate(load_json(args.manifest), paths, args.journal, args.reader)
-    except (EvidenceError, ValueError, KeyError, OSError, TypeError, StopIteration, subprocess.TimeoutExpired) as error:
+        manifest = load_json(args.manifest)
+        report = evaluate_runtime(manifest, paths, args.journal, args.reader, args.launch_plan,
+                                  args.closed_manifest, args.observations)
+    except (IncompleteEvidence, OSError, subprocess.TimeoutExpired) as error:
+        report = {'schema_version': 1, 'verdict': 'UNKNOWN', 'reason': str(error),
+                  'runtime_safety_acceptance': 'UNKNOWN', 'performance_acceptance': 'NOT_EVALUATED'}
+    except (EvidenceError, ValueError, KeyError, TypeError, StopIteration) as error:
         report = {'schema_version': 1, 'verdict': 'FAIL', 'reason': str(error), 'performance_acceptance': 'NOT_EVALUATED'}
     print(json.dumps(report, sort_keys=True))
     return 0 if report['verdict'] == 'PASS' else 1

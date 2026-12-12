@@ -21,16 +21,16 @@ from types import SimpleNamespace
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
 from loadgen.trace import canonical, performance, service, summarize, policy_tenants
-from report.report import evaluate
+from report.report import evaluate, capacity_verified
 
 RUNS = 5
 HISTORY_CAP = (1 << 30) - 1
 RUN_BYTES_CAP = 2 << 30
 INSTRUMENTATION = 'strict-runtime-history-enabled'
 SCOPE = 'strict_instrumented_benchmark_campaign'
-SERVICE_BLOCKER = 'source_driver_has_no_certified_independent_capacity_knee_input'
+SERVICE_BLOCKER = 'independently_verified_capacity_knee_evidence_required'
 SERVICE_EVIDENCE = dict(requirements=['SRD NFR-002', 'SRD D8', 'AT-22'],
-    status='NOT_EVALUATED', integration='source-only blocker; no caller Boolean override',
+    status='REQUIRED', integration='retained native artifacts independently recalculated; no caller Boolean override',
     required_schema=dict(schema_version=1, scope='independently_measured_capacity_knee',
         source_revision='actual 40-hex commit', image_digest='immutable sha256 image ID',
         host_observation_sha256='frozen actual host observation hash',
@@ -94,9 +94,20 @@ def freeze(workload, replicas, image, image_path, host_manifest, observed_host, 
                                   'unavailable cgroup observations remain unknown'],
                 host_observation_sha256=hashlib.sha256(canonical(observed_host)).hexdigest(),
                 binary_hashes=binary_hashes, instrumentation=INSTRUMENTATION,
+                measurement='first_terminal_admission_v1',
                 generator_sha256=sha(TOOLS / 'loadgen/trace.py'), evaluator_sha256=sha(TOOLS / 'report/report.py'),
                 driver_sha256=sha(TOOLS / 'runtime/release_a.py'),
                 strict_policy_sha256=hashlib.sha256(canonical(strict_tenants(workload))).hexdigest(), **summary)
+
+
+def recheck_history(directory, acceptance, history):
+    """Reexecute the independent oracle; a recorded PASS alone is insufficient."""
+    d = Path(directory)
+    histories = {p['file']: d / f"histories/{p['file']}/events.ndjson" for p in acceptance['producers']}
+    from runtime_history.check import evaluate_runtime
+    independent = evaluate_runtime(acceptance, histories, d / 'witness-journal.v1', None,
+        d / 'launch-plan.json', d / 'closed-manifest.json', d / 'observations.ndjson')
+    need(independent == history, 'independent_raw_history_recalculation_mismatch')
 
 
 def qualify_run(directory, frozen):
@@ -156,7 +167,8 @@ def qualify_run(directory, frozen):
     need(len(observed) == frozen['scheduled'] and set(missed) == set(acceptance.get('not_delivered_attempt_ids', [])) and
          len(missed) == counts.get('not_delivered', 0) and counts.get('offered') == frozen['scheduled'] and
          counts.get('unknown', 0) == 0 and 0 < history.get('commits', 0) <= len(observed), 'history_delivery_inventory_gap')
-    recalculated = evaluate(rows(frozen['workload'], frozen['replicas']), observed, frozen['workload'], False)
+    recalculated = evaluate(rows(frozen['workload'], frozen['replicas']), observed, frozen['workload'],
+        capacity_verification=frozen.get('capacity_binding', {}).get('verification'))
     need(recalculated == saved and result['verdict'] == saved.get('verdict') and
          result.get('performance_acceptance') == saved.get('verdict'), 'benchmark_report_recalculation_mismatch')
     need((d / 'witness-journal.v1').stat().st_size > 0 and
@@ -165,10 +177,19 @@ def qualify_run(directory, frozen):
     artifacts = ('result.json', 'history-report.json', 'history-command-result.json', 'acceptance-manifest.json',
                  'launch-plan.json', 'closed-manifest.json', 'schedule.json', 'benchmark-report.json',
                  'host-observation.json', 'supervisor-result.json', 'frozen.jsonl', 'observations.ndjson', 'witness-journal.v1')
+    producers = {p.get('file') for p in acceptance.get('producers', [])}
+    expected_producers = {'authority'} | {f'{role}{slot:02d}' for role in ('adapter', 'replica') for slot in range(frozen['replicas'])}
+    need(producers == expected_producers, 'raw_history_producer_inventory_mismatch')
+    histories = {name: d / f'histories/{name}/events.ndjson' for name in producers}
+    need(all(path.is_file() and not path.is_symlink() and path.stat().st_size > 0 for path in histories.values()),
+         'raw_history_artifact_missing')
+    recheck_history(d, acceptance, history)
+    artifacts += tuple(f'histories/{name}/events.ndjson' for name in sorted(producers))
     return dict(verdict=saved['verdict'], evidence_complete=True, mode='strict', epoch_id=epoch,
                 authority_incarnation=plan['authority_incarnation'], frozen_sha256=hashlib.sha256(canonical(frozen)).hexdigest(),
                 source_revision=frozen['source_revision'], image_digest=frozen['image_digest'],
                 counts=published_counts(recalculated), outcomes=recalculated['outcomes'], latency=recalculated['latency'],
+                measurement=recalculated['measurement'], adapter_final_outcomes=recalculated['adapter_final_outcomes'],
                 generator_delay_p99_ns=recalculated['generator_delay_p99_ns'], gates=recalculated['gates'],
                 conforming_offered=recalculated['conforming_offered'], conforming_timely_allow=recalculated['conforming_timely_allow'],
                 history_verdict='PASS', commits=history['commits'], artifact_sha256={name: sha(d / name) for name in artifacts})
@@ -185,12 +206,88 @@ def published_counts(report):
             'identity_errors': sum(outcomes.get(key, 0) for key in ('INVALID', 'UNAUTHENTICATED'))}
 
 
+def capacity_binding_valid(frozen):
+    """Structural check of a binding produced only after raw verification."""
+    binding = frozen.get('capacity_binding')
+    if not (frozen.get('workload') == 'service' and frozen.get('replicas') == 3 and
+            type(binding) is dict and type(binding.get('input_sha256')) is dict):
+        return False
+    value, pins = binding.get('verification'), binding['input_sha256']
+    if not capacity_verified(value):
+        return False
+    expected = dict(source_revision=frozen.get('source_revision'), image_digest=frozen.get('image_digest'),
+        host_observation_sha256=frozen.get('host_observation_sha256'), instrumentation=frozen.get('instrumentation'),
+        workload_sha256=frozen.get('schedule_sha256'))
+    return (all(value.get(key) == item and item is not None for key, item in expected.items()) and
+        pins.get('public/capacity-knee-result.json') == value['measurement_artifact_sha256'] and
+        pins.get('public/capacity-frozen-manifest.json') == value.get('frozen_manifest_sha256') and
+        2 < len(pins) <= 256 and all(type(key) is str and type(digest) is str and
+            re.fullmatch('[0-9a-f]{64}', digest) for key, digest in pins.items()))
+
+
+def verify_capacity_binding(public_dir, private_dir, frozen):
+    """One independent raw calculation; summaries and Booleans are insufficient."""
+    need(frozen.get('workload') == 'service' and frozen.get('replicas') == 3,
+         'capacity_evidence_is_service_n3_only')
+    from runtime.capacity_knee import verify_evidence
+    expected = dict(source_revision=frozen['source_revision'], image_digest=frozen['image_digest'],
+        host_observation_sha256=frozen['host_observation_sha256'], instrumentation=frozen['instrumentation'],
+        workload_sha256=frozen['schedule_sha256'])
+    verified = verify_evidence(public_dir, private_dir, expected)
+    need(capacity_verified(verified), 'capacity_measurement_not_qualified')
+    keys = ('scope', 'verdict', 'protocol', 'method_status', 'evidence_recalculated', 'below_capacity_knee',
+            'service_checks_per_second', 'observed_knee_bracket_checks_per_second', 'measurement_artifact_sha256',
+            'frozen_manifest_sha256', *expected)
+    value = {key: verified[key] for key in keys}
+    pins = {'public/capacity-knee-result.json': sha(Path(public_dir) / 'capacity-knee-result.json'),
+            'public/capacity-frozen-manifest.json': sha(Path(public_dir) / 'capacity-frozen-manifest.json')}
+    need(type(verified.get('individual_runs')) is list and len(verified['individual_runs']) == 9,
+         'capacity_complete_run_inventory_required')
+    seen = set()
+    base_files = {'result.json', 'history-report.json', 'history-command-result.json', 'acceptance-manifest.json',
+        'launch-plan.json', 'closed-manifest.json', 'supervisor-result.json', 'host-observation.json',
+        'schedule.json', 'frozen.jsonl', 'observations.ndjson', 'witness-journal.v1'}
+    history_files = {'histories/authority/events.ndjson'} | {
+        f'histories/{role}{slot:02d}/events.ndjson' for role in ('adapter', 'replica') for slot in range(3)}
+    for row in verified['individual_runs']:
+        factor, repeat = row.get('factor'), row.get('repeat')
+        need(type(factor) is int and factor in (1, 2, 4) and type(repeat) is int and 1 <= repeat <= 3 and
+             (factor, repeat) not in seen and type(row.get('artifact_sha256')) is dict and
+             set(row['artifact_sha256']) == base_files | history_files, 'capacity_raw_artifact_inventory_required')
+        seen.add((factor, repeat))
+        for name, digest in row['artifact_sha256'].items():
+            pins[f'private/factor-{factor}-run-{repeat}/{name}'] = digest
+    binding = dict(verification=value, input_sha256=pins)
+    need(capacity_binding_valid(dict(frozen, capacity_binding=binding)), 'capacity_binding_mismatch')
+    return binding
+
+
+def recheck_capacity_binding(binding, public_dir, private_dir):
+    """Hash the same retained inputs after measurement, without replaying nine runs."""
+    need(type(binding) is dict and type(binding.get('input_sha256')) is dict and
+         2 < len(binding['input_sha256']) <= 256, 'capacity_input_pins_missing')
+    for logical, expected in binding['input_sha256'].items():
+        prefix, relative = logical.split('/', 1)
+        need(prefix in ('public', 'private') and type(expected) is str and
+             re.fullmatch('[0-9a-f]{64}', expected), 'capacity_input_pin_invalid')
+        base = Path(public_dir if prefix == 'public' else private_dir).resolve(strict=True)
+        path = base / relative
+        need(not Path(relative).is_absolute() and '..' not in Path(relative).parts and
+             path == path.resolve(strict=True) and path.is_file() and not path.is_symlink(), 'capacity_input_path_invalid')
+        need(sha(path) == expected, 'capacity_evidence_changed_after_verification')
+
+
 def valid_measurement(run, frozen):
     """Validate the exported summary boundary as well as the native reader path."""
     gates, counts, outcomes, latency = (run.get(key) for key in ('gates', 'counts', 'outcomes', 'latency'))
     keys = ({'delivery', 'timely_terminal', 'latency'} if frozen['workload'] == 'performance' else
             {'delivery', 'timely_terminal', 'below_independent_capacity_knee', 'conforming-a', 'conforming-b'})
-    if not (type(gates) is dict and set(gates) == keys and all(type(v) is bool for v in gates.values()) and
+    final = run.get('adapter_final_outcomes')
+    final_labels = {'FORWARDED', 'LIMITED', 'UNAVAILABLE', 'OVERLOADED', 'INVALID', 'UNAUTHENTICATED',
+                    'FORBIDDEN', 'DEADLINE_EXCEEDED', 'CANCELLED', 'BACKEND_FAILURE', 'INCOMPLETE_HISTORY'}
+    if not (run.get('measurement') == 'first_terminal_admission_v1' and
+            type(final) is dict and set(final) <= final_labels and all(type(v) is int and v >= 0 for v in final.values()) and
+            type(gates) is dict and set(gates) == keys and all(type(v) is bool for v in gates.values()) and
             type(counts) is dict and type(outcomes) is dict and type(latency) is dict):
         return False
     required = ('scheduled', 'delivered', 'responded', 'timely_allow_or_limited')
@@ -199,7 +296,8 @@ def valid_measurement(run, frozen):
             counts['scheduled'] == frozen['measured'] == counts['delivered'] + counts.get('missed', 0) and
             counts['timely_allow_or_limited'] <= counts['delivered'] and counts['responded'] <= counts['delivered'] and
             set(outcomes) <= {'ALLOW', 'LIMITED', 'INVALID', 'UNAUTHENTICATED', 'UNAVAILABLE', 'OVERLOADED', 'ERROR', 'TIMEOUT', 'CANCELLED'} and
-            all(type(v) is int and v >= 0 for v in outcomes.values()) and sum(outcomes.values()) == counts['delivered'] and
+            all(type(v) is int and v >= 0 for v in outcomes.values()) and sum(outcomes.values()) == sum(final.values()) == counts['delivered'] and
+            counts['responded'] == counts['delivered'] - outcomes.get('TIMEOUT', 0) - outcomes.get('CANCELLED', 0) and
             counts['timely_allow_or_limited'] == outcomes.get('ALLOW', 0) + outcomes.get('LIMITED', 0)):
         return False
     normalized = published_counts({'counts': counts, 'outcomes': outcomes})
@@ -220,7 +318,7 @@ def valid_measurement(run, frozen):
         offered, allowed = run.get('conforming_offered'), run.get('conforming_timely_allow')
         if not (type(offered) is dict and type(allowed) is dict):
             return False
-        expected['below_independent_capacity_knee'] = False  # No certified input exists in the current driver.
+        expected['below_independent_capacity_knee'] = capacity_binding_valid(frozen)
         for tenant in ('conforming-a', 'conforming-b'):
             if not (offered.get(tenant) == 3000 and type(allowed.get(tenant, 0)) is int and 0 <= allowed.get(tenant, 0) <= 3000):
                 return False
@@ -235,6 +333,7 @@ def aggregate(frozen, runs):
     valid = (type(frozen.get('scheduled')) is int and type(frozen.get('measured')) is int and
         (frozen['scheduled'], frozen['measured']) == fixed_counts.get(frozen.get('workload')) and
         type(frozen.get('replicas')) is int and frozen['replicas'] in (1, 3, 8))
+    valid = valid and (frozen.get('workload') != 'service' or capacity_binding_valid(frozen))
     valid = valid and len(runs) == RUNS and len(complete) == RUNS and all(run.get('mode') == 'strict' and
         run.get('frozen_sha256') == expected_hash and run.get('source_revision') == frozen['source_revision'] and
         run.get('image_digest') == frozen['image_digest'] and run.get('history_verdict') == 'PASS' and
@@ -253,7 +352,7 @@ def aggregate(frozen, runs):
                 credit_authority_50_percent_reduction='NOT_EVALUATED', credit_95_percent_admitted_cost='NOT_EVALUATED',
                 paired_five_run_credit_medians='NOT_EVALUATED', clean_setup_reproductions='NOT_EVALUATED',
                 uninstrumented_performance='NOT_EVALUATED',
-                blockers=[SERVICE_BLOCKER] if frozen['workload'] == 'service' else [],
+                blockers=[SERVICE_BLOCKER] if frozen['workload'] == 'service' and not capacity_binding_valid(frozen) else [],
                 required_service_knee_evidence=SERVICE_EVIDENCE if frozen['workload'] == 'service' else None)
 
 
@@ -304,11 +403,11 @@ class NativeRunner:
                     cpu_count=os.cpu_count(), cpu_affinity=sorted(os.sched_getaffinity(0)), cgroup_limits=limits)
         return image, binaries, host
 
-    def collect(self, output, workload, replicas, seconds):
+    def collect(self, output, workload, replicas, seconds, capacity_verification=None):
         args = SimpleNamespace(build_dir=self.build, image_manifest=self.image_path, output_dir=output,
                                workload=workload, replicas=replicas, attempts=20)
         # The campaign bounds provenance, collection and qualification together.
-        return self.driver.collect(args)
+        return self.driver.collect(args, capacity_verification=capacity_verification)
 
     def cleanup(self, directory):
         plan = directory / 'launch-plan.json'
@@ -328,10 +427,16 @@ class NativeRunner:
 
 
 def campaign(source, build, image_path, host_manifest, workload, replicas, private_dir, output_dir,
-             run_seconds=600, campaign_seconds=3300, runner=None, deadline_context=run_deadline):
+             run_seconds=600, campaign_seconds=3300, runner=None, deadline_context=run_deadline,
+             *, capacity_evidence=None, capacity_private_dir=None):
     need(type(run_seconds) is int and 120 <= run_seconds <= 900 and type(campaign_seconds) is int and
          120 <= campaign_seconds <= 4500, 'bounded_campaign_deadlines_required')
     rows(workload, replicas)
+    need((capacity_evidence is None) == (capacity_private_dir is None), 'paired_capacity_artifact_directories_required')
+    need(capacity_evidence is None or (workload == 'service' and replicas == 3), 'capacity_evidence_is_service_n3_only')
+    if capacity_evidence is not None:
+        capacity_evidence, capacity_private_dir = (Path(path).resolve(strict=True)
+            for path in (capacity_evidence, capacity_private_dir))
     source, build, image_path, host_manifest = (Path(path).resolve(strict=True) for path in (source, build, image_path, host_manifest))
     private_dir, output_dir = Path(private_dir), Path(output_dir)
     for path in (private_dir, output_dir):
@@ -349,6 +454,9 @@ def campaign(source, build, image_path, host_manifest, workload, replicas, priva
         with deadline_context(min(run_seconds, campaign_seconds)):
             image, binaries, host = runner.provenance()
             frozen = freeze(workload, replicas, image, image_path, host_manifest, host, binaries)
+            if workload == 'service':
+                need(capacity_evidence is not None, SERVICE_BLOCKER)
+                frozen['capacity_binding'] = verify_capacity_binding(capacity_evidence, capacity_private_dir, frozen)
             write(output_dir / 'frozen-manifest.json', frozen)
         for index in range(RUNS):
             directory = private_dir / f'run-{index + 1:02d}'
@@ -360,13 +468,20 @@ def campaign(source, build, image_path, host_manifest, workload, replicas, priva
                     current_image, current_binaries, current_host = runner.provenance()
                     need(current_image == image and current_binaries == binaries and current_host == host and
                          sha(host_manifest) == frozen['host_manifest_sha256'] and sha(image_path) == frozen['image_manifest_sha256'], 'frozen_provenance_drift')
-                    collected = runner.collect(directory, workload, replicas, min(run_seconds, remaining))
+                    if frozen.get('capacity_binding') is not None:
+                        collected = runner.collect(directory, workload, replicas, min(run_seconds, remaining),
+                            capacity_verification=frozen['capacity_binding']['verification'])
+                    else:
+                        collected = runner.collect(directory, workload, replicas, min(run_seconds, remaining))
                     current_image, current_binaries, current_host = runner.provenance()
                     need(current_image == image and current_binaries == binaries and current_host == host and
                          sha(host_manifest) == frozen['host_manifest_sha256'] and sha(image_path) == frozen['image_manifest_sha256'], 'post_run_frozen_provenance_drift')
                     need(collected == read(directory / 'result.json'), 'native_return_artifact_mismatch')
                     need(sum(p.stat().st_size for p in directory.rglob('*') if p.is_file()) <= RUN_BYTES_CAP, 'private_run_artifact_cap')
-                    record = dict(run=index + 1, **qualify_run(directory, frozen))
+                    qualified = qualify_run(directory, frozen)
+                    if index == RUNS - 1 and frozen.get('capacity_binding') is not None:
+                        recheck_capacity_binding(frozen['capacity_binding'], capacity_evidence, capacity_private_dir)
+                    record = dict(run=index + 1, **qualified)
             except Exception as error:
                 record['reason'] = str(error) if type(error) is CampaignError else type(error).__name__
             finally:
@@ -393,10 +508,13 @@ def main(argv=None):
     parser.add_argument('--replicas', required=True, type=int, choices=(1, 3, 8))
     parser.add_argument('--run-deadline-seconds', type=int, default=600)
     parser.add_argument('--campaign-deadline-seconds', type=int, default=3300)
+    parser.add_argument('--capacity-evidence', type=Path, help='retained capacity public directory; service N=3 only')
+    parser.add_argument('--capacity-private-dir', type=Path, help='matching retained raw capacity directory')
     args = parser.parse_args(argv)
     try:
         result = campaign(args.source_root, args.build_dir, args.image_manifest, args.host_manifest, args.workload,
-                          args.replicas, args.private_dir, args.output_dir, args.run_deadline_seconds, args.campaign_deadline_seconds)
+                          args.replicas, args.private_dir, args.output_dir, args.run_deadline_seconds, args.campaign_deadline_seconds,
+                          capacity_evidence=args.capacity_evidence, capacity_private_dir=args.capacity_private_dir)
     except Exception as error:
         result = dict(verdict='UNKNOWN', scope=SCOPE, reason=str(error) if type(error) is CampaignError else type(error).__name__, release_b_acceptance='NOT_EVALUATED')
     print(json.dumps(result, sort_keys=True))

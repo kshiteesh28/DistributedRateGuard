@@ -30,6 +30,7 @@ from policy_v1_oracle import digest
 from probes.docker_time_preflight import run_capture, _parse_clock_sample, _drain
 from loadgen.trace import canonical, performance, service, policy_tenants, summarize
 from runtime.correctness import correctness_trace, correctness_tenants
+from history.retention import RuntimeExportRegistry
 
 GLOBAL_BUDGET = (1 << 30) - 1
 CLOCK_KEYS = ('boot_uuid', 'namespace_device', 'namespace_inode',
@@ -268,7 +269,12 @@ def make_pki(directory, identities, roles):
     return trust
 
 
-def schedule(workload, replicas, attempts=20):
+def schedule(workload, replicas, attempts=20, *, capacity_factor=None):
+    if capacity_factor is not None:
+        require(workload == 'capacity-knee' and replicas == 3, 'capacity_profile_requires_three_replicas')
+        from runtime.capacity_knee import service_trace
+        return list(service_trace(capacity_factor))
+    require(workload in ('smoke', 'correctness', 'performance', 'service'), 'unknown_runtime_workload')
     if workload == 'smoke':
         require(replicas <= attempts <= 4500, 'smoke_attempts_must_cover_roster_and_be_bounded')
         return [dict(ordinal=i, arrival_ns=i * 20_000_000, tenant_id='smoke', operation_id='cost1',
@@ -333,7 +339,10 @@ def expected_attempts(rows, start_ns):
     return attempts
 
 
-def assemble(output, runtime_parent, rows, replicas, image, clock, workload):
+def assemble(output, runtime_parent, rows, replicas, image, clock, workload, *, capacity_factor=None):
+    require((capacity_factor is None and workload != 'capacity-knee') or
+            (type(capacity_factor) is int and capacity_factor in (1, 2, 4) and
+             workload == 'capacity-knee' and replicas == 3), 'invalid_capacity_profile')
     domain, epoch, authority = (uuid.uuid4().hex for _ in range(3))
     slots = [uuid.uuid4().hex for _ in range(replicas)]
     adapter_names = [f'adapter{i:02d}' for i in range(replicas)]
@@ -348,7 +357,8 @@ def assemble(output, runtime_parent, rows, replicas, image, clock, workload):
     trust = make_pki(inputs / 'pki', identities, identity_roles)
     tenants = ([dict(tenant_id='smoke', capacity_units='100', rate_units_per_second='100',
                      operations=[dict(operation_id='cost1', cost_units='1')])]
-               if workload == 'smoke' else correctness_tenants() if workload == 'correctness' else policy_tenants(workload))
+               if workload == 'smoke' else correctness_tenants() if workload == 'correctness' else
+               policy_tenants('service' if workload == 'capacity-knee' else workload))
     policy = make_policy(epoch, authority, trust, slots, adapter_names, tenants)
     policy_hash = digest(policy)
     write_json(inputs / 'policy.json', policy)
@@ -358,9 +368,10 @@ def assemble(output, runtime_parent, rows, replicas, image, clock, workload):
         for row in rows:
             stream.write(canonical(row))
     write_json(output / 'schedule.json', dict(schema_version=1, workload=workload, routing='uniform',
-               replicas=replicas, warmup_ns=30_000_000_000 if workload in ('performance', 'service') else 0,
-               measurement_ns=60_000_000_000 if workload in ('performance', 'service') else 0,
-               automatic_retries=0, **summarize(rows)))
+               replicas=replicas, warmup_ns=30_000_000_000 if workload in ('performance', 'service', 'capacity-knee') else 0,
+               measurement_ns=60_000_000_000 if workload in ('performance', 'service', 'capacity-knee') else 0,
+               automatic_retries=0, **({'capacity_factor': capacity_factor} if capacity_factor is not None else {}),
+               **summarize(rows)))
     counts, allocation = budgets(rows, replicas)
     runtime_root = runtime_parent / 'r'
     control = runtime_parent / 'c'
@@ -449,14 +460,72 @@ def cleanup_owned(plan, output):
     return actions
 
 
-def collect(args):
+def runtime_export_paths(replicas):
+    """Exact local correctness exports; never PKI or versioned artifacts."""
+    require(type(replicas) is int and replicas in (1, 3, 8), 'retention_replica_count')
+    paths = ['histories/authority/events.ndjson', 'witness-journal.v1', 'observations.ndjson']
+    for slot in range(replicas):
+        paths += [f'histories/replica{slot:02d}/events.ndjson',
+                  f'histories/adapter{slot:02d}/events.ndjson',
+                  f'histories/adapter{slot:02d}/observations.ndjson']
+    return paths
+
+
+class RuntimeRetentionSession:
+    """Lifecycle bridge; producer quiescence is supplied by the collector."""
+    def __init__(self, output, replicas):
+        self.registry = self.run = None
+        self.startup = dict(status='INCOMPLETE', reason='retention_not_started')
+        try:
+            location = Path(os.environ.get('RATEGUARD_LOCAL_EXPORT_REGISTRY',
+                                          str(Path.home()/'.rateguard-local-exports')))
+            self.registry = RuntimeExportRegistry(location)
+            self.startup = self.registry.cleanup(int(time.time()))
+            if self.startup.get('status') != 'COMPLETE':
+                write_json(output/'retention-startup.json', self.startup)
+                raise DriverError('retention_startup_incomplete')
+            self.run = self.registry.begin_run(output, int(time.time()), planned=runtime_export_paths(replicas))
+            write_json(output/'retention-startup.json', self.startup)
+        except BaseException:
+            if self.run is not None:
+                self.run.close()
+            if self.registry is not None:
+                self.registry.close()
+            raise
+
+    def finish(self, *, quiesced):
+        result = dict(schema_version=1, startup=self.startup, status='INCOMPLETE')
+        try:
+            if self.run is None:
+                result['reason'] = 'retention_run_not_registered'
+            elif quiesced:
+                self.run.finalize()
+                result['status'] = 'FINALIZED'
+            else:
+                result['reason'] = 'native_writer_quiescence_unknown'
+        except Exception as error:
+            result['reason'] = 'retention_finalize_failed'
+            result['error_type'] = type(error).__name__
+        finally:
+            if self.run is not None:
+                self.run.close()
+            if self.registry is not None:
+                self.registry.close()
+        return result
+
+
+def collect(args, *, capacity_factor=None, capacity_verification=None):
     output = args.output_dir
     require(output.is_absolute(), 'absolute_output_directory_required')
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     os.chmod(output, 0o700)
-    stage, plan, report, runner, child = 'platform', None, None, None, None
+    stage, plan, report, runner, child = 'retention_startup', None, None, None, None
     supervisor_cleanup_attempted = False
+    retention = None
+    writers_may_exist = normal_quiesced = False
     try:
+        retention = RuntimeRetentionSession(output, args.replicas)
+        stage = 'platform'
         require(sys.platform == 'linux' and os.geteuid() != 0, 'linux_nonroot_required')
         build = args.build_dir.resolve(strict=True)
         image_metadata = json.loads(args.image_manifest.read_text())
@@ -479,15 +548,20 @@ def collect(args):
         write_json(output / 'host-observation.json', dict(clock_identity=clock, docker_server=version,
                    observer_pidns_device=os.stat('/proc/self/ns/pid').st_dev,
                    observer_pidns_inode=os.stat('/proc/self/ns/pid').st_ino))
-        rows = schedule(args.workload, args.replicas, args.attempts)
+        rows = schedule(args.workload, args.replicas, args.attempts, capacity_factor=capacity_factor)
         # Retain this short private root for recovery and post-failure inspection.
         runtime_parent = Path(tempfile.mkdtemp(prefix='rg-', dir='/tmp'))
         os.chmod(runtime_parent, 0o700)
         stage = 'assemble'
-        plan, manifest, paths, root, trace = assemble(output, runtime_parent, rows, args.replicas, image, clock, args.workload)
+        if capacity_factor is None:
+            plan, manifest, paths, root, trace = assemble(output, runtime_parent, rows, args.replicas, image, clock, args.workload)
+        else:
+            plan, manifest, paths, root, trace = assemble(output, runtime_parent, rows, args.replicas,
+                image, clock, args.workload, capacity_factor=capacity_factor)
         write_json(output / 'run-location.json', dict(runtime_root=str(root), image_id=image))
         ns = os.stat('/proc/self/ns/pid')
         stage = 'supervisor'
+        writers_may_exist = True
         runner = prepare_supervisor(build, image_metadata, runtime_parent, output,
             ['--launch-plan', str(output / 'launch-plan.json'),
             '--runtime-root', str(root), '--engine-api', api, '--docker-socket', '/var/run/docker.sock',
@@ -547,7 +621,10 @@ def collect(args):
         require(sum(path.stat().st_size for path in (output / 'histories').rglob('*') if path.is_file()) + journal.stat().st_size <= GLOBAL_BUDGET,
                 'aggregate_runtime_artifact_budget_exceeded')
         argv = [sys.executable, str(TOOLS / 'runtime_history/check.py'), '--manifest', str(output / 'acceptance-manifest.json'),
-                '--journal', str(journal), '--reader', str(build / 'rateguard_history_inspect')]
+                '--journal', str(journal), '--reader', str(build / 'rateguard_history_inspect'),
+                '--launch-plan', str(output / 'launch-plan.json'),
+                '--closed-manifest', str(output / 'closed-manifest.json'),
+                '--observations', str(output / 'observations.ndjson')]
         for name, path in paths.items():
             argv += ['--history', name + '=' + path]
         checked_history = checker_capture(argv, timeout=240)
@@ -559,17 +636,27 @@ def collect(args):
         benchmark_report = None
         if args.workload in ('performance', 'service'):
             stage = 'benchmark_report'
-            from report.report import evaluate
-            benchmark_report = evaluate(rows, observed.values(), args.workload, False)
+            from report.report import evaluate, capacity_verified
+            if capacity_verification is not None:
+                require(args.workload == 'service' and args.replicas == 3 and capacity_verified(capacity_verification) and
+                        capacity_verification.get('source_revision') == source_commit and
+                        capacity_verification.get('image_digest') == image and
+                        capacity_verification.get('workload_sha256') == summarize(rows)['schedule_sha256'],
+                        'verified_capacity_binding_mismatch')
+            benchmark_report = evaluate(rows, observed.values(), args.workload,
+                capacity_verification=capacity_verification)
             write_json(output / 'benchmark-report.json', benchmark_report)
         report = dict(schema_version=1, verdict='PASS' if benchmark_report is None else benchmark_report['verdict'],
-                      scope='docker_smoke' if args.workload == 'smoke' else 'single_correctness_run' if args.workload == 'correctness' else 'single_benchmark_run', workload=args.workload,
+                      scope='docker_smoke' if args.workload == 'smoke' else 'single_correctness_run' if args.workload == 'correctness' else 'capacity_knee_native_run' if args.workload == 'capacity-knee' else 'single_benchmark_run', workload=args.workload,
                       replicas=args.replicas, attempts=len(rows), history_verdict=history_report['verdict'],
                       performance_acceptance='NOT_EVALUATED' if benchmark_report is None else benchmark_report['verdict'],
                       runtime_root=str(root), image_id=image, source_commit=source_commit,
                       image_manifest_sha256=image_manifest_hash)
         supervisor_cleanup_attempted = True
         report['supervisor_container_cleanup'] = runner.cleanup()
+        normal_quiesced = (report['supervisor_container_cleanup'].get('removed') is True and
+                           report['supervisor_container_cleanup'].get('diagnostic_only') is False)
+        require(normal_quiesced, 'retention_native_cleanup_incomplete')
     except Exception as error:
         report = dict(schema_version=1, verdict='FAIL', stage=stage,
                       reason=str(error) if isinstance(error, DriverError) else type(error).__name__,
@@ -592,6 +679,17 @@ def collect(args):
                 report['cleanup'] = cleanup_owned(plan, output)
             except Exception as cleanup_error:
                 report['cleanup_error'] = type(cleanup_error).__name__
+    finally:
+        retention_result = (retention.finish(quiesced=normal_quiesced or not writers_may_exist)
+                            if retention is not None else
+                            dict(schema_version=1, status='INCOMPLETE', reason='retention_startup_failed'))
+        if report is None:
+            report = dict(schema_version=1, verdict='FAIL', stage=stage,
+                          reason='collector_interrupted', performance_acceptance='NOT_EVALUATED')
+        report['retention'] = retention_result
+        if retention_result['status'] != 'FINALIZED':
+            report['verdict'] = 'FAIL'
+        write_json(output/'retention-result.json', retention_result)
     write_json(output / 'result.json', report)
     return report
 
