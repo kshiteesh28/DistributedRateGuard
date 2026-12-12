@@ -138,9 +138,56 @@ class CiTests(unittest.TestCase):
                 result = ci.orchestrate(self.source, self.build, self.manifest, work, output, download=True,
                                         operations=ops, deadline_context=lambda _: contextlib.nullcontext())
                 self.assertEqual(result['verdict'], 'UNKNOWN')
+                self.assertEqual(result['phase'], phase)
                 self.assertEqual(ops.calls[-1], 'cleanup')
                 self.assertEqual(ops.cleanup_args[0], work / 'rgvm-guest')
                 self.assertNotIn('PRIVATE_SECRET_KEY', json.dumps(result))
+
+    def test_external_provision_unavailable_preserves_safe_reason_and_probe_phase(self):
+        ops = FakeOperations()
+        ops.provision_module = ci.Operations().provision_module
+        ops.provision = types.MethodType(ci.Operations.provision, ops)
+        error = ops.provision_module.Unavailable('guest_bootstrap_timeout')
+        error.phase = 'guest_bootstrap'
+        error.probe_summary = dict(attempts=7, responses=0, last_result='tool_failed:ssh',
+                                   last_exit_code=255, stderr='PRIVATE_SECRET_KEY')
+        with mock.patch.object(ops.provision_module, 'provision', side_effect=error):
+            result = self.run_ci(ops)
+        self.assertEqual(result['reason'], 'guest_bootstrap_timeout')
+        self.assertEqual(result['phase'], 'provision')
+        self.assertEqual(result['provision'], dict(status='UNKNOWN', reason='guest_bootstrap_timeout',
+            phase='guest_bootstrap', probes=dict(attempts=7, responses=0, last_result='tool_failed:ssh', last_exit_code=255)))
+        self.assertTrue(result['cleanup']['completed'])
+        self.assertNotIn('PRIVATE_SECRET_KEY', json.dumps(result))
+
+    def test_unknown_provision_label_is_redacted_and_pin_mismatch_is_not_lost(self):
+        ops = FakeOperations()
+        ops.provision_module = ci.Operations().provision_module
+        ops.provision = types.MethodType(ci.Operations.provision, ops)
+        with mock.patch.object(ops.provision_module, 'provision',
+                               side_effect=ops.provision_module.Unavailable('PRIVATE_SECRET_KEY')):
+            result = self.run_ci(ops)
+        self.assertEqual(result['reason'], 'provision_failed')
+        self.assertNotIn('PRIVATE_SECRET_KEY', json.dumps(result))
+        with tempfile.TemporaryDirectory(prefix='rgci-', dir=Path('/tmp').resolve()) as short:
+            with mock.patch.object(ops.provision_module, 'provision', return_value=dict(status='UNKNOWN',
+                    reason='guest_package_or_docker_pin_not_observed', probe_summary=dict(package_pins_match=False, docker_ready=False))):
+                result = ci.orchestrate(self.source, self.build, self.manifest,
+                    Path(short) / 'rgvm-ci-pins', Path(short) / 'public', download=True,
+                    operations=ops, deadline_context=lambda _: contextlib.nullcontext())
+            self.assertEqual(result['reason'], 'guest_package_or_docker_pin_not_observed')
+            self.assertEqual(result['provision']['phase'], 'guest_validate')
+            self.assertNotIn('reboot', ops.calls)
+
+    def test_outer_deadline_during_provision_keeps_its_label(self):
+        ops = FakeOperations()
+        ops.provision_module = ci.Operations().provision_module
+        ops.provision = types.MethodType(ci.Operations.provision, ops)
+        with mock.patch.object(ops.provision_module, 'provision', side_effect=ci.Blocked('controlled_vm_deadline')):
+            result = self.run_ci(ops)
+        self.assertEqual(result['reason'], 'controlled_vm_deadline')
+        self.assertEqual(result['phase'], 'provision')
+        self.assertTrue(result['cleanup']['completed'])
 
     def test_cleanup_failure_never_allows_pass(self):
         result = self.run_ci(FakeOperations('cleanup'))

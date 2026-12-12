@@ -29,6 +29,12 @@ class Blocked(ValueError):
     pass
 
 
+class ProvisionFailure(Blocked):
+    def __init__(self, summary):
+        super().__init__(summary['reason'])
+        self.summary = summary
+
+
 def need(value, label):
     if not value:
         raise Blocked(label)
@@ -218,7 +224,19 @@ class Operations:
         return self.bundle_module.create(source, build, image_manifest, output)
 
     def provision(self, path, cloud_image, download, packages, timeout):
-        return self.provision_module.provision(path, cloud_image, download, packages, timeout)
+        try:
+            result = self.provision_module.provision(path, cloud_image, download, packages, timeout)
+            if result.get('status') != 'PROVISIONED':
+                error = self.provision_module.Unavailable(result.get('reason', ''))
+                error.phase = 'guest_validate'
+                error.probe_summary = result.get('probe_summary', {})
+                raise error
+            return result
+        except Blocked:
+            # A whole-orchestration alarm must retain its independent label.
+            raise
+        except Exception as error:
+            raise ProvisionFailure(self.provision_module.public_failure(error)) from None
 
     def transfer(self, provisioned, bundled, bundle_path, packages):
         endpoint = provisioned['endpoint']
@@ -309,11 +327,15 @@ def orchestrate(source, build, image_manifest, workdir, output, cloud_image=None
     operations = operations or Operations()
     provisioned = None
     guest_dir = workdir / 'rgvm-guest'
-    report = dict(schema_version=1, verdict='UNKNOWN', scope='controlled_vm_ci', cleanup=dict(attempted=False, completed=False))
+    report = dict(schema_version=1, verdict='UNKNOWN', scope='controlled_vm_ci', phase='preflight',
+                  cleanup=dict(attempted=False, completed=False))
     try:
         with deadline_context(deadline_seconds):
+            report['phase'] = 'prerequisites'
             lock = operations.prerequisites(source)
+            report['phase'] = 'bundle'
             bundled = operations.bundle(source, build, image_manifest, workdir / 'bundle')
+            report['phase'] = 'package_pins'
             packages = lock.get('guest_packages')
             need(type(packages) is dict and ('docker.io' in packages or 'docker-ce' in packages), 'explicit_guest_docker_pin_required')
             need({'git', 'openssl'} <= set(packages), 'explicit_guest_git_openssl_pins_required')
@@ -321,16 +343,23 @@ def orchestrate(source, build, image_manifest, workdir, output, cloud_image=None
             report.update(source_commit=bundled['source_commit'], image_id=bundled['image_id'], bundle_sha256=bundled['bundle_sha256'],
                           expected_tool_hashes=bundled['expected_tool_hashes'], host_package_pins=lock['host_packages'],
                           guest_package_pins=packages, cloud_image_sha256=lock['image_sha256'])
+            report['phase'] = 'provision'
             provisioned = operations.provision(guest_dir, cloud_image, download, packages, boot_timeout)
             need(provisioned.get('status') == 'PROVISIONED', 'guest_not_provisioned')
+            report['phase'] = 'transfer'
             observed = operations.transfer(provisioned, bundled, workdir / 'bundle', packages)
+            report['phase'] = 'fixture'
             fixture = fixture_config(provisioned, bundled, observed)
             fixture_path = workdir / 'private-fixture.json'
             write_private(fixture_path, fixture)
+            report['phase'] = 'reboot'
             reboot = operations.reboot(source, fixture_path, workdir / 'raw-reboot')
             report.update(verdict=reboot['verdict'], reboot=public_reboot(reboot))
+            report['phase'] = 'complete'
     except Exception as error:
-        report.update(verdict='UNKNOWN', reason=str(error) if type(error) is Blocked else type(error).__name__)
+        report.update(verdict='UNKNOWN', reason=str(error) if type(error) in (Blocked, ProvisionFailure) else type(error).__name__)
+        if type(error) is ProvisionFailure:
+            report['provision'] = error.summary
     finally:
         report['cleanup']['attempted'] = True
         try:
