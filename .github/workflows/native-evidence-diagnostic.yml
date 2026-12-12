@@ -2,7 +2,7 @@ name: native-evidence-diagnostic
 on:
   push:
     branches: [diagnostics/native-history-48788916715]
-    paths: [.github/workflows/native-evidence-diagnostic.yml]
+    paths: [.github/workflows/native-evidence-diagnostic.yml, tools/runtime/provision_vm.py, tests/runtime/test_vm_provision.py, tools/runtime/vm-fixture-lock.json]
   workflow_dispatch:
 permissions:
   contents: read
