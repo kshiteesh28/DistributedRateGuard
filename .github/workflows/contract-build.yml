@@ -168,11 +168,6 @@ jobs:
             python3 tools/runtime/faults.py --build-dir "$(realpath build)" --output-dir "$GITHUB_WORKSPACE/build/fault-$rg_target" --image-manifest "$GITHUB_WORKSPACE/build/runtime-image.json" --source-revision "$GITHUB_SHA" --target "$rg_target" --replicas 3
           done
 
-      - name: Check one million actual strict commits independently
-        if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
-        run: |
-          python3 tools/runtime/correctness.py --build-dir "$(realpath build)" --output-dir "$GITHUB_WORKSPACE/build/strict-correctness" --image-manifest "$GITHUB_WORKSPACE/build/runtime-image.json" --source-commit "$GITHUB_SHA" --target-commits 1000000 --max-epochs 12 --attempts 100000
-
       - name: Observe constrained Docker time capabilities (not service deployment)
         if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
         run: |
@@ -358,6 +353,11 @@ jobs:
         if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
         run: python3 tools/verify_build_manifest.py --lock build-lock.json --manifest build/build-manifest.json
 
+      - name: Check one million actual strict commits independently
+        if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+        run: |
+          python3 tools/runtime/correctness.py --build-dir "$(realpath build)" --output-dir "$GITHUB_WORKSPACE/build/strict-correctness" --image-manifest "$GITHUB_WORKSPACE/build/runtime-image.json" --source-commit "$GITHUB_SHA" --target-commits 1000000 --max-epochs 12 --attempts 100000
+
       - name: Qualify controlled disposable-VM reboot recovery
         if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
         run: |
@@ -386,6 +386,11 @@ jobs:
               path = pathlib.Path("build/runtime-smoke") / name
               if path.is_file() and path.stat().st_size <= 32768:
                   print(json.dumps({"artifact": str(path), "evidence": json.loads(path.read_text())}, sort_keys=True))
+          for directory in sorted(pathlib.Path("build/strict-correctness").glob("epoch-*"))[:12]:
+              for name in ("result.json", "supervisor-result.json", "failed-supervisor-result.json", "history-report.json", "history-command-result.json", "failure-cleanup.json"):
+                  path = directory / name
+                  if path.is_file() and path.stat().st_size <= 32768:
+                      print(json.dumps({"artifact": str(path), "evidence": json.loads(path.read_text())}, sort_keys=True))
           vm_path = pathlib.Path("build/controlled-vm-ci/controlled-vm-ci-result.json")
           if vm_path.is_file() and vm_path.stat().st_size <= 1048576:
               print(json.dumps({"artifact": str(vm_path), "evidence": json.loads(vm_path.read_text())}, sort_keys=True))
@@ -405,6 +410,9 @@ jobs:
             build/strict-correctness/campaign-plan.json
             build/strict-correctness/campaign-result.json
             build/strict-correctness/epoch-*/result.json
+            build/strict-correctness/epoch-*/supervisor-result.json
+            build/strict-correctness/epoch-*/failed-supervisor-result.json
+            build/strict-correctness/epoch-*/failure-cleanup.json
             build/strict-correctness/epoch-*/history-report.json
             build/strict-correctness/epoch-*/acceptance-manifest.json
             build/strict-correctness/epoch-*/closed-manifest.json

@@ -1,0 +1,13 @@
+# Service capacity measurement v1
+
+**Status:** Selected LLD measurement method, pending native qualification. Implements the independent-capacity prerequisite in SRD NFR-002/AT-22; numerical product gates are unchanged. No measurement or physical-host isolation is claimed.
+
+Use `tools/runtime/capacity_knee.py` on the same source, immutable runtime image, verified clock, host observations, binary hashes and instrumentation as the subsequent three-replica service campaign. Preserve D8 service policy, cost-1 operations, tenant mix and per-tenant round-robin routing. Compress arrival spacing by factors 1, 2 and 4: 1,100, 2,200 and 4,400 offered checks/s. Each point requires three independent full-bucket epochs, each with 30 seconds warmup and 60 seconds measurement. Counts are respectively 99,000/198,000/396,000 total and 66,000/132,000/264,000 measured attempts per run. Factors are bounded by the existing history/resource limits.
+
+A valid point requires complete independent history/provenance, normal native closure, owned cleanup, unchanged host/image/source and at least 99.5% generator delivery in every repetition. Delivery failure invalidates the point; it cannot identify a server knee. A healthy repetition additionally has p99 ≤5 ms over every delivered attempt and ≥99% timely ALLOW/LIMITED within 50 ms. Errors, cancellations and timeouts remain failures. These operational thresholds do not substitute for the service workload's separate per-conforming-tenant ≥99% ALLOW requirement.
+
+Locate the first adjacent, reproducible healthy/degraded bracket. Mixed repetitions, an unhealthy baseline, no bracket in the finite range or incomplete evidence return UNKNOWN. The baseline service rate must be strictly below the observed healthy lower endpoint: factor 1 healthy/factor 2 degraded is insufficient; factor 2 healthy/factor 4 degraded establishes the required headroom under this method.
+
+The consumer rechecks private raw histories, journal, observations, manifests and exact schedules, recalculates counts and binds the resulting report to the current service identity. A supplied Boolean or saved PASS summary is insufficient. Freeze content hashes before the five service runs and reject later evidence/host drift, including after run five. N=1/8 sensitivity cannot use N=3 evidence as a pass substitute.
+
+This brackets an operational knee for the tested profile, not a universal capacity, production SLA or statistical proof. Publish each repetition and all limitations. Missing headroom or failed gates remain unresolved; do not select a different workload or relax thresholds to obtain PASS.
