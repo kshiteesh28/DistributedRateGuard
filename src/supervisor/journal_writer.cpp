@@ -333,7 +333,7 @@ void RemovePendingTenant(detail::JournalWriterState& state, std::string_view ten
     std::lock_guard lock(state.mutex);
     auto it = state.pending_tenants.find(tenant);
     if (it != state.pending_tenants.end()) state.pending_tenants.erase(it);
-  } catch (...) { state.draining.store(true, std::memory_order_release); }
+  } catch (...) { RecordDrain(state,Error::IoFailure,JournalDrainStage::Exception); state.draining.store(true, std::memory_order_release); }
 }
 
 void FailQueued(detail::JournalWriterState& state, Error error) noexcept {
@@ -346,6 +346,7 @@ void FailQueued(detail::JournalWriterState& state, Error error) noexcept {
     }
     for (const auto& pending : queued) Complete(pending, error);
   } catch (...) {
+    RecordDrain(state,Error::IoFailure,JournalDrainStage::Exception);
     state.draining.store(true, std::memory_order_release);
   }
 }
@@ -487,7 +488,7 @@ void WorkerLoop(std::shared_ptr<detail::JournalWriterState> state) noexcept {
                   std::lock_guard lock(state->mutex);
                   const auto it = state->acknowledgments.find(pending->commit.request.tenant_id);
                   if (it != state->acknowledgments.end() && !it->second) state->acknowledgments.erase(it);
-                } catch (...) { state->draining.store(true, std::memory_order_release); }
+                } catch (...) { RecordDrain(*state,Error::IoFailure,JournalDrainStage::Exception); state->draining.store(true, std::memory_order_release); }
               };
               if (Fault(state->test_io, JournalIoPoint::BeforeRecordWrite)) {
                 clear_ack_slot();

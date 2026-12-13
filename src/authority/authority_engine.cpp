@@ -77,6 +77,10 @@ ServiceError CancelledError(Commitment commitment) noexcept {
 ServiceError InternalError(Commitment commitment) noexcept {
   return MakeError(ErrorCategory::Internal, ErrorCode::Internal, commitment);
 }
+bool CallerExpiry(const std::optional<ServiceError>& error) noexcept {
+  return error&&error->category==ErrorCategory::Deadline&&
+      (error->code==ErrorCode::DeadlineExceeded||error->code==ErrorCode::Cancelled);
+}
 
 bool ValidClockIdentity(const platform::ClockIdentity& id) noexcept {
   return !AllZero(id.boot_uuid) && id.namespace_device != 0 && id.namespace_inode != 0 &&
@@ -87,6 +91,7 @@ bool ValidClockIdentity(const platform::ClockIdentity& id) noexcept {
 struct ClockSample final {
   std::uint64_t now{};
 };
+constexpr std::uint64_t kOwnedCompletionNanos=20'000'000ULL;
 std::optional<ClockSample> ReadTrustedClock(platform::IClock& clock,
                                            const platform::ClockIdentity& expected) noexcept {
   try {
@@ -104,6 +109,33 @@ std::optional<ClockSample> ReadTrustedClock(platform::IClock& clock,
   } catch (...) {
     return std::nullopt;
   }
+}
+
+std::optional<platform::MonoNanos> CleanupDeadline(
+    const detail::AuthorityEngineState& state) noexcept {
+  const auto sample=ReadTrustedClock(*state.clock,state.expected_clock);
+  if(!sample||sample->now<state.header.genesis_ns||
+     sample->now>std::numeric_limits<std::uint64_t>::max()-kOwnedCompletionNanos)
+    return std::nullopt;
+  return platform::MonoNanos{sample->now+kOwnedCompletionNanos};
+}
+
+bool CleanupCompletedInBudget(const detail::AuthorityEngineState& state,
+                              platform::MonoNanos deadline) noexcept {
+  const auto sample=ReadTrustedClock(*state.clock,state.expected_clock);
+  return sample&&sample->now>=state.header.genesis_ns&&
+      sample->now>=deadline.value-kOwnedCompletionNanos&&sample->now<deadline.value;
+}
+
+WitnessResult<std::monostate> AbortAbandonedPermit(
+    const detail::AuthorityEngineState& state,const WitnessPermit& permit) noexcept {
+  const auto deadline=CleanupDeadline(state);
+  if(!deadline)return WitnessFailure{witness::Error::ClockUnavailable,Commitment::Possible};
+  const std::atomic_bool internal_cancelled{false};
+  auto result=state.witness->Abort(permit,*deadline,internal_cancelled);
+  if(std::holds_alternative<std::monostate>(result)&&!CleanupCompletedInBudget(state,*deadline))
+    return WitnessFailure{witness::Error::TimedOut,Commitment::Possible};
+  return result;
 }
 
 std::size_t FindTenant(const detail::AuthorityEngineState& state,
@@ -462,15 +494,17 @@ AuthorityResult AuthorityEngine::CheckTrusted(
       // Validate is idempotent for the exact request+snapshot. A single bounded
       // identical call can recover a lost permit response so it can be aborted.
       bool resolved_and_aborted = false;
-      auto resolve_clock = ReadTrustedClock(*state->clock, state->expected_clock);
-      if (!cancelled.load(std::memory_order_acquire) && resolve_clock &&
-          resolve_clock->now < absolute_deadline.value) {
+      const auto cleanup_deadline=CleanupDeadline(*state);
+      const std::atomic_bool cleanup_cancelled{false};
+      if (cleanup_deadline) {
         auto resolved = state->witness->Validate(strict_request, before,
-                                                 absolute_deadline, cancelled);
+                                                 *cleanup_deadline, cleanup_cancelled);
         if (auto* recovered = std::get_if<WitnessPermit>(&resolved);
-            recovered != nullptr && SamePermit(*recovered, strict_request, *request_fp)) {
-          auto aborted = state->witness->Abort(*recovered, absolute_deadline, cancelled);
-          resolved_and_aborted = std::holds_alternative<std::monostate>(aborted);
+            recovered != nullptr && SamePermit(*recovered, strict_request, *request_fp)&&
+            CleanupCompletedInBudget(*state,*cleanup_deadline)) {
+          auto aborted = state->witness->Abort(*recovered, *cleanup_deadline, cleanup_cancelled);
+          resolved_and_aborted = std::holds_alternative<std::monostate>(aborted)&&
+              CleanupCompletedInBudget(*state,*cleanup_deadline);
         }
       }
       if(!resolved_and_aborted)LatchEngineDrain(*state,AuthorityDrainReason::ValidateUnresolved,failure);
@@ -504,7 +538,7 @@ AuthorityResult AuthorityEngine::CheckTrusted(
   WitnessPermit permit = std::move(std::get<WitnessPermit>(permit_response));
   if (!SamePermit(permit, strict_request, *request_fp)) {
     LatchEngineDrain(*state,AuthorityDrainReason::PermitMismatch);
-    auto aborted = state->witness->Abort(permit, absolute_deadline, cancelled);
+    auto aborted = AbortAbandonedPermit(*state,permit);
     const bool event_ok = PublishPrecommitFailure(*state, std::move(event_reservation),
         trusted_request.attempt_id, first_clock->now, operation->cost_units,
         events::Outcome::Error);
@@ -518,7 +552,7 @@ AuthorityResult AuthorityEngine::CheckTrusted(
   if (eligibility != nullptr) {
     const auto eligibility_error = eligibility->Check();
     if (eligibility_error) {
-      const auto aborted = state->witness->Abort(permit, absolute_deadline, cancelled);
+      const auto aborted = AbortAbandonedPermit(*state,permit);
       if (const auto* failure = std::get_if<WitnessFailure>(&aborted))
         RecordEngineDrain(*state,AuthorityDrainReason::EligibilityAbortFailure,failure);
       const bool event_ok = PublishPrecommitFailure(*state, std::move(event_reservation),
@@ -543,7 +577,7 @@ AuthorityResult AuthorityEngine::CheckTrusted(
     commit_ptr->after.tenant_id = before.tenant_id;
     commit_ptr->after.version = strict_request.version;
   } catch (...) {
-    auto aborted = state->witness->Abort(permit, absolute_deadline, cancelled);
+    auto aborted = AbortAbandonedPermit(*state,permit);
     if (const auto* failure = std::get_if<WitnessFailure>(&aborted))
       RecordEngineDrain(*state,AuthorityDrainReason::AllocationAbortFailure,failure);
     const bool event_ok = PublishPrecommitFailure(*state, std::move(event_reservation),
@@ -566,6 +600,8 @@ AuthorityResult AuthorityEngine::CheckTrusted(
   bool has_precommit_error = false;
   bool precommit_integrity_failure = false;
   bool committed = false;
+  platform::MonoNanos finalization_deadline{};
+  const std::atomic_bool finalization_cancelled{false};
   {
     std::lock_guard lock(tenant.mutex);
     if (!tenant.busy || tenant.image != before || tenant.state_hash != previous_hash) {
@@ -663,7 +699,22 @@ AuthorityResult AuthorityEngine::CheckTrusted(
                   } else if (final_clock->now >= absolute_deadline.value) {
                     has_precommit_error = true;
                     precommit_error = DeadlineError(Commitment::NotCommitted);
+                  } else if(cancelled.load(std::memory_order_acquire)){
+                    has_precommit_error=true;
+                    precommit_error=CancelledError(Commitment::NotCommitted);
+                  } else if(state->draining.load(std::memory_order_acquire)||
+                            state->gate->phase()!=supervisor::EpochPhase::Active){
+                    has_precommit_error=true;
+                    precommit_error=DependencyError(Commitment::NotCommitted);
+                  } else if (final_clock->now>
+                             std::numeric_limits<std::uint64_t>::max()-kOwnedCompletionNanos) {
+                    has_precommit_error=true;
+                    precommit_error=CapacityError(Commitment::NotCommitted);
                   } else {
+                    // One fixed completion budget is established before any
+                    // quota mutation. Caller expiry cannot abandon this exact
+                    // transition, renew the budget or authorize a late result.
+                    finalization_deadline={final_clock->now+kOwnedCompletionNanos};
                     // The tenant ID storage is immutable after preload. Only
                     // primitive bucket fields change at the commit point. The
                     // selected commit_ns remains the earlier transition sample.
@@ -683,7 +734,7 @@ AuthorityResult AuthorityEngine::CheckTrusted(
     }
   }
   if (has_precommit_error) {
-    auto aborted = state->witness->Abort(permit, absolute_deadline, cancelled);
+    auto aborted = AbortAbandonedPermit(*state,permit);
     if (const auto* failure = std::get_if<WitnessFailure>(&aborted))
       RecordEngineDrain(*state,AuthorityDrainReason::PrecommitAbortFailure,failure);
     const bool event_ok = PublishPrecommitFailure(*state, std::move(event_reservation),
@@ -713,7 +764,8 @@ AuthorityResult AuthorityEngine::CheckTrusted(
       trusted_request.attempt_id, commit.commit_ns, operation->cost_units,
       EventOutcome(commit.outcome));
   if (!event_ok) LatchEngineDrain(*state,AuthorityDrainReason::EventPublicationFailure);
-  auto witness_result = state->witness->Commit(permit, commit, absolute_deadline, cancelled);
+  auto witness_result = state->witness->Commit(permit,commit,finalization_deadline,
+                                             finalization_cancelled);
   if (const auto* failure = std::get_if<WitnessFailure>(&witness_result)) {
     LatchEngineDrain(*state,AuthorityDrainReason::WitnessCommitFailure,failure);
     {
@@ -736,16 +788,20 @@ AuthorityResult AuthorityEngine::CheckTrusted(
     BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure,AuthorityDrainReason::ReceiptMismatch);
     return InternalError(Commitment::Possible);
   }
+  const auto after_ack_eligibility=eligibility?eligibility->Check():std::optional<ServiceError>{};
   auto after_ack_clock = ReadTrustedClock(*state->clock, state->expected_clock);
-  bool after_ack_cancelled = false;
-  if (!event_ok || (after_ack_cancelled = cancelled.load(std::memory_order_acquire)) || !after_ack_clock ||
-      after_ack_clock->now >= absolute_deadline.value ||
+  if (!event_ok || !after_ack_clock || after_ack_clock->now<commit.commit_ns ||
+      after_ack_clock->now >= finalization_deadline.value ||
+      (after_ack_eligibility&&!CallerExpiry(after_ack_eligibility)) ||
+      state->draining.load(std::memory_order_acquire) ||
       state->gate->phase() != supervisor::EpochPhase::Active) {
-    // Record a finite observation without changing the existing response checks.
+    // Known state still fails closed on internal-budget, epoch, authorization,
+    // event or clock failure. Caller expiry alone is handled after resolution.
     const auto reason = !event_ok ? AuthorityDrainReason::AfterAckEventFailure
         : !after_ack_clock ? AuthorityDrainReason::AfterAckClockFailure
-        : after_ack_cancelled ? AuthorityDrainReason::AfterAckCancelled
-        : after_ack_clock->now >= absolute_deadline.value ? AuthorityDrainReason::AfterAckDeadline
+        : after_ack_clock->now<commit.commit_ns ? AuthorityDrainReason::AfterAckClockFailure
+        : after_ack_clock->now >= finalization_deadline.value ? AuthorityDrainReason::AfterAckDeadline
+        : after_ack_eligibility&&!CallerExpiry(after_ack_eligibility) ? AuthorityDrainReason::AfterAckEligibilityFailure
         : AuthorityDrainReason::AfterAckGateClosed;
     LatchEngineDrain(*state,reason);
     {
@@ -756,8 +812,12 @@ AuthorityResult AuthorityEngine::CheckTrusted(
     lease.reset();
     BeginEngineDrain(state, supervisor::DrainCause::AuthorityFailure,reason);
     if (!after_ack_clock) return DependencyError(Commitment::Committed);
-    if (cancelled.load(std::memory_order_acquire)) return CancelledError(Commitment::Committed);
-    if (after_ack_clock->now >= absolute_deadline.value) return DeadlineError(Commitment::Committed);
+    if (after_ack_clock->now >= finalization_deadline.value) return DeadlineError(Commitment::Committed);
+    if(after_ack_eligibility&&!CallerExpiry(after_ack_eligibility)){
+      auto rejected=*after_ack_eligibility;
+      rejected.commitment=Commitment::Committed;
+      return rejected;
+    }
     return InternalError(Commitment::Committed);
   }
   {
@@ -766,6 +826,13 @@ AuthorityResult AuthorityEngine::CheckTrusted(
     tenant.busy = false;
   }
   lease.reset();
+  if(CallerExpiry(after_ack_eligibility)){
+    auto expired=*after_ack_eligibility;
+    expired.commitment=Commitment::Committed;
+    return expired;
+  }
+  if(cancelled.load(std::memory_order_acquire))return CancelledError(Commitment::Committed);
+  if(after_ack_clock->now>=absolute_deadline.value)return DeadlineError(Commitment::Committed);
   return StrictDecision{commit.outcome == witness::Outcome::Allow
                             ? DecisionOutcome::Allow : DecisionOutcome::Limited,
                         commit.retry_ns, commit.request.version, commit.commit_ns,
@@ -875,6 +942,7 @@ const char* AuthorityDrainReasonName(AuthorityDrainReason reason) noexcept {
     case AuthorityDrainReason::AfterAckClockFailure: return "AfterAckClockFailure";
     case AuthorityDrainReason::AfterAckDeadline: return "AfterAckDeadline";
     case AuthorityDrainReason::AfterAckGateClosed: return "AfterAckGateClosed";
+    case AuthorityDrainReason::AfterAckEligibilityFailure: return "AfterAckEligibilityFailure";
     case AuthorityDrainReason::ReconcileReceiptMissing: return "ReconcileReceiptMissing";
     case AuthorityDrainReason::ReconcileReceiptMismatch: return "ReconcileReceiptMismatch";
     case AuthorityDrainReason::ReconcileUnexpectedReceipt: return "ReconcileUnexpectedReceipt";
