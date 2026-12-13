@@ -126,7 +126,11 @@ assert n==maximum and h.hexdigest()==expected
 print(json.dumps({'received':True}))
 """
 
-INSTALL = """import configparser,hashlib,json,os,pathlib,shutil,subprocess,tarfile
+INSTALL_PHASES = ('artifact_verify', 'source_extract', 'source_validate', 'binary_install',
+                  'image_load', 'image_identity', 'daemon_identity', 'package_identity')
+INSTALL_ERRORS = ('assertion', 'timeout', 'os_error', 'malformed', 'unexpected')
+
+INSTALL_BODY = """import configparser,hashlib,json,os,pathlib,shutil,subprocess,tarfile
 p=pathlib.Path; base=p(BASE); bundle=json.loads(BUNDLE); expected=bundle['source_commit']
 def run(argv):
  r=subprocess.run(argv,capture_output=True,text=True,timeout=180)
@@ -137,9 +141,11 @@ def digest(path):
  with path.open('rb') as f:
   for b in iter(lambda:f.read(1048576),b''): h.update(b)
  return h.hexdigest()
+phase='artifact_verify'
 for name,record in bundle['artifacts'].items():
  path=base/'inputs'/name.replace('/','__')
  assert path.stat().st_size==record['bytes'] and digest(path)==record['sha256']
+phase='source_extract'
 with tarfile.open(base/'inputs/source.tar','r:') as archive:
  seen=set()
  for i,m in enumerate(archive):
@@ -153,11 +159,13 @@ with tarfile.open(base/'inputs/source.tar','r:') as archive:
    target.parent.mkdir(mode=0o755,parents=True,exist_ok=True)
    with target.open('xb') as f: shutil.copyfileobj(archive.extractfile(m),f)
    target.chmod(m.mode)
+phase='source_validate'
 workspace=base/'workspace'
 c=configparser.ConfigParser();c.read(workspace/'.git/config')
 assert c.sections()==['core'] and set(c['core'])<={'repositoryformatversion','filemode','bare','logallrefupdates'}
 assert run(['git','-C',str(workspace),'rev-parse','HEAD'])==expected
 assert run(['git','-C',str(workspace),'diff','--name-only','HEAD'])==''
+phase='binary_install'
 build=workspace/'build-native';build.mkdir(mode=0o700)
 for name,record in bundle['artifacts'].items():
  if name.startswith('bin/'):
@@ -166,15 +174,43 @@ for name,record in bundle['artifacts'].items():
   assert digest(destination)==record['sha256']
 manifest=workspace/'runtime-image-manifest.json';assert not manifest.exists()
 shutil.copyfile(base/'inputs/image-manifest.json',manifest)
+phase='image_load'
 run(['docker','--host','unix:///var/run/docker.sock','image','load','--input',str(base/'inputs/image.tar')])
+phase='image_identity'
 image=json.loads(run(['docker','--host','unix:///var/run/docker.sock','image','inspect',bundle['image_id'],'--format','{{json .Id}}']))
 assert image==bundle['image_id']
+phase='daemon_identity'
 facts=run(['docker','--host','unix:///var/run/docker.sock','info','--format','{{json .ID}}\\n{{json .DockerRootDir}}']).splitlines()
+phase='package_identity'
 packages={}
 for name in PACKAGES:
  packages[name]=run(['dpkg-query','-W','-f=${Version}',name])
 print(json.dumps(dict(source_commit=expected,image_id=image,daemon_id=json.loads(facts[0]),docker_root=json.loads(facts[1]),packages=packages)))
 """
+
+
+# Emit finite diagnostics only. Raw subprocess output, exception messages,
+# paths, archive contents and credentials must never enter public reports.
+INSTALL = "import json,subprocess,sys\nphase='artifact_verify'\ntry:\n" + ''.join(
+    ' ' + line + '\n' for line in INSTALL_BODY.splitlines()) + """except Exception as error:
+ category=('assertion' if isinstance(error,AssertionError) else
+           'timeout' if isinstance(error,subprocess.TimeoutExpired) else
+           'os_error' if isinstance(error,OSError) else
+           'malformed' if isinstance(error,(ValueError,KeyError,TypeError)) else 'unexpected')
+ print(json.dumps({'status':'FAILED','phase':phase,'category':category}))
+ sys.exit(1)
+"""
+
+def install_failure(output):
+    try:
+        value = json.loads(output)
+    except (ValueError, TypeError):
+        return 'guest_extract_image_load_failed'
+    if (type(value) is dict and set(value) == {'status', 'phase', 'category'} and
+            value['status'] == 'FAILED' and value['phase'] in INSTALL_PHASES and
+            value['category'] in INSTALL_ERRORS):
+        return 'guest_install_' + value['phase'] + '_' + value['category']
+    return 'guest_extract_image_load_failed'
 
 
 def fixture_config(provisioned, bundled, observed):
@@ -185,7 +221,7 @@ def fixture_config(provisioned, bundled, observed):
     need(observed['source_commit'] == bundled['source_commit'] and observed['image_id'] == bundled['image_id'], 'guest_source_image_pin_mismatch')
     need(observed['daemon_id'] == endpoint['guest_daemon_id'], 'guest_daemon_changed_during_transfer')
     hashes = bundled['expected_tool_hashes']
-    need(set(hashes) == {'supervisor', 'recovery_inspect', 'clock', 'reader'} and
+    need(set(hashes) == {'supervisor', 'recovery_inspect', 'clock', 'reader', 'credential_rotation'} and
          all(re.fullmatch('[0-9a-f]{64}', value) for value in hashes.values()), 'external_tool_pins_required')
     root = '/home/rateguard/rgvm-' + uuid[:8] + '/r'
     endpoint.update(guest_workspace='/home/rateguard/rgci-' + uuid[:8] + '/workspace',
@@ -255,7 +291,7 @@ class Operations:
             need(code == 0, 'pinned_ssh_transfer_failed')
         script = INSTALL.replace('BASE', repr(base)).replace('BUNDLE', repr(json.dumps(bundled))).replace('PACKAGES', repr(sorted(packages)))
         code, output = command(self.provision_module.ssh_command(endpoint, script), 240)
-        need(code == 0, 'guest_extract_image_load_failed')
+        need(code == 0, install_failure(output))
         result = json.loads(output)
         need(result['packages'] == packages, 'guest_package_pin_drift')
         return result
