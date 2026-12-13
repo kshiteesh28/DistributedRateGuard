@@ -24,7 +24,6 @@
 #include <cstdint>
 #include <iostream>
 #include <memory>
-#include <regex>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -106,7 +105,7 @@ bool Uri(X509* cert, const std::string& expected) {
   return count == 1 && exact;
 }
 std::string Unhex(const std::string& value, std::size_t length) {
-  Need(value.size() == length * 2 && std::regex_match(value, std::regex("[0-9a-f]+")));
+  Need(rateguard::probe::LowerHex(value, length));
   std::string result(length, '\0');
   for (std::size_t i = 0; i < length; ++i) result[i] = static_cast<char>(std::stoul(value.substr(i*2, 2), nullptr, 16));
   return result;
@@ -124,11 +123,10 @@ Inputs Parse(const Json& j) {
   for (const auto& key : keys) Need(j.contains(key) && j[key].is_string() && j[key].get<std::string>().size() <= 4096);
   Inputs x;
   x.target = j.at("target"); x.uri = j.at("expected_server_uri");
-  Need(std::regex_match(x.target, std::regex("127[.]0[.]0[.]1:[1-9][0-9]{3,4}")));
-  x.port = std::stoi(x.target.substr(10)); Need(x.port >= 1024 && x.port <= 65535);
-  Need(std::regex_match(x.uri, std::regex("spiffe://rateguard[.]local/replica/[0-7]/[0-9a-f]{32}")));
+  x.port = rateguard::probe::LoopbackPort(x.target); Need(x.port != 0);
+  Need(rateguard::probe::ReplicaUri(x.uri));
   x.tenant = j.at("tenant_id"); x.operation = j.at("operation_id");
-  for (const auto& selector : {x.tenant, x.operation}) Need(selector.size() <= 128 && std::regex_match(selector, std::regex("[A-Za-z0-9_.-]+")));
+  for (const auto& selector : {x.tenant, x.operation}) Need(rateguard::probe::Selector(selector));
   x.epoch = Unhex(j.at("epoch_id"), 16); x.policy = Unhex(j.at("policy_digest"), 32);
   x.root = Read(j.at("root_certificate_file")); x.cert = Read(j.at("local_certificate_file"));
   x.key = Read(j.at("private_key_file"), true); x.old_root = Read(j.at("old_root_certificate_file"));
