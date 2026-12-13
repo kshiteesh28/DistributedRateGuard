@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "lock_status": "frozen_pending_verification",
+  "lock_status": "validated",
   "target": {
     "runner_label": "ubuntu-24.04",
     "os_id": "ubuntu",
@@ -38,11 +38,17 @@
     "validation": "unverified; separate opt-in compatibility lane; not the dependency mode tested by this lock"
   },
   "validation": {
-    "validated": false,
-    "scope": "Explicit Ubuntu OpenSSL package refresh; pending exact-target clean builds, manifest comparison, native and sanitizer qualification",
+    "validated": true,
+    "scope": "Exact Ubuntu x86_64 primary SDK/toolchain and component snapshot;99CTestgroups in each of two clean builds,12generatedfilesmatch,retainedsanitizerlanes and exactmanifestcomparison passed. Not Release A acceptance.",
+    "observed_run": 49022256914,
+    "observed_commit": "49f8c03e983e9d2aadd8c91bc77df3e71d768cf3",
+    "tested_merge_ref": "674fd8dccf3e22f1d095fdd976158dd9f75c0de1",
+    "clean_rebuild_and_codegen_match": true,
     "input_observation_run": 48926921193,
     "input_observation_job": 150479555670,
-    "reason": "The previous exact development package version is no longer in the stock Ubuntu guest archive; no package drift or downgrade override is permitted."
+    "evidence": "docs/evidence/sdk-qualified-49022256914.json",
+    "release_acceptance": "NOT_EVALUATED",
+    "failed_release_gate": "large strict campaign first epoch failed;0 accepted commits"
   },
   "limitations": [
     "Not a hermetic or bit-for-bit binary reproducibility claim: runner image and transitive system packages are not fully pinned.",

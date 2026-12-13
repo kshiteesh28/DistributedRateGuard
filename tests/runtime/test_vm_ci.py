@@ -1,8 +1,12 @@
 import contextlib
 import importlib.util
+import hashlib
+import io
 import json
 from pathlib import Path
 import tempfile
+import subprocess
+import tarfile
 import types
 import unittest
 from unittest import mock
@@ -13,7 +17,7 @@ ci = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ci)
 
 UUID = '11111111-1111-4111-8111-111111111111'
-PINS = {key: 'a' * 64 for key in ('supervisor', 'recovery_inspect', 'clock', 'reader')}
+PINS = {key: 'a' * 64 for key in ('supervisor', 'recovery_inspect', 'clock', 'reader', 'credential_rotation')}
 PACKAGES = {'libssl-dev': 'sdk-exact', 'docker.io': 'docker-exact', 'git': 'git-exact', 'openssl': 'openssl-exact'}
 
 
@@ -246,6 +250,96 @@ class CiTests(unittest.TestCase):
         self.assertNotIn('reboot', receiver + installer)
         self.assertIn("target.open('xb')", installer)
         self.assertIn("m.isfile() or m.isdir()", installer)
+
+    def execute_installer(self, failure=None):
+        # Real archive parsing, extraction, file copies and SHA256 checks;
+        # only external git/Docker/dpkg commands are deterministic stand-ins.
+        base = self.parent / 'guest'
+        inputs = base / 'inputs'
+        inputs.mkdir(parents=True)
+        source = inputs / 'source.tar'
+        with tarfile.open(source, 'w') as archive:
+            for name, data in (('workspace/.git/config', b'[core]\nbare=false\n'),
+                               ('workspace/main.cpp', b'int main(){}\n')):
+                member = tarfile.TarInfo(name)
+                member.mode = 0o644
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+        artifacts = {}
+        for name, data in (('image.tar', b'image-fixture'), ('image-manifest.json', b'{}'),
+                           ('bin/probe', b'executable-fixture')):
+            path = inputs / name.replace('/', '__')
+            path.write_bytes(data)
+        for path in inputs.iterdir():
+            name = path.name.replace('__', '/')
+            artifacts[name] = dict(bytes=path.stat().st_size,
+                                   sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+        value = bundled()
+        value['artifacts'] = artifacts
+        if failure == 'artifact':
+            (inputs / 'image.tar').write_bytes(b'changed')
+        def external(argv, **_):
+            if argv[0] == 'git':
+                output = value['source_commit'] if 'rev-parse' in argv else ''
+            elif argv[0] == 'dpkg-query':
+                output = PACKAGES[argv[-1]]
+            elif 'load' in argv:
+                if failure == 'timeout':
+                    raise subprocess.TimeoutExpired(argv, 180, output='PRIVATE_SECRET')
+                return types.SimpleNamespace(returncode=1 if failure == 'image' else 0,
+                                             stdout='PRIVATE_SECRET', stderr='PRIVATE_SECRET')
+            elif 'inspect' in argv:
+                output = json.dumps(value['image_id'])
+            else:
+                output = json.dumps('daemon-fixture') + '\n' + json.dumps('/var/lib/docker')
+            return types.SimpleNamespace(returncode=0, stdout=output, stderr='')
+        script = ci.INSTALL.replace('BASE', repr(str(base))).replace('BUNDLE', repr(json.dumps(value))).replace('PACKAGES', repr(sorted(PACKAGES)))
+        output = io.StringIO()
+        status = 0
+        with mock.patch('subprocess.run', side_effect=external), contextlib.redirect_stdout(output):
+            try:
+                exec(compile(script, '<installer-fixture>', 'exec'), {})
+            except SystemExit as error:
+                status = error.code
+        return status, output.getvalue(), base
+
+    def test_real_installer_extracts_and_preserves_executable_and_identity(self):
+        status, output, base = self.execute_installer()
+        self.assertEqual(status, 0)
+        self.assertEqual(json.loads(output), observed())
+        self.assertEqual((base / 'workspace/main.cpp').read_bytes(), b'int main(){}\n')
+        self.assertEqual((base / 'workspace/build-native/probe').stat().st_mode & 0o777, 0o700)
+
+    def test_installer_reports_finite_stage_without_raw_command_error(self):
+        status, output, _ = self.execute_installer('image')
+        self.assertEqual(status, 1)
+        self.assertEqual(json.loads(output), dict(status='FAILED', phase='image_load', category='assertion'))
+        self.assertEqual(ci.install_failure(output), 'guest_install_image_load_assertion')
+        self.assertNotIn('PRIVATE', output)
+
+    def test_installer_timeout_is_bounded_and_sanitized(self):
+        status, output, _ = self.execute_installer('timeout')
+        self.assertEqual(status, 1)
+        self.assertEqual(ci.install_failure(output), 'guest_install_image_load_timeout')
+        self.assertNotIn('PRIVATE', output)
+
+    def test_installer_digest_mismatch_fails_before_extract(self):
+        status, output, base = self.execute_installer('artifact')
+        self.assertEqual(status, 1)
+        self.assertEqual(ci.install_failure(output), 'guest_install_artifact_verify_assertion')
+        self.assertFalse((base / 'workspace').exists())
+
+    def test_transfer_failure_allowlist_refuses_injected_messages(self):
+        for value in ('PRIVATE_SECRET', '{}', json.dumps(dict(status='FAILED', phase='PRIVATE_SECRET', category='assertion')),
+                      json.dumps(dict(status='FAILED', phase='image_load', category='PRIVATE_SECRET')),
+                      json.dumps(dict(status='FAILED', phase='image_load', category='assertion', stderr='PRIVATE_SECRET'))):
+            self.assertEqual(ci.install_failure(value), 'guest_extract_image_load_failed')
+
+    def test_rotation_tool_pin_is_required_before_fixture_creation(self):
+        value = bundled()
+        del value['expected_tool_hashes']['credential_rotation']
+        with self.assertRaisesRegex(ci.Blocked, 'external_tool_pins_required'):
+            ci.fixture_config(dict(endpoint=endpoint()), value, observed())
 
     def test_public_reboot_report_drops_diagnostics_and_fixture(self):
         value = ci.public_reboot(dict(verdict='UNKNOWN', scope='controlled_vm_reboot_lifecycle',
