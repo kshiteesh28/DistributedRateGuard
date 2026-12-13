@@ -58,6 +58,7 @@ class WitnessStateMachine final {
 
   [[nodiscard]] Result<BucketImage> ExpectedImage(std::string_view tenant_id) const noexcept;
   [[nodiscard]] bool draining() const noexcept;
+  [[nodiscard]] std::optional<JournalDrainDiagnostic> journal_drain_diagnostic() const noexcept;
   [[nodiscard]] const JournalHeader& header() const noexcept;
 
  private:

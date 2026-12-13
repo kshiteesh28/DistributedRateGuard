@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location('correctness_campaign', ROOT/'tools/runtime/correctness.py')
@@ -85,6 +86,7 @@ class EvidenceTests(unittest.TestCase):
         result=dict(verdict='PASS',workload='correctness',replicas=n,attempts=attempts,
             source_commit=SOURCE,image_manifest_sha256=c.sha(image),image_id=IMAGE)
         report=dict(verdict='PASS',scope='strict_runtime_history',epoch_id=epoch,commits=attempts,
+            validated_decisions=attempts,evaluated_outcomes={'ALLOW': attempts},
             model_hash=HASH,actual_hash=HASH,per_tenant=per,
             counts=dict(offered=attempts,strict_decisions=attempts,not_delivered=0,forwarded=attempts,completed=attempts))
         manifest=dict(mode='strict',healthy_strict=False,budget_bytes=c.BUDGET,epoch_id=epoch,
@@ -104,17 +106,25 @@ class EvidenceTests(unittest.TestCase):
             d=Path(tmp); image=self.image(d); epoch=self.epoch(d/'epoch',image)
             report=c.qualify_epoch(epoch,SOURCE,image,1,10)
             self.assertEqual(report['commits'],10)
+            self.assertEqual(report['validated_decisions'],10)
             self.assertEqual(report['scheduled'],10)
             self.assertEqual(report['artifact_sha256']['observations.ndjson'],c.sha(epoch/'observations.ndjson'))
             aggregate=c.aggregate([report],SOURCE,IMAGE,10)
             self.assertEqual(aggregate['verdict'],'PASS')
             self.assertEqual(aggregate['scope'],'strict_runtime_correctness_campaign')
             self.assertEqual(aggregate['release_a_acceptance'],'NOT_EVALUATED')
+            self.assertEqual(aggregate['nfr001_acceptance'],'NOT_EVALUATED')
+            self.assertEqual(aggregate['evaluated_outcomes'],{'ALLOW':10})
+            self.assertFalse(aggregate['semantic_coverage']['limited'])
+            self.assertFalse(aggregate['semantic_coverage']['required_replica_counts'])
             self.assertEqual(c.aggregate([report],SOURCE,IMAGE,11)['verdict'],'UNKNOWN')
 
     def test_reject_unknown_incomplete_empty_mixed_and_unbound_artifacts(self):
         mutations=[('history-report.json',lambda r:r.update(verdict='UNKNOWN')),
             ('history-report.json',lambda r:r.update(commits=0)),
+            ('history-report.json',lambda r:r.update(validated_decisions=9)),
+            ('history-report.json',lambda r:r.update(evaluated_outcomes={'OVERLOADED':10})),
+            ('history-report.json',lambda r:r.update(evaluated_outcomes={'ALLOW':9})),
             ('history-command-result.json',lambda r:r.update(stdout_truncated=True)),
             ('result.json',lambda r:r.update(source_commit='e'*40)),
             ('launch-plan.json',lambda r:r['containers'][0].update(image='sha256:'+'f'*64)),
@@ -147,6 +157,7 @@ class EvidenceTests(unittest.TestCase):
             self.write(epoch/'acceptance-manifest.json',manifest)
             report=c.read(epoch/'history-report.json');report['commits']=9
             report['counts'].update(strict_decisions=9,not_delivered=1)
+            report.update(validated_decisions=9,evaluated_outcomes={'ALLOW':9})
             tenant=list(c.correctness_trace(1,10))[-1]['tenant_id'];report['per_tenant'][tenant]['evaluated_versions']-=1
             self.write(epoch/'history-report.json',report)
             command=c.read(epoch/'history-command-result.json');command['stdout']=json.dumps(report)
@@ -154,6 +165,30 @@ class EvidenceTests(unittest.TestCase):
             qualified=c.qualify_epoch(epoch,SOURCE,image,1,10)
             self.assertEqual((qualified['commits'],qualified['scheduled'],qualified['not_delivered']),(9,10,1))
             self.assertEqual(qualified['outcomes']['NOT_DELIVERED'],1)
+
+    def test_limited_is_a_validated_decision_and_errors_are_not(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d=Path(tmp);image=self.image(d)
+            epoch=c.qualify_epoch(self.epoch(d/'epoch',image),SOURCE,image,1,10)
+            # The report fields count independent journal transitions, not only
+            # ALLOWs or final adapter outcomes. Aggregate never substitutes offers.
+            epoch['evaluated_outcomes']={'ALLOW':2,'LIMITED':8}
+            epoch['outcomes']={'ALLOW':2,'LIMITED':5,'OVERLOADED':3}
+            result=c.aggregate([epoch],SOURCE,IMAGE,10)
+            self.assertEqual(result['validated_decisions'],10)
+            self.assertEqual(result['evaluated_outcomes'],{'ALLOW':2,'LIMITED':8})
+            self.assertTrue(result['semantic_coverage']['limited'])
+            self.assertEqual(result['nfr001_acceptance'],'NOT_EVALUATED')
+            epoch['validated_decisions']=13
+            with self.assertRaises(ValueError):c.aggregate([epoch],SOURCE,IMAGE,10)
+
+    def test_new_target_decisions_and_legacy_alias_are_identical(self):
+        common=['--build-dir','/tmp/build','--image-manifest','/tmp/image.json',
+                '--source-commit',SOURCE,'--output-dir','/tmp/campaign']
+        for flag in ('--target-decisions','--target-commits'):
+            with self.subTest(flag=flag),patch.object(c,'campaign',return_value={'verdict':'PASS'}) as run:
+                self.assertEqual(c.main(common+[flag,'12345']),0)
+                self.assertEqual(run.call_args.args[0].target_commits,12345)
 
     def test_campaign_rotation_bounded_stop_and_output_reuse_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:

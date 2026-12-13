@@ -544,6 +544,10 @@ bool WitnessStateMachine::draining() const noexcept {
   return state->draining || state->writer->draining();
 }
 
+std::optional<JournalDrainDiagnostic> WitnessStateMachine::journal_drain_diagnostic() const noexcept {
+  return state_?state_->writer->drain_diagnostic():std::nullopt;
+}
+
 const JournalHeader& WitnessStateMachine::header() const noexcept {
   return state_->header;
 }

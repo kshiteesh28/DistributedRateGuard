@@ -106,6 +106,8 @@ class HistoryEvidenceTests(unittest.TestCase):
             self.assertEqual(result['verdict'], 'PASS')
             self.assertEqual(result['scope'], 'strict_supplied_timestamp_history')
             self.assertEqual(result['runtime_safety_acceptance'], 'NOT_EVALUATED')
+            self.assertEqual(result['validated_decisions'], 3)
+            self.assertEqual(result['evaluated_outcomes'], {'ALLOW': 2, 'LIMITED': 1})
 
     def test_unsealed_incomplete_missing_producer_and_gap_are_typed_unknown(self):
         for mutation in ('unsealed', 'incomplete', 'missing', 'gap'):

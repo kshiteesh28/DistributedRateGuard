@@ -43,6 +43,9 @@ namespace rateguard::runtime {
   const supervisor::witness_v1::JournalHeader& SupervisorWitness::header() const noexcept{
     return machine_->header();
   }
+  std::optional<supervisor::witness_v1::JournalDrainDiagnostic> SupervisorWitness::journal_drain_diagnostic() const noexcept{
+    return machine_?machine_->journal_drain_diagnostic():std::nullopt;
+  }
   bool SupervisorWitness::healthy() const noexcept{
     return server_&&server_->running()&&!machine_->draining()&&clock_->Healthy();
   }

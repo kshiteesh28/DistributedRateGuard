@@ -18,6 +18,11 @@ namespace rateguard::runtime {
     std::string EpochPath(const supervisor::EpochId& epoch) const override;
     supervisor::RuntimeOwnerCheck ValidateOwnership() const noexcept override;
     supervisor::DuplicateFdResult DuplicateEpochFd(const supervisor::EpochId&,const supervisor::PolicyDigest&) const noexcept override;
+    supervisor::DuplicateFdResult DuplicateVerifiedEpochFd(const supervisor::EpochId& epoch,const supervisor::PolicyDigest& digest) const noexcept override {
+      // DuplicateEpochFd already proves both recorded processes and the
+      // directory identity immediately before its CLOEXEC fcntl duplicate.
+      return DuplicateEpochFd(epoch,digest);
+    }
     bool AllowsEpoch(const supervisor::EpochId&,const supervisor::PolicyDigest&) const noexcept override;
     private:
     DelegatedWitnessOwner()=default;

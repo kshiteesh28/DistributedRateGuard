@@ -185,6 +185,14 @@ namespace rateguard::runtime {
               if(found!=health->end()&&found->is_boolean())diagnostic["health_flags"][key]=*found;
             }
           }
+          const auto witness_drain=result.find("witness_drain");
+          if(witness_drain!=result.end()&&witness_drain->is_object()){
+            for(const auto* key:{"stage","error"}){
+              const auto found=witness_drain->find(key);
+              if(found!=witness_drain->end()&&found->is_number_unsigned()&&found->get<std::uint64_t>()<=255)
+                diagnostic["witness_drain"][key]=*found;
+            }
+          }
           const auto drain=result.find("authority_drain");
           if(drain!=result.end()&&drain->is_object()){
             const auto reason=drain->find("reason_code");

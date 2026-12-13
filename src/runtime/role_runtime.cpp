@@ -492,6 +492,12 @@ namespace rateguard::runtime {
             authority_drain["after_response_250us"]=static_cast<unsigned>(drain.witness_failure->after_response_250us);
           }
         }
+        nlohmann::json witness_drain = nullptr;
+        if(witness_runtime){
+          if(const auto diagnostic=witness_runtime->journal_drain_diagnostic())
+            witness_drain={{"stage",static_cast<unsigned>(diagnostic->stage)},
+                           {"error",static_cast<unsigned>(diagnostic->error)}};
+        }
         auto manifest=ReadManifest(c.manifest_file);
         return {
           {
@@ -522,6 +528,7 @@ namespace rateguard::runtime {
             "finished",finished.load()
           }
           ,{"authority_drain",std::move(authority_drain)}
+          ,{"witness_drain",std::move(witness_drain)}
           ,{"failure_code",TraceFailureName(trace_failure.load())}
           ,{"failure_detail",trace_exception.load()}
           ,{"health_flags",{{"clock_healthy",clock_healthy},{"wall_healthy",wall_healthy},

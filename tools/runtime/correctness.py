@@ -3,7 +3,11 @@
 
 Trace generation and artifact aggregation are portable stdlib code. Native
 collection is imported lazily, and must run on the qualified Linux deployment.
-Only complete PASS independent strict_runtime_history results count as commits.
+Only complete PASS independent strict_runtime_history results count as validated
+decisions. Each journal transition counts once, whether ALLOW or LIMITED. Offered,
+missed, precommit-error and merely delivered calls do not meet that denominator.
+The historical commits field and --target-commits option remain compatibility
+aliases; they never meant admitted requests or admitted cost.
 Synthetic unit-test artifacts are fixtures, never native execution evidence.
 """
 from __future__ import annotations
@@ -123,6 +127,10 @@ def qualify_epoch(directory, source_commit, image_manifest, replicas, attempts=M
             report['model_hash'] == report.get('actual_hash'), 'independent_model_hash_mismatch')
     commits = integer(report['commits'])
     require(0 < commits <= attempts, 'no_or_excess_real_commits')
+    require(integer(report['validated_decisions']) == commits, 'validated_decision_count_mismatch')
+    evaluated_outcomes = report['evaluated_outcomes']
+    require(type(evaluated_outcomes) is dict and set(evaluated_outcomes) <= {'ALLOW', 'LIMITED'} and
+            sum(integer(v) for v in evaluated_outcomes.values()) == commits, 'evaluated_outcome_count_mismatch')
     per_tenant = report['per_tenant']
     require(set(per_tenant) == {t['tenant_id'] for t in correctness_tenants()} and
             sum(integer(t['evaluated_versions']) for t in per_tenant.values()) == commits and
@@ -166,7 +174,9 @@ def qualify_epoch(directory, source_commit, image_manifest, replicas, attempts=M
     require((d/'witness-journal.v1').stat().st_size > 0, 'missing_real_journal')
     require(sum(p.stat().st_size for p in (d/'histories').rglob('*') if p.is_file()) +
             (d/'witness-journal.v1').stat().st_size <= BUDGET, 'aggregate_runtime_artifact_budget_exceeded')
-    return dict(epoch_id=plan['epoch_id'], replicas=replicas, commits=commits, scheduled=attempts,
+    return dict(epoch_id=plan['epoch_id'], replicas=replicas, commits=commits, validated_decisions=commits,
+                evaluated_outcomes=evaluated_outcomes, evaluated_tenants=sorted(name for name, value in
+                    per_tenant.items() if value['evaluated_versions'] > 0), scheduled=attempts,
                 history_verdict='PASS', evidence_complete=True, history_scope='strict_runtime_history',
                 delivered=attempts-len(missed), not_delivered=len(missed), outcomes=dict(outcomes),
                 delivered_cost_units=delivered_cost, observed_allow_cost_units=allow_cost,
@@ -181,15 +191,31 @@ def aggregate(epochs, source_commit, image_id, target_commits=1000000):
                 e.get('history_scope') == 'strict_runtime_history' for e in epochs), 'unknown_or_incomplete_epoch')
     require(all(e['source_commit'] == source_commit and e['image_id'] == image_id for e in epochs), 'mixed_source_or_image')
     require(len({e['epoch_id'] for e in epochs}) == len(epochs), 'duplicate_epoch')
-    totals, effects, outcomes = Counter(), Counter(), Counter()
+    totals, effects, outcomes, evaluated = Counter(), Counter(), Counter(), Counter()
+    evaluated_tenants, replica_counts = set(), set()
     for e in epochs:
         require(e['commits'] > 0 and e['commits'] <= e['scheduled'], 'no_real_commits')
+        require(integer(e['validated_decisions']) == e['commits'], 'validated_decision_count_mismatch')
+        require(set(e['evaluated_outcomes']) <= {'ALLOW', 'LIMITED'} and
+                sum(integer(v) for v in e['evaluated_outcomes'].values()) == e['commits'],
+                'evaluated_outcome_count_mismatch')
+        evaluated.update(e['evaluated_outcomes'])
+        evaluated_tenants.update(e['evaluated_tenants'])
+        replica_counts.add(e['replicas'])
         for key in ('commits','scheduled','delivered','not_delivered','delivered_cost_units','observed_allow_cost_units'):
             totals[key] += integer(e[key])
         effects.update(e['native_effect_counts'])
         outcomes.update(e['outcomes'])
+    coverage = dict(allow=evaluated['ALLOW'] > 0, limited=evaluated['LIMITED'] > 0,
+                    all_policy_tenants=evaluated_tenants == {t['tenant_id'] for t in correctness_tenants()},
+                    required_replica_counts={1, 3} <= replica_counts)
     return dict(schema_version=1, scope=SCOPE, verdict='PASS' if totals['commits'] >= target_commits else 'UNKNOWN',
                 numerical_target_met=totals['commits'] >= target_commits, target_real_commits=target_commits,
+                target_validated_decisions=target_commits, validated_decisions=totals['commits'],
+                evaluated_outcomes=dict(evaluated), semantic_coverage=coverage,
+                nfr001_acceptance='NOT_EVALUATED',
+                remaining_safety_evidence=['declared boundary/concurrent case coverage',
+                    'seeded double-spend and reject-all reproducible counterexamples'],
                 totals=dict(totals), native_effect_totals=dict(effects), observed_outcomes=dict(outcomes),
                 source_commit=source_commit, image_id=image_id, epochs=epochs,
                 release_a_acceptance='NOT_EVALUATED', remaining_gates=REMAINING_GATES)
@@ -208,6 +234,7 @@ def campaign(args, collector=None):
     (output/'campaign-plan.json').write_bytes(canonical(dict(schema_version=1, scope=SCOPE,
         source_commit=args.source_commit, image_id=image['image_id'], image_manifest_sha256=frozen_image_hash,
         max_epochs=args.max_epochs, attempts_per_epoch=args.attempts, target_real_commits=args.target_commits,
+        target_validated_decisions=args.target_commits, denominator='validated_ALLOW_or_LIMITED_journal_transitions',
         replica_rotation=[1,3,8], seed=SEED, history_budget_bytes=BUDGET)))
     epochs, report = [], None
     if collector is None:
@@ -250,7 +277,8 @@ def main(argv=None):
     p.add_argument('--source-commit', required=True)
     p.add_argument('--output-dir', required=True, type=Path)
     p.add_argument('--attempts', type=int, default=MAX_ATTEMPTS)
-    p.add_argument('--target-commits', type=int, default=1000000)
+    p.add_argument('--target-decisions', '--target-commits', dest='target_commits', type=int, default=1000000,
+                   help='validated ALLOW or LIMITED journal transitions; --target-commits is a legacy alias')
     p.add_argument('--max-epochs', type=int, default=MAX_EPOCHS)
     args = p.parse_args(argv)
     try:

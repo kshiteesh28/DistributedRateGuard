@@ -561,6 +561,7 @@ def evaluate(manifest, history_paths, journal_path, reader_path=None, observatio
     model_hash, actual_hash, committed = hashlib.sha256(), hashlib.sha256(), set()
     tenant_hashes = {name: (hashlib.sha256(), hashlib.sha256()) for name in tenants}
     admitted = defaultdict(list)
+    evaluated_outcomes = Counter()
     for c in commits:
         aid, tenant = c['attempt_id'], c['tenant_id']
         require(aid in manifest['_attempts'] and aid not in committed, "unknown/duplicate committed attempt")
@@ -585,6 +586,7 @@ def evaluate(manifest, history_paths, journal_path, reader_path=None, observatio
         actual_hash.update(repr((tenant, version + 1, aid, observed)).encode())
         tenant_hashes[tenant][0].update(repr((version + 1, aid, expected)).encode())
         tenant_hashes[tenant][1].update(repr((version + 1, aid, observed)).encode())
+        evaluated_outcomes["ALLOW" if outcome == 1 else "LIMITED"] += 1
         require(expected == observed, f"first divergence tenant={tenant} version={version + 1} attempt={aid}: expected={expected} observed={observed}")
         require(c['previous_state_hash'] == state_hash(manifest, tenant, version, balance, last) and c['state_hash'] == state_hash(manifest, tenant, version + 1, after, now), "state hash divergence")
         event = stages[aid].get(2)
@@ -644,7 +646,7 @@ def evaluate(manifest, history_paths, journal_path, reader_path=None, observatio
             counts['terminal_errors'] += 1
     require(commits, "no real commits: reject-all/empty evidence")
     observations = observation_binding(manifest, stages, observations_path) if observations_path is not None else {'status': 'NOT_EVALUATED'}
-    return {'schema_version': 1, 'verdict': 'UNKNOWN' if unknown else 'PASS', 'scope': 'strict_supplied_timestamp_history', 'runtime_safety_acceptance': 'NOT_EVALUATED', 'epoch_id': manifest['epoch_id'], 'counts': dict(counts), 'commits': len(commits), 'model_hash': model_hash.hexdigest(), 'actual_hash': actual_hash.hexdigest(), 'per_tenant': {name: {'evaluated_versions': state[name][0], 'model_hash': hashes[0].hexdigest(), 'actual_hash': hashes[1].hexdigest()} for name, hashes in tenant_hashes.items()}, 'observation_binding': observations, 'performance_acceptance': 'NOT_EVALUATED'}
+    return {'schema_version': 1, 'verdict': 'UNKNOWN' if unknown else 'PASS', 'scope': 'strict_supplied_timestamp_history', 'runtime_safety_acceptance': 'NOT_EVALUATED', 'epoch_id': manifest['epoch_id'], 'counts': dict(counts), 'commits': len(commits), 'validated_decisions': len(commits), 'evaluated_outcomes': dict(evaluated_outcomes), 'model_hash': model_hash.hexdigest(), 'actual_hash': actual_hash.hexdigest(), 'per_tenant': {name: {'evaluated_versions': state[name][0], 'model_hash': hashes[0].hexdigest(), 'actual_hash': hashes[1].hexdigest()} for name, hashes in tenant_hashes.items()}, 'observation_binding': observations, 'performance_acceptance': 'NOT_EVALUATED'}
 
 
 def evaluate_runtime(manifest, history_paths, journal_path, reader_path, launch_plan,
