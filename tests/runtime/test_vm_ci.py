@@ -283,6 +283,12 @@ class CiTests(unittest.TestCase):
                 output = value['source_commit'] if 'rev-parse' in argv else ''
             elif argv[0] == 'dpkg-query':
                 output = PACKAGES[argv[-1]]
+            elif '{{json .Driver}}' in argv:
+                if failure == 'backend_missing':
+                    return types.SimpleNamespace(returncode=1, stdout='', stderr='PRIVATE_SECRET')
+                output = json.dumps('overlayfs' if failure == 'backend_wrong' else 'overlay2')
+            elif '{{json .DriverStatus}}' in argv:
+                output = json.dumps([['driver-type', 'io.containerd.snapshotter.v1']] if failure == 'backend_containerd' else [['Backing Filesystem', 'extfs']])
             elif 'load' in argv:
                 if failure == 'timeout':
                     raise subprocess.TimeoutExpired(argv, 180, output='PRIVATE_SECRET')
@@ -334,6 +340,18 @@ class CiTests(unittest.TestCase):
                       json.dumps(dict(status='FAILED', phase='image_load', category='PRIVATE_SECRET')),
                       json.dumps(dict(status='FAILED', phase='image_load', category='assertion', stderr='PRIVATE_SECRET'))):
             self.assertEqual(ci.install_failure(value), 'guest_extract_image_load_failed')
+
+    def test_missing_or_wrong_backend_fails_before_image_load(self):
+        for failure, phase in (('backend_missing', 'docker_storage_driver'),
+                               ('backend_wrong', 'docker_storage_driver'),
+                               ('backend_containerd', 'docker_storage_status')):
+            with self.subTest(failure=failure):
+                status, output, _ = self.execute_installer(failure)
+                self.assertEqual(status, 1)
+                self.assertEqual(ci.install_failure(output), 'guest_install_' + phase + '_assertion')
+                self.assertNotIn('PRIVATE', output)
+                import shutil
+                shutil.rmtree(self.parent / 'guest')
 
     def test_rotation_tool_pin_is_required_before_fixture_creation(self):
         value = bundled()

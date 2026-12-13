@@ -18,6 +18,43 @@ spec.loader.exec_module(vm)
 
 
 class VMRebootTests(unittest.TestCase):
+    def test_effective_backend_requires_actual_daemon_driver_and_status(self):
+        good = dict(Driver='overlay2',DriverStatus=[['Backing Filesystem','extfs'],['Supports d_type','true']])
+        self.assertEqual(vm.storage_backend(good),dict(driver='overlay2',containerd_snapshotter=False))
+        for info in (None,{},dict(Driver='overlay2'),dict(Driver='overlayfs',DriverStatus=[]),
+                     dict(Driver='overlay2',DriverStatus=None),dict(Driver='overlay2',DriverStatus='PRIVATE'),
+                     dict(Driver='overlay2',DriverStatus=[['driver-type','io.containerd.snapshotter.v1']]),
+                     dict(Driver='overlay2',DriverStatus=[['malformed']]),
+                     dict(Driver='overlay2',DriverStatus=[['name',False]])):
+            with self.subTest(info=info),self.assertRaises(vm.FixtureError):
+                vm.storage_backend(info)
+
+    def test_reboot_cannot_accept_missing_wrong_or_boolean_coerced_backend_proof(self):
+        for target in ('before','after','both'):
+            for invalid in (None,{},dict(driver='overlayfs',containerd_snapshotter=False),
+                            dict(driver='overlay2',containerd_snapshotter=True),
+                            dict(driver='overlay2',containerd_snapshotter=0),
+                            dict(driver='overlay2',containerd_snapshotter=False,unknown='x')):
+                before,after,fixture,unused = self.evidence()
+                if target in ('before','both'):
+                    before['facts']['docker_storage'] = invalid
+                if target in ('after','both'):
+                    after['facts']['docker_storage'] = invalid
+                with self.subTest(target=target,invalid=invalid),self.assertRaisesRegex(vm.FixtureError,'effective_docker_storage'):
+                    vm.verify_reboot(before,after,fixture)
+
+    def test_guest_facts_reads_daemon_backend_before_accepting_image_or_boot(self):
+        config = dict(guest_machine_id='a'*32,fixture_uuid='11111111-1111-4111-8111-111111111111',
+                      guest_daemon_id='daemon',guest_docker_root='/var/lib/docker')
+        runtime = SimpleNamespace(checked=Mock(return_value=dict(stdout=json.dumps(dict(ApiVersion='1.48')))))
+        engine = SimpleNamespace(request=Mock(return_value=(200,json.dumps(dict(ID='daemon',DockerRootDir='/var/lib/docker',
+                     Driver='overlayfs',DriverStatus=[['driver-type','io.containerd.snapshotter.v1']])).encode())))
+        faults = SimpleNamespace(Engine=Mock(return_value=engine))
+        with patch.object(vm.os,'geteuid',return_value=1000),patch.object(vm.Path,'read_text',side_effect=[config['guest_machine_id'],'b'*32,config['fixture_uuid']]):
+            with self.assertRaisesRegex(vm.FixtureError,'storage_driver_mismatch'):
+                vm.guest_facts(config,runtime,faults)
+        engine.request.assert_called_once_with('GET','/info')
+
     def test_rotation_window_preserves_twenty_offers_and_only_offsets_arrival(self):
         rows = [dict(ordinal=i,arrival_ns=i*20_000_000,tenant_id='smoke',operation_id='cost1',
                      cost_units=1,replica_index=i%3) for i in range(20)]
@@ -230,7 +267,7 @@ class VMRebootTests(unittest.TestCase):
         clock = dict(zip(('boot_uuid', 'namespace_device', 'namespace_inode', 'monotonic_offset_seconds',
                           'monotonic_offset_nanoseconds', 'boottime_offset_seconds', 'boottime_offset_nanoseconds', 'clock_id'),
                          ['d' * 32, '1', '2', '0', '0', '0', '0', '1']))
-        facts = dict(machine_id=fixture['guest_machine_id'], qemu_uuid=fixture['fixture_uuid'], daemon_id='daemon',
+        facts = dict(docker_storage=dict(driver='overlay2',containerd_snapshotter=False),machine_id=fixture['guest_machine_id'], qemu_uuid=fixture['fixture_uuid'], daemon_id='daemon',
                      docker_root='/var/lib/docker', source_revision='b' * 40, image_id='sha256:' + 'c' * 64,
                      boot_uuid='d' * 32, clock_identity=clock, tool_hashes=fixture['expected_tool_hashes'])
         planned, participants, ids, roster = [], [], {}, []

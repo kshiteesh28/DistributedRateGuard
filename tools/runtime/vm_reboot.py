@@ -368,6 +368,26 @@ class Session:
         return dict(return_code=code, output_truncated=self.truncated, **self.buffers)
 
 
+
+def storage_backend(info):
+    """Validate effective daemon state; never infer it from config files."""
+    need(type(info) is dict and info.get('Driver') == 'overlay2', 'guest_docker_storage_driver_mismatch')
+    rows = info.get('DriverStatus')
+    need(type(rows) is list and len(rows) <= 128 and all(type(row) is list and len(row) == 2 and
+         all(type(value) is str and len(value) <= 4096 for value in row) for row in rows),
+         'guest_docker_storage_status_missing_or_malformed')
+    need(not any(row[0] == 'driver-type' and row[1] == 'io.containerd.snapshotter.v1' for row in rows),
+         'guest_docker_containerd_snapshotter_forbidden')
+    return dict(driver='overlay2', containerd_snapshotter=False)
+
+
+def require_storage_proof(facts):
+    proof = facts.get('docker_storage')
+    need(type(proof) is dict and set(proof) == {'driver', 'containerd_snapshotter'} and
+         proof['driver'] == 'overlay2' and proof['containerd_snapshotter'] is False,
+         'guest_effective_docker_storage_proof_missing_or_mismatched')
+
+
 def guest_facts(config, runtime, faults):
     need(os.geteuid() != 0, 'guest_nonroot_required')
     machine = Path('/etc/machine-id').read_text().strip()
@@ -379,6 +399,7 @@ def guest_facts(config, runtime, faults):
     code, body = engine.request('GET', '/info')
     need(code == 200, 'guest_daemon_info')
     info = json.loads(body)
+    effective_storage = storage_backend(info)
     need(info['ID'] == config['guest_daemon_id'] and info['DockerRootDir'] == config['guest_docker_root'], 'guest_daemon_binding_mismatch')
     build = Path(config['guest_workspace']) / config['build_relative']
     image_manifest = json.loads((Path(config['guest_workspace']) / config['image_manifest_relative']).read_text())
@@ -405,7 +426,7 @@ def guest_facts(config, runtime, faults):
     clock = runtime.canonical_clock(dict(zip(runtime.CLOCK_KEYS, sample['identity_fields'])))
     need(clock['boot_uuid'] == boot, 'guest_native_boot_clock_mismatch')
     return dict(machine_id=machine, boot_uuid=boot, qemu_uuid=hardware, daemon_id=info['ID'],
-                docker_root=info['DockerRootDir'], clock_identity=clock, source_revision=config['source_revision'],
+                docker_root=info['DockerRootDir'], docker_storage=effective_storage, clock_identity=clock, source_revision=config['source_revision'],
                 image_id=image, tool_hashes=tool_hashes, engine_api=version['ApiVersion']), engine, build
 
 
@@ -578,8 +599,10 @@ def guest_main(action, config):
 
 def verify_reboot(before, after, config):
     old, new = before['facts'], after['facts']
+    require_storage_proof(old)
+    require_storage_proof(new)
     need(old['boot_uuid'] != new['boot_uuid'] and old['clock_identity']['boot_uuid'] != new['clock_identity']['boot_uuid'], 'actual_native_reboot_fact_missing')
-    for key in ('machine_id', 'qemu_uuid', 'daemon_id', 'docker_root', 'source_revision', 'image_id', 'tool_hashes'):
+    for key in ('machine_id', 'qemu_uuid', 'daemon_id', 'docker_root', 'docker_storage', 'source_revision', 'image_id', 'tool_hashes'):
         need(old[key] == new[key], 'reboot_binding_changed_' + key)
     need(new['machine_id'] == config['guest_machine_id'] and new['qemu_uuid'] == config['fixture_uuid'], 'reconnected_guest_not_fixture')
     need(before['anchors'] == after['anchors'] and before['runtime_root'] == after['runtime_root'] == config['guest_runtime_root'],

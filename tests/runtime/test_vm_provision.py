@@ -436,11 +436,61 @@ class ProvisionTests(unittest.TestCase):
                 self.assertEqual(config['growpart'], {'mode': 'auto', 'devices': ['/']})
                 self.assertTrue(config['resize_rootfs'])
                 # bootcmd runs every boot; runcmd runs once per instance.
-                self.assertEqual(config['bootcmd'], [['chmod', '0444', '/sys/class/dmi/id/product_uuid']])
-                once = [['systemctl', 'enable', '--now', 'docker']] if packages else []
+                boot = [['chmod', '0444', '/sys/class/dmi/id/product_uuid']]
+                if packages:
+                    boot.append(['python3', '-c', vm.DOCKER_STORAGE_BOOTSTRAP])
+                self.assertEqual(config['bootcmd'], boot)
+                once = [['systemctl', 'enable', 'docker'], ['systemctl', 'restart', 'docker']] if packages else []
                 once.append(['python3', '/usr/local/lib/rateguard-bootstrap-diagnostic.py'])
                 once.append(['touch', '/var/lib/rateguard-vm-bootstrap-complete'])
                 self.assertEqual(config['runcmd'], once)
+
+    def storage_bootstrap(self, directory):
+        # Execute the exact guest atomic file algorithm against an owned test
+        # directory, substituting only the guest path and required owner UID.
+        script = vm.DOCKER_STORAGE_BOOTSTRAP.replace("DIRECTORY='/etc/docker'", 'DIRECTORY=' + repr(str(directory)))
+        script = script.replace('ROOT_UID=0', 'ROOT_UID=' + str(os.geteuid()))
+        exec(compile(script, '<owned-guest-storage>', 'exec'), {})
+
+    def test_storage_backend_config_is_private_atomic_and_reboot_idempotent(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary) / 'docker'
+            self.storage_bootstrap(directory)
+            config = directory / 'daemon.json'
+            self.assertEqual(json.loads(config.read_text()), {'features': {'containerd-snapshotter': False}, 'storage-driver': 'overlay2'})
+            self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+            first = config.stat()
+            self.storage_bootstrap(directory)
+            self.assertEqual(config.stat().st_ino, first.st_ino)
+            self.assertEqual(config.stat().st_mtime_ns, first.st_mtime_ns)
+            self.assertFalse((directory / '.rateguard-daemon.json.new').exists())
+
+    def test_storage_backend_refuses_foreign_config_and_symlinks(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary) / 'docker'
+            directory.mkdir()
+            config = directory / 'daemon.json'
+            config.write_text('{"foreign":true}')
+            config.chmod(0o600)
+            with self.assertRaises(AssertionError):
+                self.storage_bootstrap(directory)
+            self.assertEqual(config.read_text(), '{"foreign":true}')
+            config.unlink()
+            external = Path(temporary) / 'external'
+            external.write_text('preserved')
+            config.symlink_to(external)
+            with self.assertRaises(AssertionError):
+                self.storage_bootstrap(directory)
+            self.assertEqual(external.read_text(), 'preserved')
+
+    def test_storage_backend_failed_replace_leaves_no_partial_config(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary) / 'docker'
+            with mock.patch('os.replace', side_effect=OSError('fixture atomic replace failure')):
+                with self.assertRaises(OSError):
+                    self.storage_bootstrap(directory)
+            self.assertFalse((directory / 'daemon.json').exists())
+            self.assertFalse((directory / '.rateguard-daemon.json.new').exists())
 
     def test_explicit_packages_only_no_inferred_versions(self):
         self.assertEqual(vm.package_input(None), {})

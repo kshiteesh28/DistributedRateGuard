@@ -127,6 +127,7 @@ print(json.dumps({'received':True}))
 """
 
 INSTALL_PHASES = ('artifact_verify', 'source_extract', 'source_validate', 'binary_install',
+                  'docker_storage_driver', 'docker_storage_status',
                   'image_load', 'image_identity', 'daemon_identity', 'package_identity')
 INSTALL_ERRORS = ('assertion', 'timeout', 'os_error', 'malformed', 'unexpected')
 
@@ -174,6 +175,12 @@ for name,record in bundle['artifacts'].items():
   assert digest(destination)==record['sha256']
 manifest=workspace/'runtime-image-manifest.json';assert not manifest.exists()
 shutil.copyfile(base/'inputs/image-manifest.json',manifest)
+phase='docker_storage_driver'
+assert json.loads(run(['docker','--host','unix:///var/run/docker.sock','info','--format','{{json .Driver}}']))=='overlay2'
+phase='docker_storage_status'
+status=json.loads(run(['docker','--host','unix:///var/run/docker.sock','info','--format','{{json .DriverStatus}}']))
+assert type(status) is list and all(type(row) is list and len(row)==2 and all(type(v) is str for v in row) for row in status)
+assert not any(row[0]=='driver-type' and row[1]=='io.containerd.snapshotter.v1' for row in status)
 phase='image_load'
 run(['docker','--host','unix:///var/run/docker.sock','image','load','--input',str(base/'inputs/image.tar')])
 phase='image_identity'
