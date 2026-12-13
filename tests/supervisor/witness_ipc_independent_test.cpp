@@ -139,7 +139,8 @@ void TestTypedResponsePayloadsRejectAmbiguity() {
   using rateguard::authority::WitnessQuery;
   using rateguard::authority::WitnessQueryState;
   using rateguard::v1::contract::Commitment;
-  const WitnessFailure failure{Error::TimedOut, Commitment::Possible};
+  const WitnessFailure failure{Error::TimedOut, Commitment::Possible,
+      rateguard::authority::WitnessFailureStage::AfterResponseDeadline,3,79,127};
   const auto encoded_failure = EncodeFailure(failure);
   const auto* failure_bytes = std::get_if<std::vector<std::uint8_t>>(&encoded_failure);
   CHECK(failure_bytes && failure_bytes->size() == 2);
@@ -147,6 +148,13 @@ void TestTypedResponsePayloadsRejectAmbiguity() {
     auto decoded = DecodeFailure(*failure_bytes);
     CHECK(std::holds_alternative<WitnessFailure>(decoded));
     CHECK(std::get<WitnessFailure>(decoded).code == failure.code);
+    CHECK(std::get<WitnessFailure>(decoded).commitment == failure.commitment);
+    // Local diagnostic additions must never change the two-byte wire record.
+    CHECK(std::get<WitnessFailure>(decoded).stage ==
+          rateguard::authority::WitnessFailureStage::Unspecified);
+    CHECK(std::get<WitnessFailure>(decoded).before_send_250us == 0);
+    CHECK(std::get<WitnessFailure>(decoded).response_250us == 0);
+    CHECK(std::get<WitnessFailure>(decoded).after_response_250us == 0);
     auto extra = *failure_bytes; extra.push_back(0);
     CHECK(std::get<WireError>(DecodeFailure(extra)) == WireError::InvalidLength);
     auto unknown = *failure_bytes; unknown[0] = 0xff;
@@ -172,3 +180,4 @@ int main() {
   if (failures) std::cerr << failures << " independent witness IPC checks failed\n";
   return failures ? 1 : 0;
 }
+

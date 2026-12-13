@@ -58,6 +58,22 @@ enum class EventSealResult : std::uint8_t {
   RecorderFailure,
   AlreadyFinalized,
 };
+enum class AuthorityDrainReason : std::uint8_t {
+  None, EventPublicationFailure, VersionExhausted, EventReservationFailure,
+  RequestFingerprintFailure, ValidateUnresolved, ValidateRejected, PermitMismatch,
+  EligibilityAbortFailure, AllocationAbortFailure, StateImageMismatch,
+  BucketMathIntegrityFailure, StateHashFailure, PayloadHashFailure,
+  FingerprintFailure, PermitFingerprintMismatch, PrecommitAbortFailure,
+  CommitNotApplied, WitnessCommitFailure, ReceiptMismatch, AfterAckEventFailure,
+  AfterAckCancelled, AfterAckClockFailure, AfterAckDeadline, AfterAckGateClosed,
+  ReconcileReceiptMissing, ReconcileReceiptMismatch, ReconcileUnexpectedReceipt,
+  Unclassified, StateUnavailable,
+};
+struct AuthorityDrainStatus final {
+  AuthorityDrainReason reason{AuthorityDrainReason::None};
+  std::optional<WitnessFailure> witness_failure;
+};
+[[nodiscard]] const char* AuthorityDrainReasonName(AuthorityDrainReason) noexcept;
 
 namespace detail { struct AuthorityEngineState; }
 
@@ -100,6 +116,9 @@ class AuthorityEngine final {
   [[nodiscard]] EventSealResult SealEvents() noexcept;
 
   [[nodiscard]] bool draining() const noexcept;
+  // Coherent finite first-cause diagnostics only: no tenant/attempt/certificate
+  // data, no unlocked state traversal, and no ability to resume this engine.
+  [[nodiscard]] AuthorityDrainStatus drain_status() const noexcept;
 
   // Read-only composition check for the RPC facade. It binds the engine's
   // already verified strict journal header to the exact immutable registry.
@@ -114,3 +133,4 @@ class AuthorityEngine final {
 };
 
 }  // namespace rateguard::authority
+

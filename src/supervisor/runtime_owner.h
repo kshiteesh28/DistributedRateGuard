@@ -90,6 +90,16 @@ class IWitnessArtifactOwner {
   [[nodiscard]] virtual const RuntimeDomainId& domain_id() const noexcept = 0;
   [[nodiscard]] virtual RuntimeOwnerCheck ValidateOwnership() const noexcept = 0;
   [[nodiscard]] virtual DuplicateFdResult DuplicateEpochFd(const EpochId&,const PolicyDigest&) const noexcept = 0;
+  // Fresh ownership proof and descriptor acquisition in one operation. The
+  // default preserves separate validation for existing owner implementations.
+  // An override may fuse these only if success itself performs a fresh proof;
+  // cached ownership evidence is insufficient.
+  [[nodiscard]] virtual DuplicateFdResult DuplicateVerifiedEpochFd(
+      const EpochId& epoch,const PolicyDigest& digest) const noexcept {
+    const auto proof=ValidateOwnership();
+    if(const auto* error=std::get_if<RuntimeOwnerError>(&proof))return *error;
+    return DuplicateEpochFd(epoch,digest);
+  }
   [[nodiscard]] virtual std::string EpochPath(const EpochId&) const = 0;
   [[nodiscard]] virtual bool AllowsEpoch(const EpochId&,const PolicyDigest&) const noexcept { return true; }
 };

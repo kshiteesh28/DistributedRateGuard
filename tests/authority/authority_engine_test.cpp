@@ -11,6 +11,7 @@
 #include <barrier>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -81,7 +82,8 @@ class DirectWitness final : public IStateWitness {
       ++validate_calls_;
       if (fail_next_validate_draining_) {
         fail_next_validate_draining_ = false;
-        return WitnessFailure{w::Error::Draining, contract::Commitment::NotCommitted};
+        return WitnessFailure{w::Error::Draining, contract::Commitment::NotCommitted,
+                              WitnessFailureStage::RemoteRejected};
       }
     }
     auto result = machine_.Validate(request, image);
@@ -125,14 +127,18 @@ class DirectWitness final : public IStateWitness {
     const auto& id = ack.identity();
     WitnessReceipt receipt{id.binding, id.tenant_id, id.version, id.request_fingerprint,
                            id.payload_hash, ack.journal_index(), ack.record_hash()};
+    std::function<void()> after_ack;
     {
       std::lock_guard lock(mutex_);
       permits_.erase(permit.token);
+      after_ack = std::move(after_next_ack_);
       if (lose_next_ack_) {
         lose_next_ack_ = false;
-        return WitnessFailure{w::Error::IoFailure, contract::Commitment::Possible};
+        return WitnessFailure{w::Error::IoFailure, contract::Commitment::Possible,
+                              WitnessFailureStage::WaitResponse,3,79,127};
       }
     }
+    if (after_ack) after_ack();
     return receipt;
   }
 
@@ -150,6 +156,13 @@ class DirectWitness final : public IStateWitness {
       const auto& id = ack.identity();
       query.receipt.emplace(WitnessReceipt{id.binding, id.tenant_id, id.version,
           id.request_fingerprint, id.payload_hash, ack.journal_index(), ack.record_hash()});
+    }
+    {
+      std::lock_guard lock(mutex_);
+      if (omit_next_query_receipt_) {
+        omit_next_query_receipt_ = false;
+        query.receipt.reset();
+      }
     }
     return query;
   }
@@ -173,6 +186,14 @@ class DirectWitness final : public IStateWitness {
     return WitnessFailure{w::Error::DurabilityUncertain, contract::Commitment::Possible};
   }
 
+  void AfterNextAck(std::function<void()> hook) {
+    std::lock_guard lock(mutex_);
+    after_next_ack_ = std::move(hook);
+  }
+  void OmitNextQueryReceipt() noexcept {
+    std::lock_guard lock(mutex_);
+    omit_next_query_receipt_ = true;
+  }
   void LoseNextAck() noexcept {
     std::lock_guard lock(mutex_);
     lose_next_ack_ = true;
@@ -203,7 +224,9 @@ class DirectWitness final : public IStateWitness {
   mutable std::mutex mutex_;
   std::map<std::uint64_t, w::Reservation> permits_;
   std::uint64_t next_token_{1};
+  std::function<void()> after_next_ack_;
   bool lose_next_ack_{false};
+  bool omit_next_query_receipt_{false};
   bool fail_next_validate_draining_{false};
   int validate_calls_{0};
   int abort_calls_{0};
@@ -417,6 +440,8 @@ void TestStrictAllowLimitedRefillAndEvents() {
     CHECK(value->producers[0].slots[0].event.stage == events::Stage::StrictDecision);
     CHECK(value->producers[0].slots[2].event.outcome == events::Outcome::Limited);
   }
+  CHECK(fixture.engine->drain_status().reason == AuthorityDrainReason::None);
+  CHECK(!fixture.engine->drain_status().witness_failure);
   CHECK(fixture.engine->SealEvents() == EventSealResult::ActiveEpoch);
   CHECK(std::holds_alternative<std::monostate>(fixture.gate->BeginDrain(
       fixture.drain_id, DrainCause::Requested)));
@@ -499,6 +524,14 @@ void TestWitnessDrainingRejectionDoesNotRetryOrCommit() {
   CHECK(fixture.witness_port->validate_calls() == 1);
   CHECK(fixture.witness_port->abort_calls() == 0);
   CHECK(fixture.witness_port->commit_calls() == 0);
+  const auto status = fixture.engine->drain_status();
+  CHECK(status.reason == AuthorityDrainReason::ValidateRejected);
+  CHECK(status.witness_failure.has_value());
+  if (status.witness_failure) {
+    CHECK(status.witness_failure->code == w::Error::Draining);
+    CHECK(status.witness_failure->commitment == contract::Commitment::NotCommitted);
+    CHECK(status.witness_failure->stage == WitnessFailureStage::RemoteRejected);
+  }
   CHECK(fixture.engine->draining());
   CHECK(fixture.gate->phase() == EpochPhase::Draining);
 }
@@ -515,11 +548,30 @@ void TestLostDurableAckReconcilesWithoutResuming() {
     CHECK(error->commitment == contract::Commitment::Possible);
   CHECK(fixture.engine->draining());
   CHECK(fixture.gate->phase() == EpochPhase::Draining);
+  fixture.witness_port->OmitNextQueryReceipt();
+  auto malformed = fixture.engine->Reconcile("tenant-a", platform::MonoNanos{20'000'000}, cancelled);
+  CHECK(std::holds_alternative<ServiceError>(malformed));
+  if (const auto* error = std::get_if<ServiceError>(&malformed)) {
+    CHECK(error->category == contract::ErrorCategory::Internal);
+    CHECK(error->commitment == contract::Commitment::Possible);
+  }
+  CHECK(fixture.engine->drain_status().reason == AuthorityDrainReason::WitnessCommitFailure);
   auto reconciled = fixture.engine->Reconcile("tenant-a", platform::MonoNanos{20'000'000}, cancelled);
   CHECK(std::holds_alternative<WitnessQuery>(reconciled));
   if (auto* query = std::get_if<WitnessQuery>(&reconciled))
     CHECK(query->state == WitnessQueryState::Durable && query->receipt.has_value());
   CHECK(fixture.engine->draining());
+  const auto status = fixture.engine->drain_status();
+  CHECK(status.reason == AuthorityDrainReason::WitnessCommitFailure);
+  CHECK(status.witness_failure.has_value());
+  if (status.witness_failure) {
+    CHECK(status.witness_failure->code == w::Error::IoFailure);
+    CHECK(status.witness_failure->commitment == contract::Commitment::Possible);
+    CHECK(status.witness_failure->stage == WitnessFailureStage::WaitResponse);
+    CHECK(status.witness_failure->before_send_250us == 3);
+    CHECK(status.witness_failure->response_250us == 79);
+    CHECK(status.witness_failure->after_response_250us == 127);
+  }
   auto next = fixture.engine->CheckTrusted(Request("tenant-a", "read", 8),
                                             platform::MonoNanos{30'000'000}, cancelled);
   CHECK(std::holds_alternative<ServiceError>(next));
@@ -556,6 +608,8 @@ void TestEventCapacityFailsClosedBeforeDebit() {
   if (auto* error = std::get_if<ServiceError>(&second))
     CHECK(error->commitment == contract::Commitment::NotCommitted);
   CHECK(fixture.engine->draining());
+  CHECK(fixture.engine->drain_status().reason == AuthorityDrainReason::EventReservationFailure);
+  CHECK(!fixture.engine->drain_status().witness_failure);
   CHECK(fixture.gate->phase() == EpochPhase::Draining);
 }
 
@@ -602,6 +656,71 @@ void TestCommitDeadlineAfterPreparationAbortsBeforeDebit() {
     CHECK(decision->version == 1 && decision->outcome == contract::DecisionOutcome::Allow);
 }
 
+void TestPostAckDeadlineKeepsCommittedDebitAndFirstCause() {
+  Fixture fixture;
+  if (!fixture.engine) return;
+  std::atomic_bool cancelled{false};
+  fixture.witness_port->AfterNextAck([&] { fixture.clock.now.store(150); });
+  auto result = fixture.engine->CheckTrusted(Request("tenant-a", "read", 41),
+                                              platform::MonoNanos{150}, cancelled);
+  CHECK(std::holds_alternative<ServiceError>(result));
+  if (const auto* error = std::get_if<ServiceError>(&result)) {
+    CHECK(error->code == contract::ErrorCode::DeadlineExceeded);
+    CHECK(error->commitment == contract::Commitment::Committed);
+  }
+  CHECK(fixture.engine->draining());
+  CHECK(fixture.gate->phase() == EpochPhase::Draining);
+  const auto status = fixture.engine->drain_status();
+  CHECK(status.reason == AuthorityDrainReason::AfterAckDeadline);
+  CHECK(!status.witness_failure);
+  const auto image = fixture.witness_state->ExpectedImage("tenant-a");
+  CHECK(std::holds_alternative<w::BucketImage>(image));
+  if (const auto* value = std::get_if<w::BucketImage>(&image)) {
+    CHECK(value->version == 1);
+    CHECK(value->balance_subunits == 1'000'000'000ULL);
+  }
+  // A later call stays fenced and cannot overwrite the first cause.
+  auto next = fixture.engine->CheckTrusted(Request("tenant-b", "read", 42),
+                                            platform::MonoNanos{10'000'000}, cancelled);
+  CHECK(std::holds_alternative<ServiceError>(next));
+  CHECK(fixture.engine->drain_status().reason == AuthorityDrainReason::AfterAckDeadline);
+  CHECK(fixture.witness_port->commit_calls() == 1);
+}
+
+void TestDrainDiagnosticPublicationIsCoherent() {
+  Fixture fixture;
+  if (!fixture.engine) return;
+  fixture.witness_port->LoseNextAck();
+  std::atomic_bool cancelled{false}, observing{false}, done{false}, invalid{false};
+  std::thread observer([&] {
+    observing.store(true, std::memory_order_release);
+    do {
+      const bool draining = fixture.engine->draining();
+      const auto status = fixture.engine->drain_status();
+      if (status.reason == AuthorityDrainReason::None) {
+        if (draining || status.witness_failure) invalid.store(true);
+      } else if (status.reason != AuthorityDrainReason::WitnessCommitFailure ||
+                 !status.witness_failure ||
+                 status.witness_failure->code != w::Error::IoFailure ||
+                 status.witness_failure->commitment != contract::Commitment::Possible ||
+                 status.witness_failure->stage != WitnessFailureStage::WaitResponse ||
+                 status.witness_failure->before_send_250us != 3 ||
+                 status.witness_failure->response_250us != 79 ||
+                 status.witness_failure->after_response_250us != 127) {
+        invalid.store(true);
+      }
+    } while (!done.load(std::memory_order_acquire));
+  });
+  while (!observing.load(std::memory_order_acquire)) std::this_thread::yield();
+  auto result = fixture.engine->CheckTrusted(Request("tenant-a", "read", 43),
+                                              platform::MonoNanos{10'000'000}, cancelled);
+  done.store(true, std::memory_order_release);
+  observer.join();
+  CHECK(std::holds_alternative<ServiceError>(result));
+  CHECK(!invalid.load());
+  CHECK(fixture.engine->drain_status().reason == AuthorityDrainReason::WitnessCommitFailure);
+}
+
 }  // namespace
 
 int main() {
@@ -614,6 +733,9 @@ int main() {
   TestEventCapacityFailsClosedBeforeDebit();
   TestDifferentTenantsProgressConcurrently();
   TestCommitDeadlineAfterPreparationAbortsBeforeDebit();
+  TestPostAckDeadlineKeepsCommittedDebitAndFirstCause();
+  TestDrainDiagnosticPublicationIsCoherent();
   if (failures != 0) std::cerr << failures << " authority engine checks failed\n";
   return failures == 0 ? 0 : 1;
 }
+

@@ -202,6 +202,100 @@ std::vector<std::uint8_t> ReadFile(const std::string& path) {
   return {std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
 }
 
+// A directory-only owner exercises the production delegated (no root-fd)
+// branch, with independently counted fresh proofs and mutable failure state.
+class DirectoryOwner : public IWitnessArtifactOwner {
+ public:
+  explicit DirectoryOwner(RuntimeOwner& owner):owner_(owner){}
+  RuntimeOwnerMode mode() const noexcept override{return owner_.mode();}
+  const RuntimeDomainId& domain_id() const noexcept override{return owner_.domain_id();}
+  RuntimeOwnerCheck ValidateOwnership() const noexcept override{
+    ++proofs;
+    if(invalid.load())return RuntimeOwnerError::OwnerProcessChanged;
+    return owner_.ValidateOwnership();
+  }
+  DuplicateFdResult DuplicateEpochFd(const EpochId& epoch,const PolicyDigest& digest) const noexcept override{
+    ++duplicates;
+    const auto proof=ValidateOwnership();
+    if(const auto* error=std::get_if<RuntimeOwnerError>(&proof))return *error;
+    return owner_.DuplicateEpochFd(epoch,digest);
+  }
+  std::string EpochPath(const EpochId& epoch) const override{return owner_.EpochPath(epoch);}
+  mutable std::atomic<unsigned> proofs{0},duplicates{0};
+  std::atomic_bool invalid{false};
+ private:
+  RuntimeOwner& owner_;
+};
+class FusedDirectoryOwner final : public DirectoryOwner {
+ public:
+  using DirectoryOwner::DirectoryOwner;
+  DuplicateFdResult DuplicateVerifiedEpochFd(const EpochId& epoch,const PolicyDigest& digest) const noexcept override{
+    ++combined;
+    return DuplicateEpochFd(epoch,digest);
+  }
+  mutable std::atomic<unsigned> combined{0};
+};
+class InvalidateAfterWrite final : public IJournalIo {
+ public:
+  explicit InvalidateAfterWrite(DirectoryOwner& owner):owner_(owner){}
+  bool FailAt(JournalIoPoint point) noexcept override{
+    if(point==JournalIoPoint::BeforeRecordSync)owner_.invalid.store(true);
+    return false;
+  }
+ private:
+  DirectoryOwner& owner_;
+};
+
+void TestFreshCombinedOwnershipProof() {
+  Fixture fixture;
+  CHECK(fixture.ready);
+  if(!fixture.ready)return;
+  DirectoryOwner fallback(*fixture.owner);
+  auto first=fallback.DuplicateVerifiedEpochFd(fixture.seed->binding().epoch_id,fixture.seed->binding().policy_digest);
+  CHECK(std::holds_alternative<int>(first));
+  if(auto* fd=std::get_if<int>(&first))::close(*fd);
+  CHECK(fallback.proofs.load()==2&&fallback.duplicates.load()==1);
+  fallback.invalid.store(true);
+  const auto rejected=fallback.DuplicateVerifiedEpochFd(fixture.seed->binding().epoch_id,fixture.seed->binding().policy_digest);
+  CHECK(std::get<RuntimeOwnerError>(rejected)==RuntimeOwnerError::OwnerProcessChanged);
+  CHECK(fallback.duplicates.load()==1); // Failed proof never reaches duplicate.
+
+  FusedDirectoryOwner owner(*fixture.owner);
+  auto created=JournalWriter::CreateNew(owner,*fixture.seed,fixture.clock);
+  CHECK(std::holds_alternative<std::unique_ptr<JournalWriter>>(created));
+  if(!std::holds_alternative<std::unique_ptr<JournalWriter>>(created))return;
+  auto writer=std::move(std::get<std::unique_ptr<JournalWriter>>(created));
+  owner.proofs.store(0);owner.duplicates.store(0);owner.combined.store(0);
+  CHECK(!writer->drain_diagnostic());
+  CHECK(std::holds_alternative<DurableAck>(writer->AppendAndFlush(fixture.Commit(),platform::MonoNanos{1'000'000})));
+  CHECK(owner.combined.load()==3); // Pre-write and both post-fsync path proofs retained.
+  CHECK(owner.proofs.load()==4); // One entry proof plus three fresh combined proofs.
+  CHECK(owner.duplicates.load()==3);
+  CHECK(!writer->drain_diagnostic());
+}
+
+void TestCombinedProofIsFreshAfterDurableIo() {
+  Fixture fixture;
+  CHECK(fixture.ready);
+  if(!fixture.ready)return;
+  FusedDirectoryOwner owner(*fixture.owner);
+  InvalidateAfterWrite fault(owner);
+  auto created=JournalWriter::CreateNew(owner,*fixture.seed,fixture.clock,&fault);
+  CHECK(std::holds_alternative<std::unique_ptr<JournalWriter>>(created));
+  if(!std::holds_alternative<std::unique_ptr<JournalWriter>>(created))return;
+  auto writer=std::move(std::get<std::unique_ptr<JournalWriter>>(created));
+  const auto commit=fixture.Commit();
+  CHECK(std::get<Error>(writer->AppendAndFlush(commit,platform::MonoNanos{1'000'000}))==Error::DurabilityUncertain);
+  CHECK(writer->draining());
+  CHECK(writer->QueryAck(commit).state==AckQueryState::Unknown);
+  const auto first=writer->drain_diagnostic();
+  CHECK(first&&first->stage==JournalDrainStage::AfterSyncPaths&&first->error==Error::DurabilityUncertain);
+  owner.invalid.store(false);
+  CHECK(std::get<Error>(writer->AppendAndFlush(commit,platform::MonoNanos{1'000'000}))==Error::Draining);
+  const auto retained=writer->drain_diagnostic();
+  CHECK(retained&&first&&retained->stage==first->stage&&retained->error==first->error);
+}
+
 void TestDurableAppendAndQuery() {
   Fixture fixture;
   CHECK(fixture.ready);
@@ -294,6 +388,9 @@ void TestRecordFaultsAndPostSyncQuery() {
     const auto result = writer->AppendAndFlush(commit, platform::MonoNanos{1'000'000});
     CHECK(std::holds_alternative<Error>(result));
     CHECK(writer->draining());
+    const auto diagnostic=writer->drain_diagnostic();
+    CHECK(diagnostic.has_value());
+    if(diagnostic)CHECK(diagnostic->stage==(point==JournalIoPoint::BeforeRecordSync?JournalDrainStage::Sync:JournalDrainStage::Write));
     CHECK(writer->QueryAck(commit).state == AckQueryState::Unknown);
   }
   Fixture fixture;
@@ -308,6 +405,8 @@ void TestRecordFaultsAndPostSyncQuery() {
   const auto result = writer->AppendAndFlush(commit, platform::MonoNanos{1'000'000});
   CHECK(std::holds_alternative<Error>(result));
   CHECK(writer->draining());
+  const auto diagnostic=writer->drain_diagnostic();
+  CHECK(diagnostic&&diagnostic->stage==JournalDrainStage::AfterSyncFault);
   const auto query = writer->QueryAck(commit);
   CHECK(query.state == AckQueryState::Durable && query.ack.has_value());
   const auto bytes = ReadFile(fixture.JournalPath());
@@ -411,6 +510,8 @@ void TestTruncatedJournalFailsClosed() {
 }  // namespace
 
 int main() {
+  TestFreshCombinedOwnershipProof();
+  TestCombinedProofIsFreshAfterDurableIo();
   TestDurableAppendAndQuery();
   TestHeaderFaultsDoNotReturnWriter();
   TestRecordFaultsAndPostSyncQuery();

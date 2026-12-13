@@ -2,6 +2,8 @@
 #include "runtime/runtime_config.h"
 #include "supervisor/witness_server.h"
 #include "supervisor/witness_protocol.h"
+#include "supervisor/journal_writer.h"
+#include <optional>
 #include <memory>
 namespace rateguard::runtime {
   class SupervisorWitness final {
@@ -10,6 +12,7 @@ namespace rateguard::runtime {
     ~SupervisorWitness();
     const supervisor::witness_v1::JournalHeader& header() const noexcept;
     bool healthy() const noexcept;
+    std::optional<supervisor::witness_v1::JournalDrainDiagnostic> journal_drain_diagnostic() const noexcept;
     private:
     std::shared_ptr<supervisor::witness_v1::WitnessStateMachine> machine_;
     std::unique_ptr<supervisor::WitnessServer> server_;
