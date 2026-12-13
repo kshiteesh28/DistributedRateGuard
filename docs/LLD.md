@@ -1,6 +1,6 @@
 # DistributedRateGuard — Low-Level Design
 
-**Revision:** 20 · **Date:** 2026-12-12 UTC · **Status:** Proposed design with component implementations; strict RPC and trusted adapter qualification have separate evidence; full runtime/deployment and release gates remain open
+**Revision:** 21 · **Date:** 2026-12-13 UTC · **Status:** Proposed design with component implementations; strict RPC and trusted adapter qualification have separate evidence; full runtime/deployment and release gates remain open
 **Current source branch:** `feature/distributed-rateguard`; layout contract on `feature/RG-006-epoch-artifact-layout`
 **Binding sources:** [PRD revision 8](PRD.md), [SRD revision 5](SRD.md)
 **Architecture input:** [proposed HLD revision 5](HLD.md), delivered with this LLD.
@@ -1021,3 +1021,31 @@ The principal review selects [service capacity measurement v1](contracts/service
 ### 30.3 Runtime export retention
 
 [Runtime retention v1](contracts/runtime-history-retention-v1.md) specifies the concrete `RuntimeExportRegistry`, `RuntimeExportRun` and collector `RuntimeRetentionSession` boundaries. Registry/index access and run guards use bounded exclusive file locks; paths and file identities are checked through no-follow descriptors. Startup cleanup precedes traffic. Native CLOSED plus normal cleanup permits finalization; uncertain cleanup cannot. Errors block tool acceptance and remain observable. Only finalized exact local export files expire after seven days; published versioned artifacts and live recovery state are excluded. Unfinalized crash recovery and other exporters remain explicit acceptance gaps rather than guessed deletion authority.
+
+
+## 31. Operational fault barriers and credential replacement — revision 21
+
+This section records the concrete candidate interfaces on `feature/complete-release-a`. PRD8/SRD5 remain binding. Selected normal native tests and scoped operational evidence exist; complete final-source sanitizer, correctness, reboot and release qualification remain required.
+
+| Type / proposed or candidate path | Ownership, contract and evidence boundary |
+| --- | --- |
+| `ConfirmedForwardedCounter`, `src/runtime/forwarded_barrier.h` | One immutable-epoch adapter owns an atomic counter. Only terminal `AdapterOutcome::Forwarded` increments it; generated, scheduled, rejected and attempted calls cannot. Checked cap1,000,000; overflow drains with finite `confirmed_forwarded_capacity`. This proves backend completion, not complete quota-history integrity. |
+| `ObserveConfirmedForwarded`, same header | Single supervisor thread owns the optional emitted-epoch cache. Called after authenticated READY and native process checks. Exact roster adapter, ACTIVE state, epoch, digest, participant, healthy clock and common provenance are mandatory. Emits at most one current-epoch marker; malformed/uncertain proof fails. |
+| `tools/runtime/faults.py --after-forwarded` | Host orchestrator joins ACTIVE→workload-start→native marker→host receipt→SIGKILL start/end timestamps on the verified common clock. It validates this chain before issuing SIGKILL and requires known native exit afterwards. It tests post-forward containment only: it cannot claim the killed replica served the observed request, lost-ACK injection, or complete post-crash admission history. |
+| `AuthorityDrainStatus`, `src/authority/authority_engine.h` | Authority owns one atomically latched first-cause word. Reason, witness code, commitment, local stage and saturated250μs phase buckets are read-only bounded diagnostics. Later failures cannot overwrite the first. Wire failure remains two bytes; no retry, debit, refund, deadline or serving fence changes. |
+| `credential_rotation_contract.h` / `credential_rotation_probe.cpp` | Linux test tool uses production peer verification for fresh-current-credential INVALID_ARGUMENT controls. Old credential rejection requires a currently valid old client chain, different roots, verified current server, actual client Certificate transmission and an allowlisted fatal certificate alert. Reset, timeout, expiry and generic RPC failure cannot pass. No enforcement helper is replaced by the probe. |
+
+The probe has two2s positive RPC controls around a3s negative TLS observation, bounded by a10s orchestration budget. IDs are fresh, distinct and nonzero. Invalid operation controls cannot mutate quota. A dedicated20-offer successor smoke trace alone has a15s leading offset, permitting the observation before its first offer; performance/service traces retain their frozen arrivals and50ms caller/20ms dependency deadlines. The successor must remain ACTIVE with unchanged pinned server, common clock, epoch/policy, source/image/tool hashes and journal prefix. Missing evidence is UNKNOWN. Credentials, private keys, arbitrary exceptions and private paths do not enter exported diagnostics.
+
+The image/bundle/reboot tool inventory includes the byte-pinned `credential_rotation` executable. Local filesystem atomicity and a successful negative TLS observation do not establish production PKI, durable exact post-crash credits, cross-epoch bounds or transparent failover.
+
+Actual diagnostic run49070774405 at1ec9297 observed all three post-forward authority/witness/replica containment cases PASS with known native exits and completed wrapper cleanup. Its admission-history verdict is UNKNOWN, lost-ACK and performance acceptance NOT_EVALUATED. Controlled VM run49070660365 stopped at transfer (`guest_extract_image_load_failed`); reboot and credential rotation remain unverified. Eight witness workers did not fix the stress failure, so four remains the selected baseline pending a measured change. No story or numerical release gate closes from these observations.
+
+
+### 31.1 Fresh delegated journal ownership and finite failure evidence
+
+`IWitnessArtifactOwner::DuplicateVerifiedEpochFd(epoch,digest)` requires fresh ownership validation before returning a duplicate. Its default calls `ValidateOwnership` then `DuplicateEpochFd`, preserving existing implementations. `DelegatedWitnessOwner` overrides it with its existing freshly validating duplicate operation. This avoids two identical validations within a single delegated path-check; it does not cache process identity or remove the before-write/after-sync path checks. Native-root ownership validation is unchanged. Descriptor/inode/mode/domain/digest and journal integrity checks remain mandatory.
+
+`JournalWriter` owns an immutable atomic first-drain diagnostic (finite stage/error). `WitnessStateMachine` and `SupervisorWitness` expose read-only getters; role status and supervisor projection emit only bounded integer fields. This is evidence of a local failure path, not durability proof. Original writer deadlines, fsync-before-ACK, uncertain-result drain and UNKNOWN acknowledgment semantics remain unchanged. Candidate regression tests verify default-interface compatibility, fresh proof counts, invalidation after write and first-cause retention. Native qualification of this candidate is required; no speedup is asserted.
+
+The correctness CLI uses `--target-decisions`, retaining `--target-commits` as an alias. Both mean independently validated journal transitions: ALLOW and LIMITED count, offers/errors/misses do not. Additive outcome/tenant/replica coverage is disclosed separately from its numerical count and remaining mutation/boundary evidence. The original100k-offer/5000checks/s stress trace,12-epoch ceiling and million-decision gate are unchanged.
