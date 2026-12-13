@@ -39,7 +39,7 @@ jobs:
           subprocess.run(['sudo','apt-get','install','--yes',*[k+'='+v for k,v in lock['host_packages'].items()]],check=True)
           PYHOST
       - name: Observe controlled reboot and fenced credential rotation
-        run: python3 tools/runtime/vm_ci.py --source-root "$GITHUB_WORKSPACE" --build-dir "$GITHUB_WORKSPACE/build" --image-manifest "$GITHUB_WORKSPACE/build/runtime-image.json" --work-dir "/tmp/rgvm-contract-${{ github.run_id }}" --output-dir "$GITHUB_WORKSPACE/build/vm-contract" --download --deadline-seconds 1200 --boot-timeout 600
+        run: python3 tools/runtime/vm_ci.py --source-root "$GITHUB_WORKSPACE" --build-dir "$GITHUB_WORKSPACE/build" --image-manifest "$GITHUB_WORKSPACE/build/runtime-image.json" --work-dir "/tmp/rgvm-ci-${{ github.run_id }}" --output-dir "$GITHUB_WORKSPACE/build/vm-contract" --download --deadline-seconds 1200 --boot-timeout 600
       - name: Print bounded public VM result only
         if: ${{ always() }}
         run: |
