@@ -1,6 +1,8 @@
 #include "runtime/participant_readiness.h"
+#include "authority/authority_engine.h"
 #include "runtime/control_connect.h"
 #include "runtime/diagnostic_code.h"
+#include "runtime/forwarded_barrier.h"
 #include "runtime/runtime_config.h"
 #include "runtime/witness_delegation.h"
 #include "runtime/service_runtime.h"
@@ -12,6 +14,22 @@
 #include <iostream>
 namespace rateguard::runtime {
   RuntimeParticipantReadiness::RuntimeParticipantReadiness(supervisor::RuntimeOwner& owner,platform::IClock& clock,platform::IRecordedProcessProbe& probe,std::vector<ControlEndpoint> endpoints):owner_(owner),clock_(clock),probe_(probe),endpoints_(std::move(endpoints)){
+  }
+  bool RuntimeParticipantReadiness::ObserveForwarded(const supervisor::EpochCandidate& candidate,
+      const supervisor::Participant& participant,const nlohmann::json& status) noexcept{
+    try{
+      auto result=ObserveConfirmedForwarded(candidate,participant,status,clock_,forwarded_marker_epoch_);
+      if(const auto* failure=std::get_if<ForwardedBarrierFailure>(&result)){
+        std::cerr<<nlohmann::json{{"readiness_stage","ForwardedBarrier"},
+            {"error_code",*failure==ForwardedBarrierFailure::ClockUnavailable?"clock_binding":"control_response"}}.dump()<<'\n';
+        return false;
+      }
+      if(const auto* observed=std::get_if<ConfirmedForwardedObservation>(&result)){
+        std::cout<<ForwardedObservationJson(*observed).dump()<<'\n'<<std::flush;
+        return static_cast<bool>(std::cout);
+      }
+      return true;
+    }catch(...){return false;}
   }
   nlohmann::json RuntimeParticipantReadiness::Call(const supervisor::Participant& p,const nlohmann::json& request,bool delegation){
 #if !defined(__linux__)
@@ -151,7 +169,7 @@ namespace rateguard::runtime {
           }
           const auto progress=result.find("trace_progress");
           if(progress!=result.end()&&progress->is_object()){
-            for(const auto* key:{"offered","invoked","completed_invocations","scheduled","delivered","missed","output_bytes"}){
+            for(const auto* key:{"offered","invoked","completed_invocations","confirmed_forwarded","scheduled","delivered","missed","output_bytes"}){
               const auto found=progress->find(key);
               if(found!=progress->end()&&found->is_number_unsigned())diagnostic["trace_progress"][key]=*found;
             }
@@ -167,9 +185,37 @@ namespace rateguard::runtime {
               if(found!=health->end()&&found->is_boolean())diagnostic["health_flags"][key]=*found;
             }
           }
+          const auto witness_drain=result.find("witness_drain");
+          if(witness_drain!=result.end()&&witness_drain->is_object()){
+            for(const auto* key:{"stage","error"}){
+              const auto found=witness_drain->find(key);
+              if(found!=witness_drain->end()&&found->is_number_unsigned()&&found->get<std::uint64_t>()<=255)
+                diagnostic["witness_drain"][key]=*found;
+            }
+          }
+          const auto drain=result.find("authority_drain");
+          if(drain!=result.end()&&drain->is_object()){
+            const auto reason=drain->find("reason_code");
+            if(reason!=drain->end()&&reason->is_number_unsigned()&&
+                reason->get<std::uint64_t>()<=static_cast<unsigned>(authority::AuthorityDrainReason::StateUnavailable)){
+              const auto code=reason->get<unsigned>();
+              diagnostic["authority_drain"]["reason_code"]=code;
+              diagnostic["authority_drain"]["reason"]=authority::AuthorityDrainReasonName(
+                  static_cast<authority::AuthorityDrainReason>(code));
+            }
+            const auto present=drain->find("witness_failure_present");
+            if(present!=drain->end()&&present->is_boolean())
+              diagnostic["authority_drain"]["witness_failure_present"]=*present;
+            for(const auto* key:{"witness_error","witness_commitment","witness_stage","before_send_250us","response_250us","after_response_250us"}){
+              const auto found=drain->find(key);
+              if(found!=drain->end()&&found->is_number_unsigned()&&found->get<std::uint64_t>()<=255)
+                diagnostic["authority_drain"][key]=*found;
+            }
+          }
           std::cerr<<diagnostic.dump()<<'\n';
           return false;
         }
+        if(!ObserveForwarded(c,p,result))return false;
       }
       return true;
     }
@@ -238,7 +284,7 @@ namespace rateguard::runtime {
       auto* now=std::get_if<platform::MonoNanos>(&result);
       if(!now)return false;
       auto start=now->value+2000000000ULL;
-      std::cout << nlohmann::json{{"status","workload_start"},{"start_ns",start}}.dump() << '\n' << std::flush;
+      std::cout << nlohmann::json{{"status","workload_start"},{"epoch",Hex(candidate_->epoch_id)},{"start_ns",start}}.dump() << '\n' << std::flush;
       for(const auto& p:candidate_->participants)if(p.role==supervisor::ParticipantRole::Adapter)Call(p,{
         {
           "command","RUN"
@@ -264,7 +310,9 @@ namespace rateguard::runtime {
           }
         }
         );
-        if(!result.value("healthy",false)||!result.value("finished",false))return false;
+        if(!result.value("healthy",false))return false;
+        if(!ObserveForwarded(*candidate_,p,result))return false;
+        if(!result.value("finished",false))return false;
       }
       return true;
     }

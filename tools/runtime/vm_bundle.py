@@ -22,7 +22,8 @@ import time
 
 CAP = 2 * 1024 ** 3
 TOOLS = {'supervisor': 'rateguard_supervisor', 'recovery_inspect': 'rateguard_recovery_inspect',
-         'clock': 'rateguard_clock_linux_smoke', 'reader': 'rateguard_history_inspect'}
+         'clock': 'rateguard_clock_linux_smoke', 'reader': 'rateguard_history_inspect',
+         'credential_rotation': 'rateguard_credential_rotation_probe'}
 ROLES = ('authority', 'replica', 'adapter', 'witness')
 FILES = {**{'tool:' + key: name for key, name in TOOLS.items()},
          **{'binary:' + role: 'rateguard-' + role for role in ROLES}}

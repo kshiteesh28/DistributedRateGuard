@@ -1,5 +1,6 @@
 #include "runtime/service_runtime.h"
 #include "runtime/diagnostic_code.h"
+#include "runtime/forwarded_barrier.h"
 #include "runtime/history_export.h"
 #include "runtime/witness_delegation.h"
 #include "runtime/bounded_output.h"
@@ -48,7 +49,7 @@ namespace rateguard::runtime {
     }
     enum class TraceFailure : std::uint8_t {
       None, OutputSetup, RecorderStopped, MissingMeasurement, Cancelled,
-      OutputFailed, OfferCapacity, OfferPublish, TraceIncomplete, OutputFinish,
+      OutputFailed, OfferCapacity, OfferPublish, TraceIncomplete, OutputFinish, ConfirmedForwardedCapacity,
       Unexpected,
     };
     const char* TraceFailureName(TraceFailure code) noexcept {
@@ -63,6 +64,7 @@ namespace rateguard::runtime {
         case TraceFailure::OfferPublish:return "offered_publish";
         case TraceFailure::TraceIncomplete:return "trace_incomplete";
         case TraceFailure::OutputFinish:return "output_finish";
+        case TraceFailure::ConfirmedForwardedCapacity:return "confirmed_forwarded_capacity";
         default:return "unexpected_workload_failure";
       }
     }
@@ -283,6 +285,7 @@ namespace rateguard::runtime {
         0
       }
       ;
+      ConfirmedForwardedCounter confirmed_forwarded;
       std::atomic<TraceFailure> trace_failure{TraceFailure::None};
       std::atomic<const char*> trace_exception{"none"};
       std::atomic<std::uint64_t> trace_offered{0},trace_invoked{0},trace_scheduled{0},
@@ -474,6 +477,27 @@ namespace rateguard::runtime {
             connection_prepared=healthy;
           }
         }
+        nlohmann::json authority_drain = nullptr;
+        if(engine){
+          const auto drain=engine->drain_status();
+          authority_drain={{"reason",authority::AuthorityDrainReasonName(drain.reason)},
+              {"reason_code",static_cast<unsigned>(drain.reason)},
+              {"witness_failure_present",drain.witness_failure.has_value()}};
+          if(drain.witness_failure){
+            authority_drain["witness_error"]=static_cast<unsigned>(drain.witness_failure->code);
+            authority_drain["witness_commitment"]=static_cast<unsigned>(drain.witness_failure->commitment);
+            authority_drain["witness_stage"]=static_cast<unsigned>(drain.witness_failure->stage);
+            authority_drain["before_send_250us"]=static_cast<unsigned>(drain.witness_failure->before_send_250us);
+            authority_drain["response_250us"]=static_cast<unsigned>(drain.witness_failure->response_250us);
+            authority_drain["after_response_250us"]=static_cast<unsigned>(drain.witness_failure->after_response_250us);
+          }
+        }
+        nlohmann::json witness_drain = nullptr;
+        if(witness_runtime){
+          if(const auto diagnostic=witness_runtime->journal_drain_diagnostic())
+            witness_drain={{"stage",static_cast<unsigned>(diagnostic->stage)},
+                           {"error",static_cast<unsigned>(diagnostic->error)}};
+        }
         auto manifest=ReadManifest(c.manifest_file);
         return {
           {
@@ -503,6 +527,8 @@ namespace rateguard::runtime {
           ,{
             "finished",finished.load()
           }
+          ,{"authority_drain",std::move(authority_drain)}
+          ,{"witness_drain",std::move(witness_drain)}
           ,{"failure_code",TraceFailureName(trace_failure.load())}
           ,{"failure_detail",trace_exception.load()}
           ,{"health_flags",{{"clock_healthy",clock_healthy},{"wall_healthy",wall_healthy},
@@ -510,6 +536,7 @@ namespace rateguard::runtime {
               {"engine_draining",engine_draining},{"workload_failed",workload_failed},
               {"connection_attempted",connection_attempted},{"connection_prepared",connection_prepared}}}
           ,{"trace_progress",{{"offered",trace_offered.load()},{"invoked",trace_invoked.load()},
+              {"confirmed_forwarded",confirmed_forwarded.value()},
               {"completed_invocations",generated.load()},{"scheduled",trace_scheduled.load()},
               {"delivered",trace_delivered.load()},{"missed",trace_missed.load()},
               {"summary_observed",trace_summary_observed.load()},
@@ -590,6 +617,13 @@ namespace rateguard::runtime {
               }
             }
             ,system_deadline,cancel,*backend);
+            if(!confirmed_forwarded.Record(result.outcome)){
+              TraceFailed(TraceFailure::ConfirmedForwardedCapacity);
+              failed.store(true);
+              cancel.store(true);
+              (void)gate->BeginDrain(drain_operation,supervisor::DrainCause::IntegrityFailure);
+              throw std::runtime_error("trace_confirmed_forwarded_capacity");
+            }
             generated.fetch_add(1);
             if(!result.admission_measurement){
               TraceFailed(TraceFailure::MissingMeasurement);
