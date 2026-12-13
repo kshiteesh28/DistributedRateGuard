@@ -487,6 +487,9 @@ namespace rateguard::runtime {
             authority_drain["witness_error"]=static_cast<unsigned>(drain.witness_failure->code);
             authority_drain["witness_commitment"]=static_cast<unsigned>(drain.witness_failure->commitment);
             authority_drain["witness_stage"]=static_cast<unsigned>(drain.witness_failure->stage);
+            authority_drain["before_send_250us"]=static_cast<unsigned>(drain.witness_failure->before_send_250us);
+            authority_drain["response_250us"]=static_cast<unsigned>(drain.witness_failure->response_250us);
+            authority_drain["after_response_250us"]=static_cast<unsigned>(drain.witness_failure->after_response_250us);
           }
         }
         auto manifest=ReadManifest(c.manifest_file);

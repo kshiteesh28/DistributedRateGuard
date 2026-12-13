@@ -157,7 +157,10 @@ void RecordEngineDrain(detail::AuthorityEngineState& state,AuthorityDrainReason 
     record|=(std::uint64_t{1}<<40)|
         ((static_cast<std::uint64_t>(failure->code)&0xffff)<<8)|
         ((static_cast<std::uint64_t>(failure->commitment)&0xff)<<24)|
-        ((static_cast<std::uint64_t>(failure->stage)&0xff)<<32);
+        ((static_cast<std::uint64_t>(failure->stage)&0xff)<<32)|
+        ((static_cast<std::uint64_t>(failure->before_send_250us)&0x7f)<<41)|
+        ((static_cast<std::uint64_t>(failure->response_250us)&0x7f)<<48)|
+        ((static_cast<std::uint64_t>(failure->after_response_250us)&0x7f)<<55);
   }
   std::uint64_t expected=0;
   (void)state.drain_record.compare_exchange_strong(expected,record,std::memory_order_acq_rel,
@@ -837,7 +840,10 @@ AuthorityDrainStatus AuthorityEngine::drain_status() const noexcept {
     status.witness_failure = WitnessFailure{
         static_cast<witness::Error>((record >> 8) & 0xffff),
         static_cast<Commitment>((record >> 24) & 0xff),
-        static_cast<WitnessFailureStage>((record >> 32) & 0xff)};
+        static_cast<WitnessFailureStage>((record >> 32) & 0xff),
+        static_cast<std::uint8_t>((record >> 41) & 0x7f),
+        static_cast<std::uint8_t>((record >> 48) & 0x7f),
+        static_cast<std::uint8_t>((record >> 55) & 0x7f)};
   }
   return status;
 }

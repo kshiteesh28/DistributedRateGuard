@@ -135,7 +135,7 @@ class DirectWitness final : public IStateWitness {
       if (lose_next_ack_) {
         lose_next_ack_ = false;
         return WitnessFailure{w::Error::IoFailure, contract::Commitment::Possible,
-                              WitnessFailureStage::WaitResponse};
+                              WitnessFailureStage::WaitResponse,3,79,127};
       }
     }
     if (after_ack) after_ack();
@@ -568,6 +568,9 @@ void TestLostDurableAckReconcilesWithoutResuming() {
     CHECK(status.witness_failure->code == w::Error::IoFailure);
     CHECK(status.witness_failure->commitment == contract::Commitment::Possible);
     CHECK(status.witness_failure->stage == WitnessFailureStage::WaitResponse);
+    CHECK(status.witness_failure->before_send_250us == 3);
+    CHECK(status.witness_failure->response_250us == 79);
+    CHECK(status.witness_failure->after_response_250us == 127);
   }
   auto next = fixture.engine->CheckTrusted(Request("tenant-a", "read", 8),
                                             platform::MonoNanos{30'000'000}, cancelled);
@@ -700,7 +703,10 @@ void TestDrainDiagnosticPublicationIsCoherent() {
                  !status.witness_failure ||
                  status.witness_failure->code != w::Error::IoFailure ||
                  status.witness_failure->commitment != contract::Commitment::Possible ||
-                 status.witness_failure->stage != WitnessFailureStage::WaitResponse) {
+                 status.witness_failure->stage != WitnessFailureStage::WaitResponse ||
+                 status.witness_failure->before_send_250us != 3 ||
+                 status.witness_failure->response_250us != 79 ||
+                 status.witness_failure->after_response_250us != 127) {
         invalid.store(true);
       }
     } while (!done.load(std::memory_order_acquire));

@@ -21,6 +21,11 @@ struct WitnessFailure final {
   witness::Error code{witness::Error::IoFailure};
   v1::contract::Commitment commitment{v1::contract::Commitment::NotCommitted};
   WitnessFailureStage stage{WitnessFailureStage::Unspecified};
+  // Local elapsed-time diagnostics, rounded up in 250us buckets and saturated
+  // at 127 (31.75ms). These fields are never encoded on the witness wire.
+  std::uint8_t before_send_250us{};
+  std::uint8_t response_250us{};
+  std::uint8_t after_response_250us{};
 };
 template<class T> using WitnessResult = std::variant<T,WitnessFailure>;
 struct WitnessPermit final {

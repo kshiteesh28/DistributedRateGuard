@@ -105,7 +105,25 @@ struct LocalWitnessClient::State {
   RpcResult Call(Opcode opcode,std::vector<std::uint8_t> payload,platform::MonoNanos deadline,
                  const std::atomic_bool& cancel)noexcept{
     RpcResult out;auto stage=WitnessFailureStage::Preflight;
-    const auto fail=[&](witness_v1::Error e,v1::contract::Commitment c){out.failure={e,c,stage};};
+    using DiagnosticClock=std::chrono::steady_clock;
+    const auto started=DiagnosticClock::now();
+    auto sent_at=started,response_at=started;
+    bool response_observed=false;
+    const auto record_timing=[&](){
+      const auto ended=DiagnosticClock::now();
+      const auto bucket=[](auto from,auto to) noexcept {
+        const auto ns=std::chrono::duration_cast<std::chrono::nanoseconds>(to-from).count();
+        if(ns<=0)return std::uint8_t{0};
+        return static_cast<std::uint8_t>(std::min<std::uint64_t>(
+            (static_cast<std::uint64_t>(ns)+249'999)/250'000,127));
+      };
+      out.failure.before_send_250us=bucket(started,out.sent?sent_at:ended);
+      out.failure.response_250us=out.sent?bucket(sent_at,response_observed?response_at:ended):0;
+      out.failure.after_response_250us=response_observed?bucket(response_at,ended):0;
+    };
+    const auto fail=[&](witness_v1::Error e,v1::contract::Commitment c){
+      out.failure={e,c,stage};record_timing();
+    };
 #if !defined(__linux__)
     (void)opcode;(void)payload;(void)deadline;(void)cancel;fail(witness_v1::Error::IoFailure,v1::contract::Commitment::NotCommitted);return out;
 #else
@@ -142,8 +160,8 @@ struct LocalWitnessClient::State {
     stage=WitnessFailureStage::BeforeSendDeadline;
     if(cancel.load(std::memory_order_acquire)||!DeadlineValid(*clock,deadline)){fail(witness_v1::Error::TimedOut,v1::contract::Commitment::NotCommitted);return out;}
     stage=WitnessFailureStage::Send;
-    for(;;){const auto n=::send(fd.get(),bytes->data(),bytes->size(),MSG_DONTWAIT|MSG_NOSIGNAL);if(n==static_cast<ssize_t>(bytes->size())){out.sent=true;break;}
-      if(n>=0){out.sent=n>0;fail(witness_v1::Error::IoFailure,out.sent&&opcode==Opcode::Commit?v1::contract::Commitment::Possible:v1::contract::Commitment::NotCommitted);return out;}
+    for(;;){const auto n=::send(fd.get(),bytes->data(),bytes->size(),MSG_DONTWAIT|MSG_NOSIGNAL);if(n==static_cast<ssize_t>(bytes->size())){out.sent=true;sent_at=DiagnosticClock::now();break;}
+      if(n>=0){out.sent=n>0;if(out.sent)sent_at=DiagnosticClock::now();fail(witness_v1::Error::IoFailure,out.sent&&opcode==Opcode::Commit?v1::contract::Commitment::Possible:v1::contract::Commitment::NotCommitted);return out;}
       if(errno==EINTR)continue;
       if(errno!=EAGAIN&&errno!=EWOULDBLOCK){fail(witness_v1::Error::IoFailure,v1::contract::Commitment::NotCommitted);return out;}
       if(!WaitFd(fd.get(),POLLOUT,*clock,deadline,cancel)){fail(witness_v1::Error::TimedOut,v1::contract::Commitment::NotCommitted);return out;}}
@@ -155,6 +173,7 @@ struct LocalWitnessClient::State {
     stage=WitnessFailureStage::DecodeResponse;
     auto response=DecodePacket(std::span<const std::uint8_t>(reply_bytes.data(),reply_size));auto* packet=std::get_if<Packet>(&response);
     if(!packet||!packet->response||packet->opcode!=opcode||packet->correlation_id!=corr||packet->deadline.value!=deadline.value){fail(witness_v1::Error::InvalidRecord,out.sent&&opcode==Opcode::Commit?v1::contract::Commitment::Possible:v1::contract::Commitment::NotCommitted);return out;}
+    response_at=DiagnosticClock::now();response_observed=true;
     stage=WitnessFailureStage::AfterResponseIdentity;
     const auto server_check=probe->Check(config.expected_server.process,deadline,cancel);const auto* checked=std::get_if<platform::LinuxProcessObservation>(&server_check);
     if(cancel.load(std::memory_order_acquire)||!checked||checked->disposition!=platform::LinuxProcessDisposition::LiveIdentityMatched||
@@ -164,7 +183,7 @@ struct LocalWitnessClient::State {
     stage=WitnessFailureStage::DecodeResponse;
     if(packet->payload.empty()){fail(witness_v1::Error::InvalidRecord,out.sent&&opcode==Opcode::Commit?v1::contract::Commitment::Possible:v1::contract::Commitment::NotCommitted);return out;}
     if(packet->payload[0]==1){const auto failure=DecodeFailure(std::span<const std::uint8_t>(packet->payload).subspan(1));const auto* value=std::get_if<WitnessFailure>(&failure);
-      if(value){out.failure=*value;out.failure.stage=WitnessFailureStage::RemoteRejected;}
+      if(value){out.failure=*value;out.failure.stage=WitnessFailureStage::RemoteRejected;record_timing();}
       else fail(witness_v1::Error::InvalidRecord,out.sent&&opcode==Opcode::Commit?v1::contract::Commitment::Possible:v1::contract::Commitment::NotCommitted);
       return out;
     }
