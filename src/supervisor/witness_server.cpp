@@ -28,7 +28,7 @@ namespace rateguard::supervisor {
 namespace {
 using namespace witness_ipc_v1;
 using namespace witness_v1;
-[[maybe_unused]] constexpr std::size_t kWorkerCount=4, kQueueCapacity=64, kMaxPendingPermits=1024, kMaxTenantCache=10'000;
+[[maybe_unused]] constexpr std::size_t kWorkerCount=8, kQueueCapacity=64, kMaxPendingPermits=1024, kMaxTenantCache=10'000;
 [[maybe_unused]] constexpr std::size_t kMaxControlBytes=256;
 [[maybe_unused]] constexpr std::size_t kBindingWireBytes=80;
 
@@ -462,3 +462,4 @@ WitnessServerError WitnessServer::Stop(platform::MonoNanos deadline,const std::a
 bool WitnessServer::running()const noexcept{return state_&&state_->is_running.load();}
 
 }  // namespace rateguard::supervisor
+

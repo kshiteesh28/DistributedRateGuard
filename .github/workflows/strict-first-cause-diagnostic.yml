@@ -1,7 +1,7 @@
-name: strict-first-cause-diagnostic
+name: strict-witness-worker-experiment
 on:
   push:
-    branches: [diagnostics/strict-first-cause]
+    branches: [diagnostics/witness-workers-8]
 permissions:
   contents: read
 jobs:
