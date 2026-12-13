@@ -7,6 +7,9 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+import queue
+from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location('fault_driver', ROOT / 'tools/runtime/faults.py')
@@ -15,6 +18,27 @@ spec.loader.exec_module(faults)
 
 
 class FaultDriverTests(unittest.TestCase):
+    def clock(self):
+        return dict(zip(faults.runtime.CLOCK_KEYS, ['1' * 32, '1', '2', '0', '0', '0', '0', '1']))
+
+    def plan(self):
+        return dict(epoch_id='b' * 32, policy_digest='c' * 64, clock_identity=self.clock(),
+                    containers=[dict(participant_id='adapter00', role='adapter')])
+
+    def marker(self):
+        return dict(status='forwarded_observed', epoch='b' * 32, policy_digest='c' * 64,
+                    participant_id='adapter00', confirmed_forwarded=1, observed_ns=30,
+                    clock_identity=self.clock())
+
+    def child(self, messages):
+        child = SimpleNamespace(markers=queue.Queue(), process=SimpleNamespace(poll=lambda: 0))
+        for message in messages:
+            child.markers.put(message)
+        return child
+
+    def start(self):
+        return dict(status='workload_start', epoch='b' * 32, start_ns=20)
+
     def evidence(self):
         cid = 'a' * 64
         active = dict(phase='ACTIVE', epoch_id='b' * 32,
@@ -33,6 +57,140 @@ class FaultDriverTests(unittest.TestCase):
         self.assertEqual(report['verdict'], 'PASS')
         self.assertEqual(report['admission_history_verdict'], 'UNKNOWN')
         self.assertEqual(report['safety_acceptance'], 'NOT_EVALUATED')
+
+    def test_forwarded_barrier_requires_real_epoch_counter_and_common_clock(self):
+        with patch.object(faults.time, 'clock_gettime_ns', return_value=40):
+            observed = faults.wait_forwarded(self.child([self.start(), self.marker()]), self.plan(), 10)
+        self.assertEqual(observed['confirmed_forwarded'], 1)
+        self.assertEqual((observed['workload_start_ns'], observed['observed_ns'], observed['received_ns']), (20, 30, 40))
+        self.assertEqual(observed['epoch'], self.plan()['epoch_id'])
+
+    def test_generated_only_missing_or_stale_marker_never_satisfies_barrier(self):
+        for messages in ([self.start()], [self.start(), dict(status='progress', generated=1000000)],
+                         [self.start(), dict(self.marker(), epoch='d' * 32)],
+                         [self.start(), dict(self.marker(), participant_id='authority')],
+                         [dict(self.start(), epoch='d' * 32), self.marker()],
+                         [self.start(), self.start(), self.marker()],
+                         [self.marker()], [dict(status='closed')]):
+            with self.subTest(messages=messages), patch.object(faults.time, 'clock_gettime_ns', return_value=40):
+                with self.assertRaises(faults.runtime.DriverError):
+                    faults.wait_forwarded(self.child(messages), self.plan(), 10)
+
+    def test_forwarded_counter_bounds_and_clock_order_are_not_optional(self):
+        for change in ({'confirmed_forwarded': 0}, {'confirmed_forwarded': True},
+                       {'confirmed_forwarded': 1000001}, {'observed_ns': True},
+                       {'observed_ns': 19}, {'observed_ns': 41},
+                       {'policy_digest': '0' * 64}, {'clock_identity': dict(self.clock(), namespace_inode='3')}):
+            with self.subTest(change=change), patch.object(faults.time, 'clock_gettime_ns', return_value=40):
+                with self.assertRaises(faults.runtime.DriverError):
+                    faults.wait_forwarded(self.child([self.start(), dict(self.marker(), **change)]), self.plan(), 10)
+        for timeout in (False, 0, 31):
+            with self.assertRaises(faults.runtime.DriverError):
+                faults.wait_forwarded(self.child([]), self.plan(), 10, timeout=timeout)
+
+    def postcommit_evidence(self):
+        evidence = self.evidence()
+        active = evidence[0]
+        active.update(policy_digest=self.plan()['policy_digest'], clock_identity=self.clock())
+        active['participants'][0]['role'] = 'AUTHORITY'
+        active['participants'].append(dict(role='ADAPTER', participant_id='adapter00', process=dict(container_id='d' * 64)))
+        evidence[1] = dict(active, phase='CLOSED')
+        evidence[2]['native_exit_known'] = True
+        evidence[3].update(after_forwarded=True, kill_started_ns=41, kill_finished_ns=42,
+            forwarded_barrier=dict(self.marker(), workload_start_ns=20, received_ns=40))
+        evidence[4]['adapter00'] = 'd' * 64
+        evidence[5]['d' * 64] = 404
+        evidence[7] += [dict(Actor=dict(ID='d' * 64), Action=action) for action in ('create', 'start', 'die', 'destroy')]
+        return evidence
+
+    def test_postcommit_scope_keeps_admission_and_lost_ack_window_unqualified(self):
+        report = faults.qualify(*self.postcommit_evidence())
+        self.assertEqual(report['verdict'], 'PASS')
+        self.assertEqual(report['scope'], 'single_epoch_postcommit_fault_containment')
+        self.assertEqual(report['fault_timing'], 'after_confirmed_forwarded')
+        self.assertEqual(report['admission_history_verdict'], 'UNKNOWN')
+        self.assertEqual(report['lost_ack_window_acceptance'], 'NOT_EVALUATED')
+        for change in ({'observed_ns': 42}, {'received_ns': 42}, {'workload_start_ns': 31},
+                       {'epoch': 'e' * 32}, {'confirmed_forwarded': True}):
+            evidence = self.postcommit_evidence()
+            evidence[3]['forwarded_barrier'].update(change)
+            with self.subTest(change=change), self.assertRaises(faults.runtime.DriverError):
+                faults.qualify(*evidence)
+
+    def test_collection_never_kills_before_barrier_or_after_missing_marker(self):
+        # Full driver control flow with mocked native/daemon seams; this is not
+        # Docker evidence. All existing native roster/exit/fencing checks run.
+        for missing in (False, True):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as temp:
+                base = Path(temp).resolve()
+                (base / 'build').mkdir()
+                (base / 'short').mkdir()
+                root = base / 'root'
+                (root / ('epoch-' + 'b' * 32)).mkdir(parents=True)
+                source, image = 'f' * 40, 'sha256:' + 'e' * 64
+                image_path = base / 'image.json'
+                image_path.write_text(json.dumps(dict(source_commit=source, image_id=image)))
+                evidence = self.postcommit_evidence()
+                active, closed, result, _, frozen, _, _, events, _ = evidence
+                plan = dict(self.plan(), domain_id='a' * 32,
+                    containers=[dict(participant_id='authority', role='authority'),
+                                dict(participant_id='adapter00', role='adapter')])
+                observed_order = []
+                class Markers(queue.Queue):
+                    def get(inner, **kwargs):
+                        message = super().get(**kwargs)
+                        if message.get('status') == 'forwarded_observed':
+                            observed_order.append('confirmed_forwarded')
+                        return message
+                child = self.child([])
+                child.markers = Markers()
+                messages = [self.start()] + ([] if missing else [self.marker()])
+                child.messages = [dict(status='active', epoch=plan['epoch_id'])] + messages
+                for message in messages:
+                    child.markers.put(message)
+                child.wait_active = lambda epoch: 10
+                child.finish = lambda **kwargs: dict(result, native_exit_known=True)
+                runner = SimpleNamespace(argv=['unused-native-command'], cleanup=lambda **kwargs: dict(removed=True))
+                class Engine:
+                    calls = 0
+                    def request(inner, method, path):
+                        self.assertEqual(observed_order, ['confirmed_forwarded'])
+                        inner.calls += 1
+                        observed_order.append('SIGKILL')
+                        return 204, b''
+                    def inspect(inner, cid): return 404, None
+                    def domain(inner, domain): return []
+                    def events(inner, domain, since, until): return events
+                engine = Engine()
+                args = SimpleNamespace(output_dir=base / 'output', build_dir=base / 'build', image_manifest=image_path,
+                    source_revision=source, target='authority', replica_slot=0, replicas=3, after_forwarded=True)
+                def checked(argv):
+                    return {'stdout': json.dumps({'ApiVersion': '1.50'}) if 'version' in argv else json.dumps(image)}
+                original_stat = faults.os.stat
+                def stat(path, **kwargs):
+                    return SimpleNamespace(st_dev=1, st_ino=2) if str(path) == '/proc/self/ns/pid' else original_stat(path, **kwargs)
+                with patch.object(faults.sys, 'platform', 'linux'), patch.object(faults.os, 'geteuid', return_value=1000), \
+                     patch.object(faults.os, 'stat', side_effect=stat), \
+                     patch.object(faults.tempfile, 'mkdtemp', return_value=str(base / 'short')), \
+                     patch.object(faults.runtime, 'checked', side_effect=checked), \
+                     patch.object(faults.runtime, '_parse_clock_sample', return_value={'identity_fields': list(self.clock().values())}), \
+                     patch.object(faults.runtime, 'assemble', return_value=(plan, {}, {}, root, base / 'trace')), \
+                     patch.object(faults.runtime, 'prepare_supervisor', return_value=runner), \
+                     patch.object(faults.runtime, 'cleanup_owned', return_value=[]), \
+                     patch.object(faults, 'Supervisor', return_value=child), \
+                     patch.object(faults, 'Engine', return_value=engine), \
+                     patch.object(faults, 'freeze_containers', return_value=frozen), \
+                     patch.object(faults, 'read_manifest', side_effect=[active, closed]), \
+                     patch.object(faults.time, 'clock_gettime_ns', side_effect=[40, 41, 42]):
+                    report = faults.collect(args)
+                if missing:
+                    self.assertEqual(engine.calls, 0)
+                    self.assertEqual(report['verdict'], 'FAIL')
+                    self.assertEqual(report['stage'], 'forwarded_barrier')
+                else:
+                    self.assertEqual(engine.calls, 1)
+                    self.assertEqual(observed_order, ['confirmed_forwarded', 'SIGKILL'])
+                    self.assertEqual(report['verdict'], 'PASS')
 
     def test_cleanup_success_never_replaces_native_fencing(self):
         evidence = self.evidence()

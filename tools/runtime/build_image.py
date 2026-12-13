@@ -20,7 +20,8 @@ import tempfile
 
 ROLES = ("authority", "replica", "adapter", "witness")
 TOOLS = {"supervisor": "rateguard_supervisor", "recovery_inspect": "rateguard_recovery_inspect",
-         "clock": "rateguard_clock_linux_smoke", "reader": "rateguard_history_inspect"}
+         "clock": "rateguard_clock_linux_smoke", "reader": "rateguard_history_inspect",
+         "credential_rotation": "rateguard_credential_rotation_probe"}
 IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}\Z")
 
 

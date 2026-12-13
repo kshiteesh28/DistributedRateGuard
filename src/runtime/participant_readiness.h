@@ -25,7 +25,11 @@ namespace rateguard::runtime {
     platform::IRecordedProcessProbe& probe_;
     std::vector<ControlEndpoint> endpoints_;
     std::optional<supervisor::EpochCandidate> candidate_;
+    std::optional<std::array<std::uint8_t,16>> forwarded_marker_epoch_;
+    bool ObserveForwarded(const supervisor::EpochCandidate&,const supervisor::Participant&,
+                          const nlohmann::json&) noexcept;
     nlohmann::json Call(const supervisor::Participant&,const nlohmann::json&,bool delegation=false);
   }
   ;
 }
+

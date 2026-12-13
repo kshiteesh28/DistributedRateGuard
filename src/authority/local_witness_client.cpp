@@ -104,7 +104,8 @@ struct LocalWitnessClient::State {
 
   RpcResult Call(Opcode opcode,std::vector<std::uint8_t> payload,platform::MonoNanos deadline,
                  const std::atomic_bool& cancel)noexcept{
-    RpcResult out;const auto fail=[&](witness_v1::Error e,v1::contract::Commitment c){out.failure={e,c};};
+    RpcResult out;auto stage=WitnessFailureStage::Preflight;
+    const auto fail=[&](witness_v1::Error e,v1::contract::Commitment c){out.failure={e,c,stage};};
 #if !defined(__linux__)
     (void)opcode;(void)payload;(void)deadline;(void)cancel;fail(witness_v1::Error::IoFailure,v1::contract::Commitment::NotCommitted);return out;
 #else
@@ -125,34 +126,45 @@ struct LocalWitnessClient::State {
     const auto corr=*allocated_correlation;
     Packet request{opcode,false,corr,deadline,std::move(payload)};auto encoded=EncodePacket(request);const auto* bytes=std::get_if<std::vector<std::uint8_t>>(&encoded);
     if(!bytes){fail(witness_v1::Error::InvalidRequest,v1::contract::Commitment::NotCommitted);return out;}
+    stage=WitnessFailureStage::Connect;
     Fd fd(::socket(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC|SOCK_NONBLOCK,0));if(fd.get()<0){fail(witness_v1::Error::IoFailure,v1::contract::Commitment::NotCommitted);return out;}
     int pass=1;if(::setsockopt(fd.get(),SOL_SOCKET,SO_PASSCRED,&pass,sizeof(pass))!=0){fail(witness_v1::Error::IoFailure,v1::contract::Commitment::NotCommitted);return out;}
     sockaddr_un addr{};addr.sun_family=AF_UNIX;std::memcpy(addr.sun_path,config.socket_path.c_str(),config.socket_path.size()+1);
     const int cr=::connect(fd.get(),reinterpret_cast<sockaddr*>(&addr),sizeof(addr));
     if(cr!=0&&errno!=EINPROGRESS&&errno!=EAGAIN){fail(witness_v1::Error::IoFailure,v1::contract::Commitment::NotCommitted);return out;}
     if(cr!=0){if(!WaitFd(fd.get(),POLLOUT,*clock,deadline,cancel)){fail(witness_v1::Error::TimedOut,v1::contract::Commitment::NotCommitted);return out;}int error=0;socklen_t n=sizeof(error);if(::getsockopt(fd.get(),SOL_SOCKET,SO_ERROR,&error,&n)!=0||error!=0){fail(witness_v1::Error::IoFailure,v1::contract::Commitment::NotCommitted);return out;}}
+    stage=WitnessFailureStage::PeerCredentials;
     Creds peer{};if(!GetPeerCred(fd.get(),peer)||peer.uid!=config.expected_server.expected_uid||peer.pid!=static_cast<pid_t>(config.expected_server.process.host_pid)){
       fail(witness_v1::Error::OwnershipFailure,v1::contract::Commitment::NotCommitted);return out;}
+    stage=WitnessFailureStage::BeforeSendIdentity;
     const auto process=probe->Check(config.expected_server.process,deadline,cancel);const auto* observed=std::get_if<platform::LinuxProcessObservation>(&process);
     if(!observed||observed->disposition!=platform::LinuxProcessDisposition::LiveIdentityMatched){fail(witness_v1::Error::OwnershipFailure,v1::contract::Commitment::NotCommitted);return out;}
+    stage=WitnessFailureStage::BeforeSendDeadline;
     if(cancel.load(std::memory_order_acquire)||!DeadlineValid(*clock,deadline)){fail(witness_v1::Error::TimedOut,v1::contract::Commitment::NotCommitted);return out;}
+    stage=WitnessFailureStage::Send;
     for(;;){const auto n=::send(fd.get(),bytes->data(),bytes->size(),MSG_DONTWAIT|MSG_NOSIGNAL);if(n==static_cast<ssize_t>(bytes->size())){out.sent=true;break;}
       if(n>=0){out.sent=n>0;fail(witness_v1::Error::IoFailure,out.sent&&opcode==Opcode::Commit?v1::contract::Commitment::Possible:v1::contract::Commitment::NotCommitted);return out;}
       if(errno==EINTR)continue;
       if(errno!=EAGAIN&&errno!=EWOULDBLOCK){fail(witness_v1::Error::IoFailure,v1::contract::Commitment::NotCommitted);return out;}
       if(!WaitFd(fd.get(),POLLOUT,*clock,deadline,cancel)){fail(witness_v1::Error::TimedOut,v1::contract::Commitment::NotCommitted);return out;}}
+    stage=WitnessFailureStage::WaitResponse;
     if(!WaitFd(fd.get(),POLLIN,*clock,deadline,cancel)){fail(witness_v1::Error::TimedOut,out.sent&&opcode==Opcode::Commit?v1::contract::Commitment::Possible:v1::contract::Commitment::NotCommitted);return out;}
+    stage=WitnessFailureStage::Receive;
     std::array<std::uint8_t,kMaxPacketBytes> reply_bytes{};std::size_t reply_size=0;Creds scm{};
     if(!Receive(fd.get(),reply_bytes,reply_size,scm)||scm.uid!=peer.uid||scm.pid!=peer.pid){fail(witness_v1::Error::OwnershipFailure,out.sent&&opcode==Opcode::Commit?v1::contract::Commitment::Possible:v1::contract::Commitment::NotCommitted);return out;}
+    stage=WitnessFailureStage::DecodeResponse;
     auto response=DecodePacket(std::span<const std::uint8_t>(reply_bytes.data(),reply_size));auto* packet=std::get_if<Packet>(&response);
     if(!packet||!packet->response||packet->opcode!=opcode||packet->correlation_id!=corr||packet->deadline.value!=deadline.value){fail(witness_v1::Error::InvalidRecord,out.sent&&opcode==Opcode::Commit?v1::contract::Commitment::Possible:v1::contract::Commitment::NotCommitted);return out;}
+    stage=WitnessFailureStage::AfterResponseIdentity;
     const auto server_check=probe->Check(config.expected_server.process,deadline,cancel);const auto* checked=std::get_if<platform::LinuxProcessObservation>(&server_check);
     if(cancel.load(std::memory_order_acquire)||!checked||checked->disposition!=platform::LinuxProcessDisposition::LiveIdentityMatched||
-       !ClockMatches(*clock,config.expected_server.process.clock_identity)||!DeadlineValid(*clock,deadline)){
+       !ClockMatches(*clock,config.expected_server.process.clock_identity)||
+       (stage=WitnessFailureStage::AfterResponseDeadline,!DeadlineValid(*clock,deadline))){
       fail(witness_v1::Error::OwnershipFailure,out.sent&&opcode==Opcode::Commit?v1::contract::Commitment::Possible:v1::contract::Commitment::NotCommitted);return out;}
+    stage=WitnessFailureStage::DecodeResponse;
     if(packet->payload.empty()){fail(witness_v1::Error::InvalidRecord,out.sent&&opcode==Opcode::Commit?v1::contract::Commitment::Possible:v1::contract::Commitment::NotCommitted);return out;}
     if(packet->payload[0]==1){const auto failure=DecodeFailure(std::span<const std::uint8_t>(packet->payload).subspan(1));const auto* value=std::get_if<WitnessFailure>(&failure);
-      if(value)out.failure=*value;
+      if(value){out.failure=*value;out.failure.stage=WitnessFailureStage::RemoteRejected;}
       else fail(witness_v1::Error::InvalidRecord,out.sent&&opcode==Opcode::Commit?v1::contract::Commitment::Possible:v1::contract::Commitment::NotCommitted);
       return out;
     }
@@ -185,59 +197,60 @@ std::variant<std::unique_ptr<LocalWitnessClient>,LocalWitnessClientError> LocalW
 
 WitnessResult<WitnessPermit> LocalWitnessClient::Validate(const witness_v1::StrictRequest& request,
     const witness_v1::BucketImage& before,platform::MonoNanos deadline,const std::atomic_bool& cancel)noexcept{
-  if(!state_||request.binding!=state_->config.binding)return WitnessFailure{witness_v1::Error::WrongEpochOrPolicy,v1::contract::Commitment::NotCommitted};
+  if(!state_||request.binding!=state_->config.binding)return WitnessFailure{witness_v1::Error::WrongEpochOrPolicy,v1::contract::Commitment::NotCommitted,WitnessFailureStage::Preflight};
   auto payload=supervisor::witness_ipc_v1::EncodeStrictRequest(request,before);auto* bytes=std::get_if<std::vector<std::uint8_t>>(&payload);
-  if(!bytes)return WitnessFailure{witness_v1::Error::InvalidRequest,v1::contract::Commitment::NotCommitted};
+  if(!bytes)return WitnessFailure{witness_v1::Error::InvalidRequest,v1::contract::Commitment::NotCommitted,WitnessFailureStage::Preflight};
   auto rpc=state_->Call(supervisor::witness_ipc_v1::Opcode::Validate,std::move(*bytes),deadline,cancel);if(!rpc.response)return rpc.failure;
   auto decoded=supervisor::witness_ipc_v1::DecodePermit(rpc.response->payload,request);if(auto* permit=std::get_if<WitnessPermit>(&decoded))return std::move(*permit);
-  return WitnessFailure{witness_v1::Error::InvalidRecord,v1::contract::Commitment::NotCommitted};
+  return WitnessFailure{witness_v1::Error::InvalidRecord,v1::contract::Commitment::NotCommitted,WitnessFailureStage::DecodeResponse};
 }
 
 WitnessResult<WitnessReceipt> LocalWitnessClient::Commit(const WitnessPermit& permit,const witness_v1::StrictCommit& commit,
     platform::MonoNanos deadline,const std::atomic_bool& cancel)noexcept{
   if(!state_||permit.token==0||permit.request.binding!=state_->config.binding||!SameRequest(permit.request,commit.request))
-    return WitnessFailure{witness_v1::Error::InvalidRequest,v1::contract::Commitment::NotCommitted};
+    return WitnessFailure{witness_v1::Error::InvalidRequest,v1::contract::Commitment::NotCommitted,WitnessFailureStage::Preflight};
   auto fp=witness_v1::RequestFingerprint(commit.request);const auto* fingerprint=std::get_if<witness_v1::Digest>(&fp);
-  if(!fingerprint||*fingerprint!=permit.fingerprint)return WitnessFailure{witness_v1::Error::FingerprintConflict,v1::contract::Commitment::NotCommitted};
+  if(!fingerprint||*fingerprint!=permit.fingerprint)return WitnessFailure{witness_v1::Error::FingerprintConflict,v1::contract::Commitment::NotCommitted,WitnessFailureStage::Preflight};
   auto encoded=supervisor::witness_ipc_v1::EncodeStrictCommit(commit);auto* body=std::get_if<std::vector<std::uint8_t>>(&encoded);
-  if(!body)return WitnessFailure{witness_v1::Error::InvalidRequest,v1::contract::Commitment::NotCommitted};
+  if(!body)return WitnessFailure{witness_v1::Error::InvalidRequest,v1::contract::Commitment::NotCommitted,WitnessFailureStage::Preflight};
   std::vector<std::uint8_t> payload;try{payload.reserve(8+body->size());for(int shift=56;shift>=0;shift-=8)payload.push_back(static_cast<std::uint8_t>(permit.token>>shift));payload.insert(payload.end(),body->begin(),body->end());}
-  catch(...){return WitnessFailure{witness_v1::Error::AllocationFailure,v1::contract::Commitment::NotCommitted};}
+  catch(...){return WitnessFailure{witness_v1::Error::AllocationFailure,v1::contract::Commitment::NotCommitted,WitnessFailureStage::Preflight};}
   auto rpc=state_->Call(supervisor::witness_ipc_v1::Opcode::Commit,std::move(payload),deadline,cancel);if(!rpc.response)return rpc.failure;
   auto decoded=supervisor::witness_ipc_v1::DecodeReceipt(rpc.response->payload);auto* receipt=std::get_if<WitnessReceipt>(&decoded);
   const auto ph=witness_v1::PayloadHash(commit);const auto* payload_hash=std::get_if<witness_v1::Digest>(&ph);
   if(!receipt||!payload_hash||receipt->binding!=commit.request.binding||receipt->tenant_id!=commit.request.tenant_id||
      receipt->version!=commit.request.version||receipt->fingerprint!=*fingerprint||receipt->payload_hash!=*payload_hash||receipt->journal_index==0)
-    return WitnessFailure{witness_v1::Error::InvalidRecord,rpc.sent?v1::contract::Commitment::Possible:v1::contract::Commitment::NotCommitted};
+    return WitnessFailure{witness_v1::Error::InvalidRecord,rpc.sent?v1::contract::Commitment::Possible:v1::contract::Commitment::NotCommitted,WitnessFailureStage::DecodeResponse};
   return std::move(*receipt);
 }
 
 WitnessResult<WitnessQuery> LocalWitnessClient::QueryAck(const witness_v1::StrictCommit& commit,
     platform::MonoNanos deadline,const std::atomic_bool& cancel)noexcept{
-  if(!state_||commit.request.binding!=state_->config.binding)return WitnessFailure{witness_v1::Error::WrongEpochOrPolicy,v1::contract::Commitment::NotCommitted};
+  if(!state_||commit.request.binding!=state_->config.binding)return WitnessFailure{witness_v1::Error::WrongEpochOrPolicy,v1::contract::Commitment::NotCommitted,WitnessFailureStage::Preflight};
   auto payload=supervisor::witness_ipc_v1::EncodeStrictCommit(commit);auto* bytes=std::get_if<std::vector<std::uint8_t>>(&payload);
-  if(!bytes)return WitnessFailure{witness_v1::Error::InvalidRequest,v1::contract::Commitment::NotCommitted};
+  if(!bytes)return WitnessFailure{witness_v1::Error::InvalidRequest,v1::contract::Commitment::NotCommitted,WitnessFailureStage::Preflight};
   auto rpc=state_->Call(supervisor::witness_ipc_v1::Opcode::QueryAck,std::move(*bytes),deadline,cancel);if(!rpc.response)return rpc.failure;
   auto decoded=supervisor::witness_ipc_v1::DecodeQuery(rpc.response->payload);auto* query=std::get_if<WitnessQuery>(&decoded);
-  if(!query)return WitnessFailure{witness_v1::Error::InvalidRecord,v1::contract::Commitment::NotCommitted};
+  if(!query)return WitnessFailure{witness_v1::Error::InvalidRecord,v1::contract::Commitment::NotCommitted,WitnessFailureStage::DecodeResponse};
   if(query->state==WitnessQueryState::Durable){const auto fp=witness_v1::RequestFingerprint(commit.request);const auto* f=std::get_if<witness_v1::Digest>(&fp);const auto ph=witness_v1::PayloadHash(commit);const auto*p=std::get_if<witness_v1::Digest>(&ph);
     if(!query->receipt||!f||!p||query->receipt->binding!=commit.request.binding||query->receipt->tenant_id!=commit.request.tenant_id||
        query->receipt->version!=commit.request.version||query->receipt->fingerprint!=*f||query->receipt->payload_hash!=*p)
-      return WitnessFailure{witness_v1::Error::InvalidRecord,v1::contract::Commitment::Possible};}
+      return WitnessFailure{witness_v1::Error::InvalidRecord,v1::contract::Commitment::Possible,WitnessFailureStage::DecodeResponse};}
   return std::move(*query);
 }
 
 WitnessResult<std::monostate> LocalWitnessClient::Abort(const WitnessPermit& permit,platform::MonoNanos deadline,
     const std::atomic_bool& cancel)noexcept{
   if(!state_||permit.token==0||permit.request.binding!=state_->config.binding)
-    return WitnessFailure{witness_v1::Error::InvalidRequest,v1::contract::Commitment::NotCommitted};
+    return WitnessFailure{witness_v1::Error::InvalidRequest,v1::contract::Commitment::NotCommitted,WitnessFailureStage::Preflight};
   const auto fp=witness_v1::RequestFingerprint(permit.request);const auto* fingerprint=std::get_if<witness_v1::Digest>(&fp);
-  if(!fingerprint||*fingerprint!=permit.fingerprint)return WitnessFailure{witness_v1::Error::FingerprintConflict,v1::contract::Commitment::NotCommitted};
+  if(!fingerprint||*fingerprint!=permit.fingerprint)return WitnessFailure{witness_v1::Error::FingerprintConflict,v1::contract::Commitment::NotCommitted,WitnessFailureStage::Preflight};
   std::vector<std::uint8_t> payload;try{payload.reserve(40);for(int shift=56;shift>=0;shift-=8)payload.push_back(static_cast<std::uint8_t>(permit.token>>shift));payload.insert(payload.end(),permit.fingerprint.begin(),permit.fingerprint.end());}
-  catch(...){return WitnessFailure{witness_v1::Error::AllocationFailure,v1::contract::Commitment::NotCommitted};}
+  catch(...){return WitnessFailure{witness_v1::Error::AllocationFailure,v1::contract::Commitment::NotCommitted,WitnessFailureStage::Preflight};}
   auto rpc=state_->Call(supervisor::witness_ipc_v1::Opcode::Abort,std::move(payload),deadline,cancel);if(!rpc.response)return rpc.failure;
-  if(!rpc.response->payload.empty())return WitnessFailure{witness_v1::Error::InvalidRecord,v1::contract::Commitment::NotCommitted};
+  if(!rpc.response->payload.empty())return WitnessFailure{witness_v1::Error::InvalidRecord,v1::contract::Commitment::NotCommitted,WitnessFailureStage::DecodeResponse};
   return std::monostate{};
 }
 
 }  // namespace rateguard::authority
+

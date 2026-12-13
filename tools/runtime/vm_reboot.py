@@ -29,7 +29,102 @@ import uuid
 MAX_OUTPUT = 1024 * 1024
 GAPS = []
 TOOL_FILES = {'supervisor': 'rateguard_supervisor', 'recovery_inspect': 'rateguard_recovery_inspect',
-              'clock': 'rateguard_clock_linux_smoke', 'reader': 'rateguard_history_inspect'}
+              'clock': 'rateguard_clock_linux_smoke', 'reader': 'rateguard_history_inspect',
+              'credential_rotation': 'rateguard_credential_rotation_probe'}
+ROTATION_WINDOW_NS = 15_000_000_000
+ROTATION_OPERATION = '__trust_rotation_probe_invalid__'
+
+
+def rotation_trace(rows):
+    """Dedicated VM successor window; retain all original smoke rows/ordinals."""
+    need(type(rows) is list and len(rows) == 20 and all(type(row['arrival_ns']) is int and
+         0 <= row['arrival_ns'] < 90_000_000_000 - ROTATION_WINDOW_NS for row in rows),
+         'rotation_smoke_trace_bounds')
+    return [{**row, 'arrival_ns': row['arrival_ns'] + ROTATION_WINDOW_NS} for row in rows]
+
+
+def verify_credential_probe(probe, old_root, new_root, server_uri):
+    need(type(probe) is dict and type(probe.get('schema_version')) is int and probe['schema_version'] == 1 and
+         probe.get('scope') == 'owned_epoch_trust_rotation' and probe.get('verdict') == 'PASS',
+         'credential_probe_not_qualified')
+    for field in ('positive_before_code', 'positive_after_code'):
+        need(type(probe.get(field)) is int and probe[field] == 3, 'credential_positive_not_authenticated_invalid')
+    need(type(probe.get('fatal_certificate_alert')) is int and probe['fatal_certificate_alert'] in (42, 46, 48),
+         'credential_rejection_not_certificate_alert')
+    for field in ('old_chain_valid', 'old_key_matches', 'roots_differ', 'negative_server_chain',
+                  'negative_server_pin_uri', 'old_certificate_sent', 'negative_h2'):
+        need(probe.get(field) is True, 'credential_identity_evidence_missing')
+    for field in ('old_root_sha256', 'new_root_sha256', 'server_leaf_sha256'):
+        need(type(probe.get(field)) is str and re.fullmatch('[0-9a-f]{64}', probe[field]), 'credential_digest_invalid')
+    need(probe['old_root_sha256'] == old_root and probe['new_root_sha256'] == new_root and
+         old_root != new_root and probe.get('server_uri') == server_uri, 'credential_root_or_peer_binding')
+    need(type(probe.get('started_ns')) is int and type(probe.get('finished_ns')) is int and
+         0 < probe['started_ns'] <= probe['finished_ns'], 'credential_native_time_order')
+
+
+def rotation_probe(runtime, faults, engine, build, output, initial, plan, root, child, facts):
+    """Run bracketed native controls on the owned ACTIVE successor only."""
+    active_path = root / ('epoch-' + plan['epoch_id']) / 'manifest-store/manifest.json'
+    active = faults.read_manifest(active_path, plan, 'ACTIVE')
+    ids = faults.freeze_containers(engine, plan, active)
+    adapter = json.loads((output/'configs/adapter00.json').read_text())
+    replica = json.loads((output/'configs/replica00.json').read_text())
+    policy = json.loads((output/'input/policy.json').read_text())
+    old_policy = json.loads((initial/'input/policy.json').read_text())
+    need(adapter['upstream_address'] == replica['listen_address'] and adapter['upstream_uri'] == replica['local_uri'] and
+         policy['epoch_id'] == plan['epoch_id'] and runtime.digest(policy) == plan['policy_digest'] and
+         runtime.canonical_clock(active['clock_identity']) == runtime.canonical_clock(facts['clock_identity']),
+         'credential_active_configuration_binding')
+    tenant = policy['tenants'][0]
+    need(ROTATION_OPERATION not in {operation['operation_id'] for operation in tenant['operations']},
+         'credential_probe_operation_must_be_unknown')
+    new_pki, old_pki = output/'input/pki', initial/'input/pki'
+    config = dict(target=replica['listen_address'], expected_server_uri=replica['local_uri'],
+                  expected_server_certificate_file=str(new_pki/'replica00.pem'),
+                  tenant_id=tenant['tenant_id'], operation_id=ROTATION_OPERATION,
+                  epoch_id=plan['epoch_id'], policy_digest=plan['policy_digest'],
+                  root_certificate_file=str(new_pki/'root.pem'), local_certificate_file=str(new_pki/'adapter00.pem'),
+                  private_key_file=str(new_pki/'adapter00.key'), old_root_certificate_file=str(old_pki/'root.pem'),
+                  old_certificate_file=str(old_pki/'adapter00.pem'), old_private_key_file=str(old_pki/'adapter00.key'))
+    config_path = output/'credential-probe-private.json'
+    persist(config_path, config)
+    journal = root / ('epoch-' + plan['epoch_id']) / 'witness-journal.v1'
+    def journal_prefix():
+        private_file(journal)
+        with journal.open('rb') as stream:
+            value = stream.read(65537)
+        need(0 < len(value) <= 65536, 'credential_pretraffic_journal_cap')
+        return dict(bytes=len(value), sha256=hashlib.sha256(value).hexdigest())
+    before = journal_prefix()
+    leaf_sha = hashlib.sha256((new_pki/'replica00.pem').read_bytes()).hexdigest()
+    started = time.monotonic_ns()
+    command = runtime.checker_capture([str(build/TOOL_FILES['credential_rotation']), '--config', str(config_path)], timeout=10)
+    finished = time.monotonic_ns()
+    need(type(command.get('return_code')) is int and command['return_code'] == 0 and command.get('timed_out') is False and
+         command.get('stdout_truncated') is False and type(command.get('stdout')) is str and
+         len(command['stdout']) <= 4096, 'credential_probe_command_incomplete')
+    proof = json.loads(command['stdout'])
+    verify_credential_probe(proof, old_policy['trust_root_sha256'], policy['trust_root_sha256'], replica['local_uri'])
+    need(started <= proof['started_ns'] <= proof['finished_ns'] <= finished and finished-started <= 10_000_000_000,
+         'credential_probe_clock_binding')
+    need(journal_prefix() == before and hashlib.sha256((new_pki/'replica00.pem').read_bytes()).hexdigest() == leaf_sha,
+         'credential_probe_mutated_quota_or_peer_file')
+    current = faults.read_manifest(active_path, plan, 'ACTIVE')
+    need(faults.freeze_containers(engine, plan, current) == ids, 'credential_probe_participant_changed')
+    starts = [message for message in child.messages if message.get('status') == 'workload_start']
+    need(len(starts) == 1 and starts[0].get('epoch') == plan['epoch_id'] and
+         type(starts[0].get('start_ns')) is int and 0 < starts[0]['start_ns'] < 1 << 64 and
+         finished < starts[0]['start_ns']+ROTATION_WINDOW_NS,
+         'credential_probe_not_before_smoke_traffic')
+    return dict(schema_version=1, verdict='PASS', scope='fenced_successor_trust_rotation',
+                epoch_id=plan['epoch_id'], authority_incarnation=plan['authority_incarnation'], policy_digest=plan['policy_digest'],
+                clock_identity=facts['clock_identity'], replica_container_id=ids['replica00'],
+                probe_sha256=facts['tool_hashes']['credential_rotation'], source_revision=facts['source_revision'],
+                image_id=facts['image_id'], old_root_sha256=old_policy['trust_root_sha256'],
+                new_root_sha256=policy['trust_root_sha256'], server_uri=replica['local_uri'],
+                server_pem_sha256=leaf_sha, journal_before=before, journal_after=before,
+                workload_start_ns=starts[0]['start_ns'], first_arrival_ns=starts[0]['start_ns']+ROTATION_WINDOW_NS,
+                capture_started_ns=started, capture_finished_ns=finished, native=proof)
 
 
 class FixtureError(ValueError):
@@ -378,6 +473,8 @@ def guest_main(action, config):
         current['old_supervisor_cleanup'] = reopen_old_supervisor(runtime, old, config)
         persist(artifacts / 'old-supervisor-cleanup.json', current['old_supervisor_cleanup'])
     rows = runtime.schedule('smoke', 3, 20)
+    if action != 'initial':
+        rows = rotation_trace(rows)
     if action == 'initial':
         runtime.private_dir(root.parent)
         runtime.private_dir(artifacts)
@@ -425,6 +522,7 @@ def guest_main(action, config):
                         planned_roster=[{key: entry[key] for key in ('role', 'slot_id', 'participant_id', 'incarnation', 'create_operation_id')}
                                         for entry in plan['containers']],
                         events_before_reset=engine.events(plan['domain_id'], event_since, event_until()))
+        snapshot['trust_root_sha256'] = json.loads((output/'input/policy.json').read_text())['trust_root_sha256']
         persist(state_path, snapshot)
         print(json.dumps(dict(status='fixture_active', snapshot=snapshot)), flush=True)
         # This idle native supervisor is interrupted only by the owned QMP reset.
@@ -434,8 +532,12 @@ def guest_main(action, config):
         return 1
     try:
         child.wait_active(plan['epoch_id'])
+        current['trust_rotation'] = rotation_probe(runtime, faults, engine, build, output,
+            artifacts/'initial', plan, root, child, facts)
     except runtime.DriverError as error:
         current['recovery_active_error'] = str(error)
+    except Exception as error:
+        current['trust_rotation'] = dict(verdict='UNKNOWN', reason='credential_probe_incomplete', error_type=type(error).__name__)
     result = child.finish(timeout=180)
     persist(output / 'supervisor-result.json', result)
     current['recovery_return_code'] = result['return_code']
@@ -444,7 +546,8 @@ def guest_main(action, config):
         new_manifest = faults.read_manifest(root / ('epoch-' + plan['epoch_id']) / 'manifest-store/manifest.json', plan, 'CLOSED')
         current.update(successor_epoch_id=plan['epoch_id'], successor_clock=plan['clock_identity'],
                        successor_phase=new_manifest['phase'], successor_authority_incarnation=plan['authority_incarnation'],
-                       successor_participants=new_manifest['participants'])
+                       successor_participants=new_manifest['participants'], successor_policy_digest=plan['policy_digest'],
+                       successor_trust_root_sha256=json.loads((output/'input/policy.json').read_text())['trust_root_sha256'])
     current['old_container_http_statuses'] = {cid: engine.inspect(cid)[0] for cid in old['container_ids'].values()}
     current['domain_inventory'] = [row['Id'] for row in engine.domain(old['domain_id'])]
     historical = json.loads((root / ('epoch-' + old['epoch_id']) / 'manifest-store/manifest.json').read_text())
@@ -584,6 +687,41 @@ def verify_native_close(before, after):
     return envelope['sha256']
 
 
+def verify_trust_rotation(before, after):
+    proof = after['trust_rotation']
+    facts = after['facts']
+    need(type(proof.get('schema_version')) is int and proof['schema_version'] == 1 and
+         proof.get('scope') == 'fenced_successor_trust_rotation' and
+         proof.get('verdict') == 'PASS', 'native_trust_rotation_unqualified')
+    for key, value in dict(epoch_id=after['successor_epoch_id'], authority_incarnation=after['successor_authority_incarnation'],
+                           policy_digest=after['successor_policy_digest'], clock_identity=facts['clock_identity'],
+                           source_revision=facts['source_revision'], image_id=facts['image_id'],
+                           probe_sha256=facts['tool_hashes']['credential_rotation'],
+                           old_root_sha256=before['trust_root_sha256'], new_root_sha256=after['successor_trust_root_sha256']).items():
+        need(proof.get(key) == value, 'native_trust_rotation_binding_' + key)
+    replicas = [row for row in after['successor_participants'] if row['participant_id'] == 'replica00' and
+                row['role'] == 'REPLICA' and row['slot_id'] == 0]
+    need(len(replicas) == 1 and proof.get('replica_container_id') == replicas[0]['process']['container_id'],
+         'native_trust_rotation_actor_binding')
+    server_uri = 'spiffe://rateguard.local/replica/0/' + replicas[0]['incarnation']
+    need(proof.get('server_uri') == server_uri and type(proof.get('server_pem_sha256')) is str and
+         re.fullmatch('[0-9a-f]{64}', proof['server_pem_sha256']), 'native_trust_rotation_peer_binding')
+    verify_credential_probe(proof['native'], proof['old_root_sha256'], proof['new_root_sha256'], server_uri)
+    journal = proof.get('journal_before')
+    need(type(journal) is dict and set(journal) == {'bytes', 'sha256'} and
+         type(journal['bytes']) is int and 0 < journal['bytes'] <= 65536 and
+         type(journal['sha256']) is str and re.fullmatch('[0-9a-f]{64}', journal['sha256']) and
+         proof.get('journal_after') == journal, 'native_trust_rotation_quota_journal_changed')
+    for key in ('workload_start_ns', 'first_arrival_ns', 'capture_started_ns', 'capture_finished_ns'):
+        need(type(proof.get(key)) is int and 0 < proof[key] < 1 << 64, 'native_trust_rotation_time_type')
+    need(proof['first_arrival_ns'] == proof['workload_start_ns'] + ROTATION_WINDOW_NS and
+         proof['capture_started_ns'] <= proof['native']['started_ns'] <= proof['native']['finished_ns'] <=
+         proof['capture_finished_ns'] < proof['first_arrival_ns'] and
+         proof['capture_finished_ns'] - proof['capture_started_ns'] <= 10_000_000_000,
+         'native_trust_rotation_not_before_traffic')
+    return proof
+
+
 def assess(before, after, config, reset):
     need(reset.get('acknowledged') is True and reset.get('command') == 'system_reset' and reset.get('fixture_uuid') == config['fixture_uuid'],
          'owned_qmp_reset_fact_missing')
@@ -608,6 +746,8 @@ def assess(before, after, config, reset):
         gaps.append('native_recovery_inspector_not_successful')
     if after.get('recovery_return_code') != 0 or after.get('successor_phase') != 'CLOSED':
         gaps.append('native_recovery_or_successor_not_closed')
+    if type(after.get('trust_rotation')) is not dict or after['trust_rotation'].get('verdict') != 'PASS':
+        gaps.append('native_trust_rotation_unavailable')
     for name in TOOL_FILES:
         if not before['facts'].get('tool_hashes', {}).get(name):
             gaps.append('image_bound_native_tool_missing:' + name)
@@ -616,6 +756,7 @@ def assess(before, after, config, reset):
                     admission_history_verdict='UNKNOWN', continuous_quota_bound='NOT_CLAIMED', cleanup_used=False)
     validate_pre_events(before)
     digest = verify_native_close(before, after)
+    rotation = verify_trust_rotation(before, after)
     old_ids = set(before['container_ids'].values())
     states = after['old_container_observations']
     need(set(states) == old_ids and all(row == dict(http_status=200, running=False, restart_count=0, restart_policy='no',
@@ -657,6 +798,7 @@ def assess(before, after, config, reset):
                 historical_manifest_phase_observed=after['historical_manifest_phase_observed'],
                 termination_evidence=dict(kind='nativebootended', old_boot_uuid=before['facts']['boot_uuid'],
                                           new_boot_uuid=after['facts']['boot_uuid'], container_ids=sorted(old_ids)),
+                trust_rotation=rotation,
                 admission_history_verdict='UNKNOWN', continuous_quota_bound='NOT_CLAIMED', cleanup_used=False)
 
 

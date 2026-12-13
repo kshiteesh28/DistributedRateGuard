@@ -18,6 +18,128 @@ spec.loader.exec_module(vm)
 
 
 class VMRebootTests(unittest.TestCase):
+    def test_rotation_window_preserves_twenty_offers_and_only_offsets_arrival(self):
+        rows = [dict(ordinal=i,arrival_ns=i*20_000_000,tenant_id='smoke',operation_id='cost1',
+                     cost_units=1,replica_index=i%3) for i in range(20)]
+        old = copy.deepcopy(rows)
+        shifted = vm.rotation_trace(rows)
+        self.assertEqual(rows,old)
+        self.assertEqual(len(shifted),20)
+        for before,after in zip(rows,shifted):
+            self.assertEqual(after,{**before,'arrival_ns':before['arrival_ns']+15_000_000_000})
+        with self.assertRaises(vm.FixtureError):
+            vm.rotation_trace(rows[:-1])
+
+    def test_native_rotation_rejects_false_positive_network_expiry_and_identity_controls(self):
+        before,after,unused,unused_reset = self.evidence()
+        baseline = after['trust_rotation']['native']
+        vm.verify_credential_probe(baseline,'1'*64,'2'*64,baseline['server_uri'])
+        changes = [('schema_version',True),('positive_before_code',14),('positive_after_code',16),('fatal_certificate_alert',0),
+            ('fatal_certificate_alert',40),('fatal_certificate_alert',45),('fatal_certificate_alert',116),
+            ('positive_before_code',True),('old_chain_valid',False),('old_key_matches',False),
+            ('roots_differ',False),('negative_server_chain',False),('negative_server_pin_uri',False),
+            ('old_certificate_sent',False),('negative_h2',False),('old_root_sha256','2'*64),
+            ('new_root_sha256','1'*64),('server_uri','spiffe://other'),('finished_ns',101)]
+        for key,value in changes:
+            proof = dict(baseline,**{key:value})
+            with self.subTest(key=key,value=value),self.assertRaises(vm.FixtureError):
+                vm.verify_credential_probe(proof,'1'*64,'2'*64,baseline['server_uri'])
+
+    def test_rotation_runtime_bindings_and_journal_mutations_are_rejected(self):
+        changes = [('schema_version',True),('epoch_id','0'*32),('policy_digest','0'*64),('probe_sha256','0'*64),
+            ('source_revision','0'*40),('image_id','sha256:'+'0'*64),('replica_container_id','0'*64),
+            ('clock_identity',{}),('journal_after',dict(bytes=179,sha256='5'*64)),
+            ('capture_finished_ns',20_000_000_000),('first_arrival_ns',500),('capture_started_ns',True)]
+        for key,value in changes:
+            before,after,unused,unused_reset = self.evidence()
+            after['trust_rotation'][key] = value
+            with self.subTest(key=key),self.assertRaises(vm.FixtureError):
+                vm.verify_trust_rotation(before,after)
+
+    def test_missing_or_failed_rotation_keeps_reboot_unknown(self):
+        for value in (None,dict(verdict='UNKNOWN',reason='network_failure')):
+            before,after,fixture,reset = self.evidence()
+            after['trust_rotation'] = value
+            report = vm.assess(before,after,fixture,reset)
+            self.assertEqual(report['verdict'],'UNKNOWN')
+            self.assertIn('native_trust_rotation_unavailable',report['blockers'])
+
+    def probe_fixture(self, base):
+        before,after,unused,unused_reset = self.evidence()
+        output,initial,root = base/'successor',base/'initial',base/'runtime'
+        for path in (output/'configs',output/'input/pki',initial/'input',root):
+            path.mkdir(parents=True,exist_ok=True)
+        uri = after['trust_rotation']['server_uri']
+        (output/'configs/adapter00.json').write_text(json.dumps(dict(upstream_address='127.0.0.1:20001',upstream_uri=uri)))
+        (output/'configs/replica00.json').write_text(json.dumps(dict(listen_address='127.0.0.1:20001',local_uri=uri)))
+        policy = dict(epoch_id=after['successor_epoch_id'],trust_root_sha256='2'*64,
+                      tenants=[dict(tenant_id='smoke',operations=[dict(operation_id='cost1')])])
+        (output/'input/policy.json').write_text(json.dumps(policy))
+        (initial/'input/policy.json').write_text(json.dumps(dict(trust_root_sha256='1'*64)))
+        (output/'input/pki/replica00.pem').write_text('explicitly synthetic mock leaf')
+        journal = root/('epoch-'+after['successor_epoch_id'])/'witness-journal.v1'
+        journal.parent.mkdir()
+        journal.write_text('synthetic immutable journal')
+        os.chmod(journal,0o600)
+        plan = dict(epoch_id=after['successor_epoch_id'],authority_incarnation=after['successor_authority_incarnation'],
+                    policy_digest=after['successor_policy_digest'])
+        native = after['trust_rotation']['native']
+        command = dict(return_code=0,timed_out=False,stdout_truncated=False,stdout=json.dumps(native))
+        runtime = SimpleNamespace(digest=lambda value:plan['policy_digest'],canonical_clock=lambda value:value,
+                                  checker_capture=Mock(return_value=command))
+        faults = SimpleNamespace(read_manifest=Mock(return_value=dict(clock_identity=after['facts']['clock_identity'])),
+                                 freeze_containers=Mock(return_value=dict(replica00=after['trust_rotation']['replica_container_id'])))
+        child = SimpleNamespace(messages=[dict(status='workload_start',epoch=plan['epoch_id'],start_ns=100)])
+        return runtime,faults,Mock(),base/'build',output,initial,plan,root,child,after['facts'],journal,command
+
+    def test_guest_rotation_hook_binds_live_actor_and_retains_no_public_secrets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = self.probe_fixture(Path(directory).resolve())
+            with patch.object(vm.time,'monotonic_ns',side_effect=[101,109]):
+                report = vm.rotation_probe(*args[:10])
+            self.assertEqual(report['verdict'],'PASS')
+            self.assertEqual(report['journal_before'],report['journal_after'])
+            self.assertEqual(args[1].freeze_containers.call_count,2)
+            self.assertEqual(args[0].checker_capture.call_args.kwargs,dict(timeout=10))
+            public = json.dumps(report)
+            self.assertNotIn(str(Path(directory)),public)
+            self.assertNotIn('private_key_file',public)
+            self.assertEqual((args[4]/'credential-probe-private.json').stat().st_mode&0o777,0o600)
+
+    def test_probe_journal_change_and_late_window_are_not_accepted(self):
+        for defect in ('journal','late','network'):
+            with self.subTest(defect=defect),tempfile.TemporaryDirectory() as directory:
+                args = self.probe_fixture(Path(directory).resolve())
+                if defect == 'journal':
+                    def mutate(*unused,**kwargs):
+                        args[10].write_text('changed by unsafe quota operation')
+                        return args[11]
+                    args[0].checker_capture.side_effect = mutate
+                if defect == 'network':
+                    args[0].checker_capture.return_value = dict(return_code=1,timed_out=False,stdout_truncated=False,
+                        stdout='{}',stderr='private raw network error')
+                times = [101,20_000_000_000] if defect == 'late' else [101,109]
+                with patch.object(vm.time,'monotonic_ns',side_effect=times),self.assertRaises(vm.FixtureError):
+                    vm.rotation_probe(*args[:10])
+
+    def test_probe_rejects_wrong_epoch_marker_and_malformed_command_success(self):
+        for defect in ('wrong_epoch', 'missing_epoch', 'invalid_start', 'duplicate_start', 'boolean_return_code'):
+            with self.subTest(defect=defect),tempfile.TemporaryDirectory() as directory:
+                args = self.probe_fixture(Path(directory).resolve())
+                marker = args[8].messages[0]
+                if defect == 'wrong_epoch':
+                    marker['epoch'] = '0'*32
+                elif defect == 'missing_epoch':
+                    del marker['epoch']
+                elif defect == 'invalid_start':
+                    marker['start_ns'] = True
+                elif defect == 'duplicate_start':
+                    args[8].messages.append(dict(marker))
+                else:
+                    args[11]['return_code'] = False
+                with patch.object(vm.time,'monotonic_ns',side_effect=[101,109]),self.assertRaises(vm.FixtureError):
+                    vm.rotation_probe(*args[:10])
+
     def test_old_supervisor_reopens_only_for_exact_diagnostic_terminal_cleanup(self):
         cid = 'a' * 64
         registration = '/tmp/rateguard-supervisors-1000/' + 'b' * 32 + '.json'
@@ -128,6 +250,7 @@ class VMRebootTests(unittest.TestCase):
                       domain_id='9' * 32, policy_digest='a' * 64, container_ids=ids, planned_roster=planned, participants=participants,
                       manifest_binding=dict(sha256='f' * 64, payload=dict(phase='ACTIVE', generation='4')),
                       intent_binding=dict(sha256='8' * 64, payload={}))
+        before['trust_root_sha256'] = '1' * 64
         for key in ('manifest_binding', 'intent_binding'):
             before[key]['sha256'] = hashlib.sha256(json.dumps(before[key]['payload'], sort_keys=True, separators=(',', ':')).encode()).hexdigest()
         def event(cid, action, index):
@@ -151,6 +274,24 @@ class VMRebootTests(unittest.TestCase):
                      epoch_directories=sorted(['epoch-' + before['epoch_id'], 'epoch-' + '5' * 32]),
                      historical_manifest_phase_observed='ACTIVE', events_before_recovery=[], host_retained_postboot_prefix=[],
                      recovery_inspector=dict(return_code=0, timed_out=False, stdout_truncated=False))
+        after['successor_policy_digest'] = '6' * 64
+        after['successor_trust_root_sha256'] = '2' * 64
+        uri = 'spiffe://rateguard.local/replica/0/' + new[1]['incarnation']
+        native_probe = dict(schema_version=1, scope='owned_epoch_trust_rotation', verdict='PASS',
+            positive_before_code=3, positive_after_code=3, fatal_certificate_alert=48,
+            old_chain_valid=True, old_key_matches=True, roots_differ=True, negative_server_chain=True,
+            negative_server_pin_uri=True, old_certificate_sent=True, negative_h2=True,
+            old_root_sha256=before['trust_root_sha256'], new_root_sha256=after['successor_trust_root_sha256'],
+            server_leaf_sha256='3'*64, server_uri=uri, started_ns=102, finished_ns=108)
+        after['trust_rotation'] = dict(schema_version=1, verdict='PASS', scope='fenced_successor_trust_rotation',
+            epoch_id=after['successor_epoch_id'], authority_incarnation=after['successor_authority_incarnation'],
+            policy_digest=after['successor_policy_digest'], clock_identity=after['facts']['clock_identity'],
+            source_revision=facts['source_revision'], image_id=facts['image_id'], probe_sha256='7'*64,
+            replica_container_id=new[1]['process']['container_id'], old_root_sha256=before['trust_root_sha256'],
+            new_root_sha256=after['successor_trust_root_sha256'], server_uri=uri, server_pem_sha256='4'*64,
+            journal_before=dict(bytes=178,sha256='5'*64), journal_after=dict(bytes=178,sha256='5'*64),
+            workload_start_ns=100, first_arrival_ns=100+vm.ROTATION_WINDOW_NS,
+            capture_started_ns=101, capture_finished_ns=109, native=native_probe)
         after['events_after_recovery'] = [event(cid, 'destroy', i) for i, cid in enumerate(ids.values())]
         for row in new:
             for action in ('create', 'start', 'die', 'destroy'):

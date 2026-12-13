@@ -1,0 +1,65 @@
+name: strict-first-cause-diagnostic
+on:
+  push:
+    branches: [diagnostics/strict-first-cause]
+permissions:
+  contents: read
+jobs:
+  native-diagnostic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: lukka/get-cmake@56d043d188c3612951d8755da8f4b709ec951ad6
+        with:
+          cmakeVersion: 3.31.6
+          ninjaVersion: 1.11.1
+      - name: Install exact qualified SDK inputs
+        run: |
+          sudo apt-get update -qq
+          python3 - <<'PYSDK'
+          import json,subprocess
+          lock=json.load(open('build-lock.json'))
+          subprocess.run(['sudo','apt-get','install','--yes',*[k+'='+v for k,v in lock['dependencies']['package_versions'].items()]],check=True)
+          PYSDK
+      - name: Build diagnostic binaries and relevant tests only
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DRATEGUARD_FETCH_GRPC=OFF -DRATEGUARD_REQUIRE_PRODUCT_CONTRACTS=ON
+          cmake --build build --parallel 2 --target rateguard_supervisor rateguard_role rateguard_authority_role rateguard_replica_role rateguard_adapter_role rateguard_witness_role rateguard_recovery_inspect rateguard_history_inspect rateguard_clock_linux_smoke rateguard_credential_rotation_probe rateguard_authority_engine_tests rateguard_strict_witness_independent_tests rateguard_witness_ipc_independent_tests rateguard_witness_ipc_linux_independent_tests rateguard_forwarded_barrier_tests rateguard_credential_rotation_contract_tests -- -k 0
+      - name: Run affected normal contract tests
+        run: ctest --test-dir build --output-on-failure --no-tests=error -R '^rateguard[.](authority_engine|strict_witness_independent|witness_ipc(_linux)?_independent|forwarded_barrier|credential_rotation_contract)$'
+      - name: Observe actual strict smoke then one original stress epoch
+        run: |
+          python3 tools/runtime/build_image.py --build-dir "$(realpath build)" --output "$GITHUB_WORKSPACE/build/runtime-image.json"
+          python3 tools/runtime/release_a.py --build-dir "$(realpath build)" --output-dir "$GITHUB_WORKSPACE/build/diagnostic-smoke" --workload smoke --replicas 3 --image-manifest "$GITHUB_WORKSPACE/build/runtime-image.json"
+          python3 tools/runtime/correctness.py --build-dir "$(realpath build)" --output-dir "$GITHUB_WORKSPACE/build/diagnostic-stress" --image-manifest "$GITHUB_WORKSPACE/build/runtime-image.json" --source-commit "$GITHUB_SHA" --target-commits 100000 --max-epochs 1 --attempts 100000
+      - name: Preserve bounded diagnostic evidence
+        if: ${{ always() }}
+        run: |
+          python3 - <<'PYREPORT'
+          import json,pathlib
+          names=('result.json','supervisor-result.json','failed-supervisor-result.json','history-report.json','history-command-result.json','failure-cleanup.json')
+          output={'scope':'native_first_cause_diagnostic','release_acceptance':'NOT_EVALUATED','reports':[]}
+          for root in (pathlib.Path('build/diagnostic-smoke'),pathlib.Path('build/diagnostic-stress/epoch-00-n1')):
+              for name in names:
+                  p=root/name
+                  if p.is_file() and p.stat().st_size<=65536:
+                      output['reports'].append({'path':str(p),'evidence':json.loads(p.read_text())})
+          p=pathlib.Path('build/diagnostic-stress/campaign-result.json')
+          if p.is_file() and p.stat().st_size<=65536:
+              output['campaign']=json.loads(p.read_text())
+          encoded=json.dumps(output,sort_keys=True)
+          assert len(encoded.encode())<=1024*1024
+          pathlib.Path('build').mkdir(exist_ok=True)
+          pathlib.Path('build/first-cause-diagnostic.json').write_text(encoded+'\n')
+          print(encoded)
+          PYREPORT
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ always() }}
+        with:
+          name: strict-first-cause-${{ github.run_id }}
+          path: |
+            build/first-cause-diagnostic.json
+            build/Testing/Temporary/LastTest.log
+          retention-days: 7
+          if-no-files-found: error

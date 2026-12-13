@@ -10,9 +10,17 @@
 
 namespace rateguard::authority {
 namespace witness = supervisor::witness_v1;
+// Diagnostic-only local IPC context. It is not serialized on the witness wire
+// and does not alter commitment, retry, admission or failure behavior.
+enum class WitnessFailureStage : std::uint8_t {
+  Unspecified, Preflight, Connect, PeerCredentials, BeforeSendIdentity,
+  BeforeSendDeadline, Send, WaitResponse, Receive, DecodeResponse,
+  AfterResponseIdentity, AfterResponseDeadline, RemoteRejected,
+};
 struct WitnessFailure final {
   witness::Error code{witness::Error::IoFailure};
   v1::contract::Commitment commitment{v1::contract::Commitment::NotCommitted};
+  WitnessFailureStage stage{WitnessFailureStage::Unspecified};
 };
 template<class T> using WitnessResult = std::variant<T,WitnessFailure>;
 struct WitnessPermit final {
@@ -53,3 +61,4 @@ class IStateWitness {
       const WitnessPermit&,platform::MonoNanos,const std::atomic_bool&) noexcept=0;
 };
 } // namespace rateguard::authority
+

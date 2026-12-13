@@ -112,10 +112,16 @@ class ProvisionTests(unittest.TestCase):
             self.assertEqual(base.read_bytes(), b'preserved base')
 
     def test_rootfs_growth_and_free_reserve_are_required_and_public_bytes_bounded(self):
-        valid = dict(rootfs_capacity_bytes=12 * vm.GIB - 256 * 1024 ** 2, rootfs_available_bytes=6 * vm.GIB)
+        # Actual observation from a verified 12 GiB overlay, including filesystem overhead.
+        valid = dict(rootfs_capacity_bytes=11362635776, rootfs_available_bytes=8568745984)
         self.assertTrue(vm.rootfs_ready(valid, 12 * vm.GIB))
-        for change in (dict(rootfs_capacity_bytes=3 * vm.GIB), dict(rootfs_available_bytes=vm.GIB),
+        self.assertTrue(vm.rootfs_ready(dict(rootfs_capacity_bytes=8 * vm.GIB,
+            rootfs_available_bytes=4 * vm.GIB), 12 * vm.GIB))
+        self.assertTrue(vm.rootfs_ready(dict(rootfs_capacity_bytes=12 * vm.GIB,
+            rootfs_available_bytes=4 * vm.GIB), 12 * vm.GIB))
+        for change in (dict(rootfs_capacity_bytes=8 * vm.GIB - 1), dict(rootfs_available_bytes=4 * vm.GIB - 1),
                        dict(rootfs_available_bytes=True), dict(rootfs_capacity_bytes=17 * vm.GIB),
+                       dict(rootfs_capacity_bytes=12 * vm.GIB + 1),
                        dict(rootfs_available_bytes=16 * vm.GIB)):
             with self.subTest(change=change):
                 self.assertFalse(vm.rootfs_ready(dict(valid, **change), 12 * vm.GIB))
@@ -200,6 +206,13 @@ class ProvisionTests(unittest.TestCase):
             'PRIVATE_PATH: No space left on device': 'guest_disk_full'}
         for message, expected in cases.items():
             self.assertIn(expected, namespace['classify'](message))
+        normal_start = 'Running module package_update_upgrade_install (<module cloudinit.config.cc_package_update_upgrade_install>) with frequency once-per-instance'
+        self.assertNotIn('package_module_failed', namespace['classify'](normal_start))
+        self.assertNotIn('package_module_failed', namespace['classify'](normal_start + '\nERROR unrelated PRIVATE_MESSAGE'))
+        for message in ('Running module package_update_upgrade_install failed PRIVATE_MESSAGE',
+                        'ERROR: package_update_upgrade_install PRIVATE_MESSAGE',
+                        'Failed to run module package_update_upgrade_install PRIVATE_MESSAGE'):
+            self.assertIn('package_module_failed', namespace['classify'](message))
         self.assertNotIn('apt_pinned_version_unavailable', namespace['classify']('File PRIVATE_SECRET was not found'))
         error = vm.Unavailable('guest_package_or_docker_pin_not_observed')
         error.probe_summary = dict(error_categories=['apt_dns_failure', 'PRIVATE_SECRET_KEY'],
@@ -309,6 +322,15 @@ class ProvisionTests(unittest.TestCase):
         self.assertEqual(vm.public_failure(vm.Unavailable('tool_failed:/private/secret'))['reason'], 'provision_failed')
         self.assertEqual(vm.public_failure(vm.Unavailable('missing_host_tools:PRIVATE_SECRET_KEY'))['reason'], 'missing_host_tools')
         self.assertNotIn('PRIVATE_SECRET_KEY', json.dumps(vm.public_failure(OSError('PRIVATE_SECRET_KEY'))))
+        with mock.patch.object(vm.time, 'monotonic', return_value=12.5):
+            probes = {}
+            vm.record_boot_elapsed(probes, 10)
+        self.assertEqual(probes, {'boot_elapsed_ms': 2500})
+        error.probe_summary = probes
+        self.assertEqual(vm.public_failure(error)['probes']['boot_elapsed_ms'], 2500)
+        for elapsed in (-1, 1000001, True, 'PRIVATE_SECRET_KEY'):
+            error.probe_summary = {'boot_elapsed_ms': elapsed}
+            self.assertEqual(vm.public_failure(error)['probes'], {})
 
     def test_cli_unknown_return_keeps_safe_last_probe_without_manifest_path(self):
         manifest = dict(status='UNKNOWN', reason='guest_package_or_docker_pin_not_observed',

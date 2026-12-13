@@ -28,6 +28,7 @@ import uuid
 CAP = 1024 * 1024
 GIB = 1024 ** 3
 MAX_GUEST_DISK_BYTES = 16 * GIB
+MIN_GUEST_ROOTFS_BYTES = 8 * GIB
 MIN_GUEST_FREE_BYTES = 4 * GIB
 LOCK = Path(__file__).with_name('vm-fixture-lock.json')
 NAMES = frozenset({'base.img', 'overlay.qcow2', 'seed.img', 'user-data', 'meta-data',
@@ -84,6 +85,7 @@ PUBLIC_PACKAGE_NAMES = frozenset({'libgrpc++-dev', 'libgrpc-dev', 'libprotobuf-d
 ERROR_CLASSIFIER = """def classify(text):
  text=text.lower(); labels=set()
  if any(('version ' in line and 'was not found' in line) or 'version is not available' in line for line in text.splitlines()): labels.add('apt_pinned_version_unavailable')
+ if any('package_update_upgrade_install' in line and any(word.strip('[]():,') in ('failed','failure','error') for word in line.split()) for line in text.splitlines()): labels.add('package_module_failed')
  rules=(
   ('apt_downgrade_refused',('packages were downgraded and -y was used without --allow-downgrades',)),
   ('apt_package_unavailable',('unable to locate package','has no installation candidate')),
@@ -96,7 +98,7 @@ ERROR_CLASSIFIER = """def classify(text):
   ('apt_source_configuration',('conflicting values set for option','malformed entry')),
   ('apt_lock_contention',('could not get lock','unable to acquire the dpkg frontend lock')),
   ('apt_update_failed',('apt update failed','apt-get update failed','package update failed','package update/upgrade failed')),
-  ('package_module_failed',('package_update_upgrade_install','package installation failed','failed to install packages')),
+  ('package_module_failed',('package installation failed','failed to install packages')),
   ('dpkg_failure',('dpkg was interrupted','dpkg: error','sub-process /usr/bin/dpkg returned an error')),
   ('dpkg_archive_invalid',('not a debian format archive','archive has premature member','archive is not in debian format')),
   ('dpkg_archive_missing',('cannot access archive',)),
@@ -160,6 +162,9 @@ def public_failure(error):
             value = probes.get(key)
             if type(value) is int and 0 <= value <= 901:
                 summary[key] = value
+        value = probes.get('boot_elapsed_ms')
+        if type(value) is int and 0 <= value <= 1000000:
+            summary['boot_elapsed_ms'] = value
         value = probes.get('last_result')
         if type(value) is str and value in PROBE_RESULTS:
             summary['last_result'] = value
@@ -337,8 +342,15 @@ def prepare_owned_overlay(tools, workdir, size):
 def rootfs_ready(observed, size):
     capacity, available = observed.get('rootfs_capacity_bytes'), observed.get('rootfs_available_bytes')
     return (type(capacity) is int and type(available) is int and
-            size - GIB <= capacity <= MAX_GUEST_DISK_BYTES and
+            MIN_GUEST_ROOTFS_BYTES <= capacity <= size and
             MIN_GUEST_FREE_BYTES <= available <= capacity)
+
+
+def record_boot_elapsed(probes, started):
+    if started is not None:
+        elapsed = int((time.monotonic() - started) * 1000)
+        if 0 <= elapsed <= 1000000:
+            probes['boot_elapsed_ms'] = elapsed
 
 
 def copy_image(source, target, lock):
@@ -623,6 +635,7 @@ def provision(workdir, image=None, download=False, packages=None, timeout=300):
     phase = 'image'
     probes = dict(attempts=0, responses=0, last_result='not_attempted', guest_disk_bytes=lock['guest_disk_bytes'])
     observed = None
+    boot_started = None
     try:
         if image is not None:
             with open(image, 'rb') as source:
@@ -659,6 +672,7 @@ def provision(workdir, image=None, download=False, packages=None, timeout=300):
         private_write(workdir / 'known_hosts', '[127.0.0.1]:' + str(port) + ' ' + ' '.join(host_public.split()[:2]) + '\n')
         argv = qemu_command(tools, workdir, fixture_uuid, name, port)
         phase = 'qemu_launch'
+        boot_started = time.monotonic()
         child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL, start_new_session=True, umask=0o077)
         endpoint['qemu_pid'] = child.pid
@@ -743,10 +757,12 @@ def provision(workdir, image=None, download=False, packages=None, timeout=300):
             need(rootfs_ready(observed, lock['guest_disk_bytes']), 'guest_rootfs_capacity_not_observed')
             manifest['status'] = 'PROVISIONED'
             manifest['reason'] = 'disposable_guest_only_no_reboot_acceptance_claim'
+        record_boot_elapsed(probes, boot_started)
         manifest['probe_summary'] = probes
         persist(workdir / 'fixture.json', manifest)
         return manifest
     except Exception as error:
+        record_boot_elapsed(probes, boot_started)
         error.phase, error.probe_summary = phase, probes
         # The direct Popen child is ours; no PID from untrusted input is killed.
         if child is not None and child.poll() is None:
