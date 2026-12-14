@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -110,8 +111,13 @@ class JournalWitnessAdapter final : public auth::IStateWitness {
   auth::WitnessResult<auth::WitnessPermit> Validate(
       const w::StrictRequest& request, const w::BucketImage& before,
       plat::MonoNanos deadline, const std::atomic_bool& cancelled) noexcept override {
-    (void)deadline; (void)cancelled;
     ++validate_calls;
+    if(validate_calls<=validate_deadlines.size()) {
+      validate_deadlines[validate_calls-1]=deadline.value;
+      validate_cancelled[validate_calls-1]=cancelled.load();
+      if(clock_hook&&validate_times[validate_calls-1])clock_hook->Set(validate_times[validate_calls-1]);
+    }
+    if(cancel_after_validate&&caller_cancel)caller_cancel->store(true);
     if (pending_permit_ && pending_before_ && SameRequest(pending_permit_->request, request) &&
         *pending_before_ == before) {
       if (lose_next_validate_response.exchange(false))
@@ -137,8 +143,17 @@ class JournalWitnessAdapter final : public auth::IStateWitness {
   auth::WitnessResult<auth::WitnessReceipt> Commit(
       const auth::WitnessPermit& permit, const w::StrictCommit& commit,
       plat::MonoNanos deadline, const std::atomic_bool& cancelled) noexcept override {
-    (void)cancelled;
     ++commit_calls;
+    commit_deadline=deadline.value;
+    commit_cancelled=cancelled.load();
+    observed_commit_ns=commit.commit_ns;
+    if(reentrant_engine) {
+      const std::atomic_bool nested_cancelled{false};
+      const auto nested=reentrant_engine->CheckTrusted({"tenant-a","read",Fill<16>(0xef)},deadline,nested_cancelled);
+      const auto* error=std::get_if<contract::ServiceError>(&nested);
+      same_tenant_blocked=error&&error->category==contract::ErrorCategory::Capacity&&
+          error->commitment==contract::Commitment::NotCommitted;
+    }
     auto found = reservations_.find(permit.token);
     if (found == reservations_.end())
       return auth::WitnessFailure{w::Error::StateMismatch, contract::Commitment::NotCommitted};
@@ -152,8 +167,13 @@ class JournalWitnessAdapter final : public auth::IStateWitness {
     reservations_.erase(found);
     pending_permit_.reset();
     pending_before_.reset();
+    if(clock_hook&&after_ack_time)clock_hook->Set(after_ack_time);
+    if(cancel_after_ack&&caller_cancel)caller_cancel->store(true);
+    if(unhealthy_after_ack&&clock_hook)clock_hook->healthy.store(false);
+    if(fail_after_ack)return auth::WitnessFailure{*fail_after_ack,contract::Commitment::Possible};
     if (lose_next_commit_ack.exchange(false))
       return auth::WitnessFailure{w::Error::TimedOut, contract::Commitment::Possible};
+    if(mismatched_receipt)++receipt.version;
     return receipt;
   }
 
@@ -179,8 +199,10 @@ class JournalWitnessAdapter final : public auth::IStateWitness {
   auth::WitnessResult<std::monostate> Abort(
       const auth::WitnessPermit& permit, plat::MonoNanos deadline,
       const std::atomic_bool& cancelled) noexcept override {
-    (void)deadline; (void)cancelled;
     ++abort_calls;
+    abort_deadline=deadline.value;
+    abort_cancelled=cancelled.load();
+    if(fail_abort)return auth::WitnessFailure{w::Error::OwnershipFailure,contract::Commitment::NotCommitted};
     auto found = reservations_.find(permit.token);
     if (found == reservations_.end()) return std::monostate{};
     auto result = machine_.AbortBeforeCommit(found->second);
@@ -192,6 +214,17 @@ class JournalWitnessAdapter final : public auth::IStateWitness {
     return std::monostate{};
   }
 
+  // Independent test controls wrap a real WitnessStateMachine and durable
+  // JournalWriter. They do not replace production bucket arithmetic or ACKs.
+  StableClock* clock_hook{};
+  std::atomic_bool* caller_cancel{};
+  std::array<std::uint64_t,4> validate_deadlines{},validate_times{};
+  std::array<bool,4> validate_cancelled{};
+  std::uint64_t commit_deadline{},abort_deadline{},observed_commit_ns{},after_ack_time{};
+  bool commit_cancelled{},abort_cancelled{},cancel_after_validate{},cancel_after_ack{};
+  bool unhealthy_after_ack{},fail_abort{},same_tenant_blocked{},mismatched_receipt{};
+  auth::AuthorityEngine* reentrant_engine{};
+  std::optional<w::Error> fail_after_ack;
   std::atomic_bool lose_next_commit_ack{false};
   std::atomic_bool lose_next_validate_response{false};
   std::size_t validate_calls{}, commit_calls{}, query_calls{}, abort_calls{};
@@ -425,6 +458,157 @@ void TestLostValidateResponseRetriesSameReservationThenAbortsNoCharge() {
   if (::stat(journal.c_str(), &st) == 0)
     CHECK(static_cast<std::uint64_t>(st.st_size) == w::kFileHeaderBytes);
 }
+
+void CheckUnspent(const EngineFixture& f) {
+  const auto before=f.machine->ExpectedImage("tenant-a");
+  CHECK(std::holds_alternative<w::BucketImage>(before));
+  if(const auto* image=std::get_if<w::BucketImage>(&before))
+    CHECK(image->version==0&&image->balance_subunits==2'000'000'000ULL);
+}
+
+void TestOwnedFinalizationSeparatesLateCallerFromKnownLedger() {
+  for(const bool cancel_after_ack:{false,true}) {
+    EngineFixture f;
+    CHECK(f.ready);
+    if(!f.ready)continue;
+    std::atomic_bool cancelled{false};
+    f.witness->clock_hook=&f.clock;
+    f.witness->caller_cancel=&cancelled;
+    f.witness->cancel_after_ack=cancel_after_ack;
+    f.witness->after_ack_time=cancel_after_ack?900:1000;
+    f.witness->reentrant_engine=f.engine.get();
+    const auto result=f.engine->CheckTrusted(Request(6,"write"),plat::MonoNanos{1000},cancelled);
+    CHECK(std::holds_alternative<contract::ServiceError>(result));
+    if(const auto* error=std::get_if<contract::ServiceError>(&result)) {
+      CHECK(error->category==contract::ErrorCategory::Deadline);
+      CHECK(error->code==(cancel_after_ack?contract::ErrorCode::Cancelled:contract::ErrorCode::DeadlineExceeded));
+      CHECK(error->commitment==contract::Commitment::Committed);
+    }
+    // Supersedes old post-ACK caller-expiry=>drain behavior: a verified ledger
+    // is not corrupt solely because the caller stopped waiting. No late ALLOW.
+    CHECK(!f.engine->draining()&&f.gate->phase()==sup::EpochPhase::Active);
+    CHECK(f.witness->validate_deadlines[0]==1000);
+    CHECK(f.witness->commit_deadline==20'000'100);
+    CHECK(!f.witness->commit_cancelled&&f.witness->observed_commit_ns==100);
+    CHECK(f.witness->same_tenant_blocked);
+    CHECK(f.witness->validate_calls==1&&f.witness->commit_calls==1);
+    const auto state=f.machine->ExpectedImage("tenant-a");
+    CHECK(std::holds_alternative<w::BucketImage>(state));
+    if(const auto* image=std::get_if<w::BucketImage>(&state))
+      CHECK(image->version==1&&image->balance_subunits==0&&image->last_refill_ns==100);
+    f.witness->after_ack_time=0;f.witness->cancel_after_ack=false;
+    f.witness->reentrant_engine=nullptr;cancelled.store(false);
+    const auto next=f.engine->CheckTrusted(Request(7,"read"),plat::MonoNanos{2000},cancelled);
+    CHECK(std::holds_alternative<auth::StrictDecision>(next));
+    if(const auto* decision=std::get_if<auth::StrictDecision>(&next))
+      CHECK(decision->outcome==contract::DecisionOutcome::Limited&&decision->version==2);
+    CHECK(!f.engine->draining()&&f.witness->commit_calls==2);
+  }
+}
+
+void TestPrecommitCallerEndAbortsWithOwnedBudgetAndNoCharge() {
+  for(const bool cancel_before_commit:{false,true}) {
+    EngineFixture f;
+    CHECK(f.ready);
+    if(!f.ready)continue;
+    std::atomic_bool cancelled{false};
+    f.witness->clock_hook=&f.clock;f.witness->caller_cancel=&cancelled;
+    f.witness->cancel_after_validate=cancel_before_commit;
+    f.witness->validate_times[0]=cancel_before_commit?100:1000;
+    const auto result=f.engine->CheckTrusted(Request(8,"write"),plat::MonoNanos{1000},cancelled);
+    CHECK(std::holds_alternative<contract::ServiceError>(result));
+    if(const auto* error=std::get_if<contract::ServiceError>(&result))
+      CHECK(error->commitment==contract::Commitment::NotCommitted);
+    CHECK(f.witness->commit_calls==0&&f.witness->abort_calls==1);
+    CHECK(!f.witness->abort_cancelled);
+    CHECK(f.witness->abort_deadline==(cancel_before_commit?20'000'100ULL:20'001'000ULL));
+    CHECK(!f.engine->draining()&&f.gate->phase()==sup::EpochPhase::Active);
+    CheckUnspent(f);
+  }
+}
+
+void TestLostValidateRecoveryAndAbortShareOneOwnedCleanupDeadline() {
+  EngineFixture f;
+  CHECK(f.ready);
+  if(!f.ready)return;
+  std::atomic_bool cancelled{false};
+  f.witness->clock_hook=&f.clock;
+  f.witness->validate_times[0]=1000;
+  f.witness->validate_times[1]=5000;
+  f.witness->lose_next_validate_response.store(true);
+  const auto result=f.engine->CheckTrusted(Request(9,"write"),plat::MonoNanos{1000},cancelled);
+  CHECK(std::holds_alternative<contract::ServiceError>(result));
+  if(const auto* error=std::get_if<contract::ServiceError>(&result))
+    CHECK(error->commitment==contract::Commitment::NotCommitted);
+  CHECK(f.witness->validate_calls==2&&f.witness->abort_calls==1&&f.witness->commit_calls==0);
+  CHECK(f.witness->validate_deadlines[0]==1000);
+  CHECK(f.witness->validate_deadlines[1]==20'001'000);
+  CHECK(f.witness->abort_deadline==f.witness->validate_deadlines[1]);
+  CHECK(!f.witness->validate_cancelled[1]&&!f.witness->abort_cancelled);
+  CHECK(!f.engine->draining()&&f.gate->phase()==sup::EpochPhase::Active);
+  CheckUnspent(f);
+}
+
+void TestFinalizationBudgetEqualityAndTrueFaultsStillDrain() {
+  for(const std::optional<w::Error> failure:{std::optional<w::Error>{},
+      std::optional<w::Error>{w::Error::OwnershipFailure},
+      std::optional<w::Error>{w::Error::ClockUnavailable},
+      std::optional<w::Error>{w::Error::IoFailure}}) {
+    EngineFixture f;
+    CHECK(f.ready);
+    if(!f.ready)continue;
+    const std::atomic_bool cancelled{false};
+    f.witness->clock_hook=&f.clock;
+    f.witness->fail_after_ack=failure;
+    if(!failure)f.witness->after_ack_time=20'000'100; // Equality is expired.
+    const auto result=f.engine->CheckTrusted(Request(10,"write"),plat::MonoNanos{1000},cancelled);
+    CHECK(std::holds_alternative<contract::ServiceError>(result));
+    if(failure) {
+      if(const auto* error=std::get_if<contract::ServiceError>(&result))
+        CHECK(error->commitment==contract::Commitment::Possible);
+    }
+    CHECK(f.engine->draining()&&f.gate->phase()==sup::EpochPhase::Draining);
+    CHECK(f.witness->commit_calls==1&&f.witness->commit_deadline==20'000'100);
+    const auto no_successor=f.engine->CheckTrusted(Request(11,"read"),plat::MonoNanos{30'000'000},cancelled);
+    CHECK(std::holds_alternative<contract::ServiceError>(no_successor));
+    CHECK(f.witness->commit_calls==1&&f.witness->validate_calls==1);
+  }
+}
+
+void TestExactDurableAckCannotOverrideBadClockOrMismatchedReceipt() {
+  for(const bool bad_clock:{false,true}) {
+    EngineFixture f;
+    CHECK(f.ready);
+    if(!f.ready)continue;
+    const std::atomic_bool cancelled{false};
+    f.witness->clock_hook=&f.clock;
+    f.witness->unhealthy_after_ack=bad_clock;
+    f.witness->mismatched_receipt=!bad_clock;
+    const auto result=f.engine->CheckTrusted(Request(13,"write"),plat::MonoNanos{1000},cancelled);
+    CHECK(std::holds_alternative<contract::ServiceError>(result));
+    CHECK(f.engine->draining()&&f.gate->phase()==sup::EpochPhase::Draining);
+    CHECK(f.witness->commit_calls==1&&f.witness->commit_deadline==20'000'100);
+  }
+}
+
+void TestCleanupFailureAndDeadlineOverflowCannotChargeOrResume() {
+  for(const bool overflow:{false,true}) {
+    EngineFixture f;
+    CHECK(f.ready);
+    if(!f.ready)continue;
+    const std::atomic_bool cancelled{false};
+    f.witness->clock_hook=&f.clock;
+    f.witness->validate_times[0]=overflow?
+        std::numeric_limits<std::uint64_t>::max()-10'000'000:1000;
+    f.witness->fail_abort=!overflow;
+    const auto deadline=overflow?std::numeric_limits<std::uint64_t>::max()-1:1000;
+    const auto result=f.engine->CheckTrusted(Request(12,"write"),plat::MonoNanos{deadline},cancelled);
+    CHECK(std::holds_alternative<contract::ServiceError>(result));
+    CHECK(f.witness->commit_calls==0);
+    CHECK(f.engine->draining()&&f.gate->phase()==sup::EpochPhase::Draining);
+    CheckUnspent(f);
+  }
+}
 }
 
 int main() {
@@ -432,6 +616,13 @@ int main() {
   TestInvalidSelectorAndBeforeDispatchDeadlineDoNotReachWitness();
   TestLostDurableAckReconcilesWithoutAllowOrReopening();
   TestLostValidateResponseRetriesSameReservationThenAbortsNoCharge();
+  TestOwnedFinalizationSeparatesLateCallerFromKnownLedger();
+  TestPrecommitCallerEndAbortsWithOwnedBudgetAndNoCharge();
+  TestLostValidateRecoveryAndAbortShareOneOwnedCleanupDeadline();
+  TestFinalizationBudgetEqualityAndTrueFaultsStillDrain();
+  TestCleanupFailureAndDeadlineOverflowCannotChargeOrResume();
+  TestExactDurableAckCannotOverrideBadClockOrMismatchedReceipt();
   if (failures) std::cerr << failures << " independent strict authority checks failed\n";
   return failures ? 1 : 0;
 }
+

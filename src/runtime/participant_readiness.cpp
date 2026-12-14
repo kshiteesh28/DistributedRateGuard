@@ -197,7 +197,7 @@ namespace rateguard::runtime {
           if(drain!=result.end()&&drain->is_object()){
             const auto reason=drain->find("reason_code");
             if(reason!=drain->end()&&reason->is_number_unsigned()&&
-                reason->get<std::uint64_t>()<=static_cast<unsigned>(authority::AuthorityDrainReason::StateUnavailable)){
+                reason->get<std::uint64_t>()<=static_cast<unsigned>(authority::AuthorityDrainReason::AfterAckEligibilityFailure)){
               const auto code=reason->get<unsigned>();
               diagnostic["authority_drain"]["reason_code"]=code;
               diagnostic["authority_drain"]["reason"]=authority::AuthorityDrainReasonName(

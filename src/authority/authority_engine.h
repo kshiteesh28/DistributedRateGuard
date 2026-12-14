@@ -43,7 +43,8 @@ using ReconcileResult = std::variant<WitnessQuery, ServiceError>;
 // A synchronous last-moment fence for the RPC facade. Internal callers may
 // omit it; an external authenticated RPC must recheck cancellation and the
 // current certificate/policy authorization after witness Validate and at the
-// precommit boundary. It performs no quota mutation.
+// precommit boundary and after known durable completion. It performs no quota
+// mutation. A postcommit caller expiry cannot authorize a result or undo debit.
 class ICommitEligibility {
  public:
   virtual ~ICommitEligibility() = default;
@@ -67,7 +68,7 @@ enum class AuthorityDrainReason : std::uint8_t {
   CommitNotApplied, WitnessCommitFailure, ReceiptMismatch, AfterAckEventFailure,
   AfterAckCancelled, AfterAckClockFailure, AfterAckDeadline, AfterAckGateClosed,
   ReconcileReceiptMissing, ReconcileReceiptMismatch, ReconcileUnexpectedReceipt,
-  Unclassified, StateUnavailable,
+  Unclassified, StateUnavailable, AfterAckEligibilityFailure,
 };
 struct AuthorityDrainStatus final {
   AuthorityDrainReason reason{AuthorityDrainReason::None};
