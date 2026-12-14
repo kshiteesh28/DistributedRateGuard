@@ -1,0 +1,24 @@
+name: retained-deadline-counterexample
+on:
+  push:
+    branches: [diagnostics/deadline-counterexample]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: diagnostic
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: de95e1f788e1c947e98f7faf3d8d0d505106ec4a
+          path: source
+      - name: Read immutable retained attempt evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPOSITORY: ${{ github.repository }}
+        run: python3 diagnostic/tools/diagnostics/deadline_counterexample.py --source-root source
