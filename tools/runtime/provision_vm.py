@@ -390,6 +390,39 @@ def package_input(path):
     return packages
 
 
+
+# The v1 bundle pins the OCI configuration digest as the Docker image ID.
+# Fresh Docker 29 defaults to a manifest-based containerd image store. Pin the
+# compatible backend in this owned disposable guest before package installation.
+DOCKER_STORAGE_BOOTSTRAP = """import json,os,pathlib,stat
+ROOT_UID=0
+DIRECTORY='/etc/docker'
+assert os.geteuid()==ROOT_UID
+base=pathlib.Path(DIRECTORY)
+base.mkdir(mode=0o755,exist_ok=True)
+info=base.lstat()
+assert stat.S_ISDIR(info.st_mode) and info.st_uid==ROOT_UID and not info.st_mode&0o022
+path=base/'daemon.json'
+expected=b'{"features":{"containerd-snapshotter":false},"storage-driver":"overlay2"}\\n'
+if path.exists() or path.is_symlink():
+ info=path.lstat()
+ assert stat.S_ISREG(info.st_mode) and info.st_uid==ROOT_UID and stat.S_IMODE(info.st_mode)==0o600
+ with path.open('rb') as stream: assert stream.read(4097)==expected
+else:
+ temporary=base/'.rateguard-daemon.json.new'
+ fd=os.open(temporary,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+ try:
+  with os.fdopen(fd,'wb') as stream:
+   stream.write(expected);stream.flush();os.fsync(stream.fileno())
+  os.replace(temporary,path)
+  directory=os.open(base,os.O_RDONLY|os.O_DIRECTORY)
+  try: os.fsync(directory)
+  finally: os.close(directory)
+ finally:
+  if temporary.exists(): temporary.unlink()
+"""
+
+
 def cloud_config(client_public, host_private, host_public, packages):
     need(client_public.startswith('ssh-ed25519 ') and host_public.startswith('ssh-ed25519 '), 'ed25519_keys_required')
     docker = bool(packages)
@@ -411,7 +444,11 @@ def cloud_config(client_public, host_private, host_public, packages):
     }
     if docker:
         config['groups'] = ['docker']
-        config['runcmd'].append(['systemctl', 'enable', '--now', 'docker'])
+        # bootcmd precedes package installation and runs again after reset.
+        # It validates an existing exact config instead of replacing it.
+        config['bootcmd'].append(['python3', '-c', DOCKER_STORAGE_BOOTSTRAP])
+        config['runcmd'].append(['systemctl', 'enable', 'docker'])
+        config['runcmd'].append(['systemctl', 'restart', 'docker'])
     # Root reads only a bounded tail and writes fixed labels, never raw logs.
     config['runcmd'].append(['python3', '/usr/local/lib/rateguard-bootstrap-diagnostic.py'])
     config['runcmd'].append(['touch', '/var/lib/rateguard-vm-bootstrap-complete'])

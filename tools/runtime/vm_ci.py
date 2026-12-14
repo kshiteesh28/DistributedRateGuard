@@ -127,6 +127,7 @@ print(json.dumps({'received':True}))
 """
 
 INSTALL_PHASES = ('artifact_verify', 'source_extract', 'source_validate', 'binary_install',
+                  'docker_storage_driver', 'docker_storage_status',
                   'image_load', 'image_identity', 'daemon_identity', 'package_identity')
 INSTALL_ERRORS = ('assertion', 'timeout', 'os_error', 'malformed', 'unexpected')
 
@@ -174,6 +175,12 @@ for name,record in bundle['artifacts'].items():
   assert digest(destination)==record['sha256']
 manifest=workspace/'runtime-image-manifest.json';assert not manifest.exists()
 shutil.copyfile(base/'inputs/image-manifest.json',manifest)
+phase='docker_storage_driver'
+assert json.loads(run(['docker','--host','unix:///var/run/docker.sock','info','--format','{{json .Driver}}']))=='overlay2'
+phase='docker_storage_status'
+status=json.loads(run(['docker','--host','unix:///var/run/docker.sock','info','--format','{{json .DriverStatus}}']))
+assert type(status) is list and all(type(row) is list and len(row)==2 and all(type(v) is str for v in row) for row in status)
+assert not any(row[0]=='driver-type' and row[1]=='io.containerd.snapshotter.v1' for row in status)
 phase='image_load'
 run(['docker','--host','unix:///var/run/docker.sock','image','load','--input',str(base/'inputs/image.tar')])
 phase='image_identity'
@@ -345,6 +352,14 @@ def public_reboot(report):
     allowed = ('verdict', 'scope', 'source_revision', 'image_id', 'recovery_close_sha256',
                'durable_old_epoch_closed', 'admission_history_verdict', 'continuous_quota_bound')
     result = {key: report[key] for key in allowed if key in report and type(report[key]) is str and len(report[key]) <= 256}
+    if report.get('phase') in ('preflight','initial_epoch','reset','reconnect','verify_reboot','recovery','assessment','complete'):
+        result['phase']=report['phase']
+    reasons={'guest_preflight_failed','guest_recovery_observation_failed',
+             'guest_command_exited_before_fixture_active','guest_command_exited_before_fixture_preflight',
+             'guest_command_exited_before_fixture_postboot','guest_command_exited_before_fixture_recovered_observation',
+             'guest_command_timeout_fixture_active','isolated_guest_did_not_return_with_verified_new_native_boot'}
+    if report.get('reason') in reasons:
+        result['reason']=report['reason']
     result['blockers'] = [value for value in report.get('blockers', []) if type(value) is str and
                           re.fullmatch('[A-Za-z0-9_:.-]{1,200}', value)][:64]
     return result
