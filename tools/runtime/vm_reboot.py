@@ -35,6 +35,54 @@ ROTATION_WINDOW_NS = 15_000_000_000
 ROTATION_OPERATION = '__trust_rotation_probe_invalid__'
 
 
+
+GUEST_PHASES = {'facts','old_state','old_inventory','old_supervisor','assembly','supervisor_prepare',
+                'initial_active','successor_active','trust_rotation','supervisor_finish',
+                'successor_manifest','recovery_history','recovery_inspector','supervisor_cleanup','observation'}
+GUEST_ERROR_KINDS = {'FixtureError','FixtureUnavailable','DriverError','RunnerError','FileNotFoundError',
+                     'PermissionError','OSError','ValueError','KeyError','TypeError','AssertionError','UnexpectedError'}
+GUEST_REASONS = {'unclassified','supervisor_registration_missing','supervisor_exact_cid_unavailable',
+    'supervisor_registration_uid_gid','supervisor_source_mismatch','supervisor_reopen_binary_hash_mismatch',
+    'supervisor_reopen_socket_identity','supervisor_reopen_mount_identity','supervisor_reopen_external_pins',
+    'supervisor_reopen_requires_terminal_no_restart','old_supervisor_terminal_removal_unknown',
+    'old_supervisor_registration_identity_mismatch','diagnostic_cleanup_requires_same_root_explicit_recovery',
+    'prior_supervisor_not_proven_removed','runtime_root_outside_private_parent','unix_socket_path_bound',
+    'supervisor_exited_before_active','active_marker_timeout','native_manifest_phase','native_manifest_binding',
+    'supervisor_pipe_timeout','launch_journal_cap','native_close_sidecar_cap','supervisor_remove_unknown_no_retry'}
+
+
+def valid_guest_failure(value):
+    if type(value) is not dict or set(value) != {'action','phase','error_kind','reason','native'}:
+        return False
+    if not all(type(value[key]) is str for key in ('action','phase','error_kind','reason')):
+        return False
+    if (value['action'] not in ('preflight','initial','postboot','recover') or value['phase'] not in GUEST_PHASES or
+            value['error_kind'] not in GUEST_ERROR_KINDS or value['reason'] not in GUEST_REASONS):
+        return False
+    native = value['native']
+    if type(native) is not dict or not set(native) <= {'return_code','native_exit_known','timed_out','stdout_truncated'}:
+        return False
+    return all((type(v) is int and -128 <= v <= 255) if k == 'return_code' else type(v) is bool
+               for k,v in native.items())
+
+
+def native_failure_summary(result):
+    if type(result) is not dict:
+        return {}
+    return {key: result[key] for key in ('return_code','native_exit_known','timed_out','stdout_truncated')
+            if key in result and ((type(result[key]) is int and -128 <= result[key] <= 255)
+                if key == 'return_code' else type(result[key]) is bool)}
+
+
+def guest_failure(action, progress, error):
+    kind = type(error).__name__
+    reason = str(error)
+    return dict(action=action, phase=progress.get('phase') if progress.get('phase') in GUEST_PHASES else 'facts',
+                error_kind=kind if kind in GUEST_ERROR_KINDS else 'UnexpectedError',
+                reason=reason if reason in GUEST_REASONS else 'unclassified',
+                native=native_failure_summary(progress.get('native')))
+
+
 def rotation_trace(rows):
     """Dedicated VM successor window; retain all original smoke rows/ordinals."""
     need(type(rows) is list and len(rows) == 20 and all(type(row['arrival_ns']) is int and
@@ -350,6 +398,11 @@ class Session:
                 continue
             if type(value) is dict and value.get('status') == 'fixture_blocked':
                 raise FixtureUnavailable(value['reason'])
+            if type(value) is dict and value.get('status') == 'fixture_failed':
+                need(set(value) == {'status','diagnostic'} and valid_guest_failure(value['diagnostic']), 'guest_failure_projection_invalid')
+                error = (FixtureUnavailable if value['diagnostic']['error_kind'] == 'FixtureUnavailable' else FixtureError)('guest_action_failed')
+                error.guest_failure = value['diagnostic']
+                raise error
             if type(value) is dict and value.get('status') == status:
                 return value
         raise FixtureUnavailable('guest_command_timeout_' + status)
@@ -441,6 +494,15 @@ def anchors(root):
     return result
 
 
+def prepare_persistent_supervisor(runtime,build,manifest,parent,output,command,source):
+    # The old exact-CID registration is recovery evidence and must survive reboot.
+    # Each fresh output owns one bounded registry; never reuse a preexisting path.
+    registry=output/'supervisor-registry'
+    runtime.private_dir(registry)
+    return runtime.prepare_supervisor(build,manifest,parent,output,command,source,
+                                      registry_dir=registry)
+
+
 def reopen_old_supervisor(runtime, old, config):
     """Remove the exact terminal coordinator; this supplies no epoch fencing."""
     retained = old['supervisor_container']
@@ -458,7 +520,9 @@ def reopen_old_supervisor(runtime, old, config):
     return result
 
 
-def guest_main(action, config):
+def guest_main(action, config, progress=None):
+    progress = {} if progress is None else progress
+    progress['phase'] = 'facts'
     workspace = Path(config['guest_workspace'])
     sys.path.insert(0, str(workspace / 'tools/runtime'))
     import release_a as runtime
@@ -474,9 +538,11 @@ def guest_main(action, config):
         print(json.dumps(dict(status='fixture_preflight', facts=facts)), flush=True)
         return 0
     if action in ('postboot', 'recover'):
+        progress['phase'] = 'old_state'
         old = json.loads(state_path.read_text())
         current = dict(facts=facts, anchors=anchors(root), runtime_root=str(root))
         verify_reboot(old, current, config)
+        progress['phase'] = 'old_inventory'
         old_states = {}
         for cid in old['container_ids'].values():
             code, observed = engine.inspect(cid)
@@ -491,8 +557,10 @@ def guest_main(action, config):
         if action == 'postboot':
             print(json.dumps(dict(status='fixture_postboot', observation=current)), flush=True)
             return 0
+        progress['phase'] = 'old_supervisor'
         current['old_supervisor_cleanup'] = reopen_old_supervisor(runtime, old, config)
         persist(artifacts / 'old-supervisor-cleanup.json', current['old_supervisor_cleanup'])
+    progress['phase'] = 'assembly'
     rows = runtime.schedule('smoke', 3, 20)
     if action != 'initial':
         rows = rotation_trace(rows)
@@ -525,11 +593,13 @@ def guest_main(action, config):
     command += ['--launch-plan', str(output / 'launch-plan.json')] if action == 'initial' else [
         '--recover', '--successor', str(output / 'launch-plan.json'), '--run-adapters']
     event_since = str(time.time_ns() // 1_000_000_000 - 1)
-    runner = runtime.prepare_supervisor(build, workspace / config['image_manifest_relative'], root.parent,
-        output, command, config['source_revision'])
+    progress['phase'] = 'supervisor_prepare'
+    runner = prepare_persistent_supervisor(runtime,build,workspace / config['image_manifest_relative'],root.parent,
+        output,command,config['source_revision'])
     supervisor_argv = runner.argv
     child = faults.Supervisor(supervisor_argv, runner=runner)
     if action == 'initial':
+        progress['phase'] = 'initial_active'
         child.wait_active(plan['epoch_id'])
         native = faults.read_manifest(root / ('epoch-' + plan['epoch_id']) / 'manifest-store/manifest.json', plan, 'ACTIVE')
         ids = faults.freeze_containers(engine, plan, native)
@@ -552,23 +622,29 @@ def guest_main(action, config):
         persist(output / 'supervisor-cleanup.json', runner.cleanup(diagnostic_only=True))
         return 1
     try:
+        progress['phase'] = 'successor_active'
         child.wait_active(plan['epoch_id'])
+        progress['phase'] = 'trust_rotation'
         current['trust_rotation'] = rotation_probe(runtime, faults, engine, build, output,
             artifacts/'initial', plan, root, child, facts)
     except runtime.DriverError as error:
         current['recovery_active_error'] = str(error)
     except Exception as error:
         current['trust_rotation'] = dict(verdict='UNKNOWN', reason='credential_probe_incomplete', error_type=type(error).__name__)
+    progress['phase'] = 'supervisor_finish'
     result = child.finish(timeout=180)
+    progress['native'] = native_failure_summary(result)
     persist(output / 'supervisor-result.json', result)
     current['recovery_return_code'] = result['return_code']
     current['recovery_native_exit_known'] = result.get('native_exit_known') is True
     if result.get('native_exit_known') is True and result['return_code'] == 0 and not result['stdout_truncated'] and not result['timed_out']:
+        progress['phase'] = 'successor_manifest'
         new_manifest = faults.read_manifest(root / ('epoch-' + plan['epoch_id']) / 'manifest-store/manifest.json', plan, 'CLOSED')
         current.update(successor_epoch_id=plan['epoch_id'], successor_clock=plan['clock_identity'],
                        successor_phase=new_manifest['phase'], successor_authority_incarnation=plan['authority_incarnation'],
                        successor_participants=new_manifest['participants'], successor_policy_digest=plan['policy_digest'],
                        successor_trust_root_sha256=json.loads((output/'input/policy.json').read_text())['trust_root_sha256'])
+    progress['phase'] = 'recovery_history'
     current['old_container_http_statuses'] = {cid: engine.inspect(cid)[0] for cid in old['container_ids'].values()}
     current['domain_inventory'] = [row['Id'] for row in engine.domain(old['domain_id'])]
     historical = json.loads((root / ('epoch-' + old['epoch_id']) / 'manifest-store/manifest.json').read_text())
@@ -578,6 +654,7 @@ def guest_main(action, config):
     current['launch_journal_sha256'] = hashlib.sha256(journal.read_bytes()).hexdigest()
     current['events_after_recovery'] = engine.events(old['domain_id'], '0', event_until())
     current['epoch_directories'] = sorted(path.name for path in root.iterdir() if path.name.startswith('epoch-'))
+    progress['phase'] = 'recovery_inspector'
     inspector = runtime.checker_capture([str(build / TOOL_FILES['recovery_inspect']), '--runtime-root', str(root),
         '--domain', old['domain_id'], '--epoch', old['epoch_id']], timeout=30)
     persist(output / 'recovery-inspector-result.json', inspector)
@@ -591,8 +668,10 @@ def guest_main(action, config):
         not result['stdout_truncated'] and not result['timed_out'] and current.get('successor_phase') == 'CLOSED' and
         all(code == 404 for code in current['old_container_http_statuses'].values()) and
         current['domain_inventory'] == [] and 'recovery_close' in current)
+    progress['phase'] = 'supervisor_cleanup'
     current['recovery_supervisor_cleanup'] = runner.cleanup(diagnostic_only=not native_closed)
     persist(output / 'supervisor-cleanup.json', current['recovery_supervisor_cleanup'])
+    progress['phase'] = 'observation'
     print(json.dumps(dict(status='fixture_recovered_observation', observation=current)), flush=True)
     return 0
 
@@ -898,6 +977,8 @@ def collect(config, output):
     except Exception as error:
         report.update(verdict='UNKNOWN' if isinstance(error, (FixtureUnavailable, FileNotFoundError)) else 'FAIL',
                       reason=str(error) if isinstance(error, FixtureError) else type(error).__name__, cleanup_used=False)
+        if valid_guest_failure(getattr(error,'guest_failure',None)):
+            report['guest_failure'] = error.guest_failure
         if report['verdict'] == 'UNKNOWN':
             report['blockers'] = [report['reason']]
     finally:
@@ -922,11 +1003,12 @@ def main(argv=None):
         parser.add_argument('--guest-action', choices=('preflight', 'initial', 'postboot', 'recover'), required=True)
         parser.add_argument('--fixture-json', required=True)
         args = parser.parse_args(argv)
+        progress = {'phase':'facts'}
         try:
-            return guest_main(args.guest_action, json.loads(base64.b64decode(args.fixture_json)))
-        except FixtureUnavailable as error:
-            print(json.dumps(dict(status='fixture_blocked', reason=str(error))), flush=True)
-            return 2
+            return guest_main(args.guest_action, json.loads(base64.b64decode(args.fixture_json)), progress)
+        except Exception as error:
+            print(json.dumps(dict(status='fixture_failed', diagnostic=guest_failure(args.guest_action,progress,error))), flush=True)
+            return 2 if isinstance(error,FixtureUnavailable) else 1
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--fixture', type=Path, required=True, help='explicit caller-provisioned isolated QEMU fixture JSON')
     parser.add_argument('--output-dir', type=Path, required=True)

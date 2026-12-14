@@ -1,5 +1,9 @@
 """Safety boundaries and evidence contract; no VM or host reboot is executed."""
 import copy
+import base64
+import contextlib
+import io
+import queue
 import hashlib
 import json
 import importlib.util
@@ -18,6 +22,53 @@ spec.loader.exec_module(vm)
 
 
 class VMRebootTests(unittest.TestCase):
+    def failure(self):
+        return dict(action='recover',phase='old_supervisor',error_kind='RunnerError',
+                    reason='supervisor_registration_missing',native={})
+
+    def test_guest_failure_emits_only_allowlisted_phase_kind_reason_and_native_fields(self):
+        error = ValueError('PRIVATE_KEY /private/path ssh secret')
+        progress = dict(phase='supervisor_finish',native=dict(return_code=1,native_exit_known=True,
+                        timed_out=False,stdout_truncated=False,stderr='PRIVATE_KEY'))
+        proof = vm.guest_failure('recover',progress,error)
+        self.assertTrue(vm.valid_guest_failure(proof))
+        self.assertEqual(proof['reason'],'unclassified')
+        self.assertNotIn('PRIVATE',json.dumps(proof))
+        self.assertNotIn('stderr',proof['native'])
+        self.assertEqual(proof['native']['return_code'],1)
+        for key,value in (('action','PRIVATE'),('phase','/private/path'),('reason','PRIVATE'),
+                           ('error_kind','PRIVATE'),('native',dict(stderr='PRIVATE')),
+                           ('native',dict(return_code=True)),('native',dict(return_code=256)),
+                           ('native',dict(native_exit_known=1)),('phase',{})):
+            mutated = {**proof,key:value}
+            with self.subTest(key=key,value=value):
+                self.assertFalse(vm.valid_guest_failure(mutated))
+
+    def test_guest_entrypoint_catches_recovery_python_failure_without_traceback(self):
+        RunnerError = type('RunnerError',(ValueError,),{})
+        def failed(action,config,progress):
+            progress['phase']='old_supervisor'
+            raise RunnerError('supervisor_registration_missing')
+        output = io.StringIO()
+        encoded = base64.b64encode(b'{}').decode()
+        with patch.object(vm,'guest_main',side_effect=failed),contextlib.redirect_stdout(output):
+            status = vm.main(['--guest-action','recover','--fixture-json',encoded])
+        self.assertEqual(status,1)
+        self.assertEqual(json.loads(output.getvalue()),dict(status='fixture_failed',diagnostic=self.failure()))
+
+    def test_session_projects_known_guest_failure_and_rejects_injected_fields(self):
+        for injected in (False,True):
+            session = vm.Session.__new__(vm.Session)
+            session.messages = queue.Queue()
+            proof = self.failure()
+            if injected:
+                proof['stderr']='PRIVATE_KEY'
+            session.messages.put(dict(status='fixture_failed',diagnostic=proof))
+            with self.assertRaisesRegex(vm.FixtureError,'guest_failure_projection_invalid' if injected else 'guest_action_failed') as caught:
+                session.message('fixture_recovered_observation',timeout=1)
+            if not injected:
+                self.assertEqual(caught.exception.guest_failure,self.failure())
+
     def test_effective_backend_requires_actual_daemon_driver_and_status(self):
         good = dict(Driver='overlay2',DriverStatus=[['Backing Filesystem','extfs'],['Supports d_type','true']])
         self.assertEqual(vm.storage_backend(good),dict(driver='overlay2',containerd_snapshotter=False))
@@ -176,6 +227,24 @@ class VMRebootTests(unittest.TestCase):
                     args[11]['return_code'] = False
                 with patch.object(vm.time,'monotonic_ns',side_effect=[101,109]),self.assertRaises(vm.FixtureError):
                     vm.rotation_probe(*args[:10])
+
+    def test_supervisor_registration_uses_fresh_persistent_output(self):
+        import types
+        with tempfile.TemporaryDirectory() as temporary:
+            output=Path(temporary)/'workspace'/'initial';output.mkdir(parents=True)
+            runtime=types.SimpleNamespace(private_dir=lambda path:path.mkdir(mode=0o700),
+                prepare_supervisor=unittest.mock.Mock(return_value='runner'))
+            self.assertEqual(vm.prepare_persistent_supervisor(runtime,'build','manifest','parent',
+                output,['--start'],'source'),'runner')
+            registry=output/'supervisor-registry'
+            self.assertTrue(registry.is_dir())
+            self.assertEqual(registry.stat().st_mode&0o777,0o700)
+            self.assertEqual(runtime.prepare_supervisor.call_args.kwargs,{'registry_dir':registry})
+            marker=registry/'exact-cid.json';marker.write_text('retained')
+            with self.assertRaises(FileExistsError):
+                vm.prepare_persistent_supervisor(runtime,'build','manifest','parent',output,[], 'source')
+            self.assertEqual(marker.read_text(),'retained')
+            self.assertEqual(runtime.prepare_supervisor.call_count,1)
 
     def test_old_supervisor_reopens_only_for_exact_diagnostic_terminal_cleanup(self):
         cid = 'a' * 64
