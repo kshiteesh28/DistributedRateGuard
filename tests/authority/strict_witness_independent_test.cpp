@@ -174,6 +174,7 @@ class JournalWitnessAdapter final : public auth::IStateWitness {
     if (lose_next_commit_ack.exchange(false))
       return auth::WitnessFailure{w::Error::TimedOut, contract::Commitment::Possible};
     if(mismatched_receipt)++receipt.version;
+    exact_ack_offered=true;
     return receipt;
   }
 
@@ -222,7 +223,7 @@ class JournalWitnessAdapter final : public auth::IStateWitness {
   std::array<bool,4> validate_cancelled{};
   std::uint64_t commit_deadline{},abort_deadline{},observed_commit_ns{},after_ack_time{};
   bool commit_cancelled{},abort_cancelled{},cancel_after_validate{},cancel_after_ack{};
-  bool unhealthy_after_ack{},fail_abort{},same_tenant_blocked{},mismatched_receipt{};
+  bool unhealthy_after_ack{},fail_abort{},same_tenant_blocked{},mismatched_receipt{},exact_ack_offered{};
   auth::AuthorityEngine* reentrant_engine{};
   std::optional<w::Error> fail_after_ack;
   std::atomic_bool lose_next_commit_ack{false};
@@ -591,6 +592,117 @@ void TestExactDurableAckCannotOverrideBadClockOrMismatchedReceipt() {
   }
 }
 
+// Independent contract seam: do not infer a post-ACK phase from the number
+// of eligibility calls. The real durable writer must offer an ACK first.
+class ResponsePhaseEligibility final : public auth::ICommitEligibility {
+ public:
+  enum class Action { Expire, Cancel, Rollback, ProvenanceMismatch, RejectAuthorization };
+  ResponsePhaseEligibility(EngineFixture& fixture,std::atomic_bool& caller_cancel,Action action)
+      : fixture_(fixture),caller_cancel_(caller_cancel),action_(action) {}
+  std::optional<contract::ServiceError> Check() noexcept override {
+    if(!fixture_.witness->exact_ack_offered)return std::nullopt;
+    ++post_ack_calls;
+    // The authority's same-tenant reservation must survive response eligibility,
+    // even though durable completion is already known. This call cannot debit.
+    const std::atomic_bool nested_cancelled{false};
+    const auto nested=fixture_.engine->CheckTrusted(Request(0xed,"read"),
+        plat::MonoNanos{40'000'000},nested_cancelled);
+    const auto* blocked=std::get_if<contract::ServiceError>(&nested);
+    same_tenant_blocked=blocked&&blocked->category==contract::ErrorCategory::Capacity&&
+        blocked->commitment==contract::Commitment::NotCommitted;
+    if(action_==Action::Rollback)fixture_.clock.Set(99);
+    else if(action_==Action::ProvenanceMismatch)++fixture_.clock.identity.namespace_inode;
+    else if(action_==Action::RejectAuthorization) {
+      contract::ServiceError rejected{};
+      rejected.category=contract::ErrorCategory::Authorization;
+      rejected.code=contract::ErrorCode::PermissionDenied;
+      rejected.retry=contract::RetryDisposition::Never;
+      rejected.commitment=contract::Commitment::NotCommitted;
+      return rejected;
+    } else {
+      fixture_.clock.Set(20'000'101); // Past already-verified persistence budget.
+      if(action_==Action::Cancel)caller_cancel_.store(true);
+    }
+    return std::nullopt;
+  }
+  std::size_t post_ack_calls{};
+  bool same_tenant_blocked{};
+ private:
+  EngineFixture& fixture_;
+  std::atomic_bool& caller_cancel_;
+  Action action_;
+};
+
+void TestResponseWorkCannotRetroactivelyExpireVerifiedPersistence() {
+  for(const auto action:{ResponsePhaseEligibility::Action::Expire,ResponsePhaseEligibility::Action::Cancel}) {
+    EngineFixture f;
+    CHECK(f.ready);
+    if(!f.ready)continue;
+    std::atomic_bool cancelled{false};
+    ResponsePhaseEligibility eligibility(f,cancelled,action);
+    const auto result=f.engine->CheckTrusted(Request(14,"write"),plat::MonoNanos{1000},cancelled,&eligibility);
+    CHECK(std::holds_alternative<contract::ServiceError>(result));
+    if(const auto* error=std::get_if<contract::ServiceError>(&result)) {
+      CHECK(error->commitment==contract::Commitment::Committed);
+      CHECK(error->category==contract::ErrorCategory::Deadline);
+      CHECK(error->code==(action==ResponsePhaseEligibility::Action::Cancel?
+          contract::ErrorCode::Cancelled:contract::ErrorCode::DeadlineExceeded));
+    }
+    CHECK(eligibility.post_ack_calls==1&&eligibility.same_tenant_blocked);
+    CHECK(f.witness->commit_calls==1&&f.witness->commit_deadline==20'000'100);
+    CHECK(f.witness->observed_commit_ns==100);
+    CHECK(!f.engine->draining()&&f.gate->phase()==sup::EpochPhase::Active);
+    CHECK(f.engine->drain_status().reason==auth::AuthorityDrainReason::None);
+    const auto image=f.machine->ExpectedImage("tenant-a");
+    CHECK(std::holds_alternative<w::BucketImage>(image));
+    if(const auto* state=std::get_if<w::BucketImage>(&image))
+      CHECK(state->version==1&&state->balance_subunits==0&&state->last_refill_ns==100);
+    cancelled.store(false);
+    // No refund or same-epoch reset: only ~20ms refilled, so cost1 still limits.
+    const auto next=f.engine->CheckTrusted(Request(15,"read"),plat::MonoNanos{30'000'000},cancelled);
+    CHECK(std::holds_alternative<auth::StrictDecision>(next));
+    if(const auto* decision=std::get_if<auth::StrictDecision>(&next))
+      CHECK(decision->outcome==contract::DecisionOutcome::Limited&&decision->version==2);
+    CHECK(!f.engine->draining()&&f.witness->commit_calls==2);
+  }
+}
+
+void TestCompletionExpiryPrecedesResponseHookAndStillDrains() {
+  EngineFixture f;
+  CHECK(f.ready);
+  if(!f.ready)return;
+  std::atomic_bool cancelled{false};
+  f.witness->clock_hook=&f.clock;
+  f.witness->after_ack_time=20'000'100; // Actual completion evidence expired.
+  ResponsePhaseEligibility eligibility(f,cancelled,ResponsePhaseEligibility::Action::Expire);
+  const auto result=f.engine->CheckTrusted(Request(16,"write"),plat::MonoNanos{1000},cancelled,&eligibility);
+  CHECK(std::holds_alternative<contract::ServiceError>(result));
+  CHECK(f.engine->draining()&&f.gate->phase()==sup::EpochPhase::Draining);
+  CHECK(f.engine->drain_status().reason==auth::AuthorityDrainReason::AfterAckDeadline);
+  CHECK(eligibility.post_ack_calls==0); // Cannot run hook, then excuse expiry.
+  CHECK(f.witness->commit_calls==1&&f.witness->commit_deadline==20'000'100);
+}
+
+void TestResponseClockAndAuthorizationStillFenceKnownDurableState() {
+  for(const auto action:{ResponsePhaseEligibility::Action::Rollback,
+      ResponsePhaseEligibility::Action::ProvenanceMismatch,ResponsePhaseEligibility::Action::RejectAuthorization}) {
+    EngineFixture f;
+    CHECK(f.ready);
+    if(!f.ready)continue;
+    std::atomic_bool cancelled{false};
+    ResponsePhaseEligibility eligibility(f,cancelled,action);
+    const auto result=f.engine->CheckTrusted(Request(17,"write"),plat::MonoNanos{1000},cancelled,&eligibility);
+    CHECK(std::holds_alternative<contract::ServiceError>(result));
+    if(const auto* error=std::get_if<contract::ServiceError>(&result))
+      CHECK(error->commitment==contract::Commitment::Committed);
+    CHECK(eligibility.post_ack_calls==1&&eligibility.same_tenant_blocked);
+    CHECK(f.engine->draining()&&f.gate->phase()==sup::EpochPhase::Draining);
+    CHECK(f.engine->drain_status().reason==(action==ResponsePhaseEligibility::Action::RejectAuthorization?
+        auth::AuthorityDrainReason::AfterAckEligibilityFailure:auth::AuthorityDrainReason::AfterAckClockFailure));
+    CHECK(f.witness->commit_calls==1&&f.witness->commit_deadline==20'000'100);
+  }
+}
+
 void TestCleanupFailureAndDeadlineOverflowCannotChargeOrResume() {
   for(const bool overflow:{false,true}) {
     EngineFixture f;
@@ -622,6 +734,9 @@ int main() {
   TestFinalizationBudgetEqualityAndTrueFaultsStillDrain();
   TestCleanupFailureAndDeadlineOverflowCannotChargeOrResume();
   TestExactDurableAckCannotOverrideBadClockOrMismatchedReceipt();
+  TestResponseWorkCannotRetroactivelyExpireVerifiedPersistence();
+  TestCompletionExpiryPrecedesResponseHookAndStillDrains();
+  TestResponseClockAndAuthorizationStillFenceKnownDurableState();
   if (failures) std::cerr << failures << " independent strict authority checks failed\n";
   return failures ? 1 : 0;
 }

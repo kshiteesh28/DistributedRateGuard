@@ -788,31 +788,56 @@ AuthorityResult AuthorityEngine::CheckTrusted(
     BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure,AuthorityDrainReason::ReceiptMismatch);
     return InternalError(Commitment::Possible);
   }
-  const auto after_ack_eligibility=eligibility?eligibility->Check():std::optional<ServiceError>{};
-  auto after_ack_clock = ReadTrustedClock(*state->clock, state->expected_clock);
-  if (!event_ok || !after_ack_clock || after_ack_clock->now<commit.commit_ns ||
-      after_ack_clock->now >= finalization_deadline.value ||
-      (after_ack_eligibility&&!CallerExpiry(after_ack_eligibility)) ||
-      state->draining.load(std::memory_order_acquire) ||
-      state->gate->phase() != supervisor::EpochPhase::Active) {
-    // Known state still fails closed on internal-budget, epoch, authorization,
-    // event or clock failure. Caller expiry alone is handled after resolution.
-    const auto reason = !event_ok ? AuthorityDrainReason::AfterAckEventFailure
-        : !after_ack_clock ? AuthorityDrainReason::AfterAckClockFailure
-        : after_ack_clock->now<commit.commit_ns ? AuthorityDrainReason::AfterAckClockFailure
-        : after_ack_clock->now >= finalization_deadline.value ? AuthorityDrainReason::AfterAckDeadline
-        : after_ack_eligibility&&!CallerExpiry(after_ack_eligibility) ? AuthorityDrainReason::AfterAckEligibilityFailure
-        : AuthorityDrainReason::AfterAckGateClosed;
+  // Persistence completion ends at an exact verified receipt and fresh clock
+  // sample. Caller-response authentication below cannot renew or retrospectively
+  // exhaust this already completed transaction's fixed internal budget.
+  const auto completion_clock=ReadTrustedClock(*state->clock,state->expected_clock);
+  if(!event_ok||!completion_clock||completion_clock->now<commit.commit_ns||
+     completion_clock->now>=finalization_deadline.value||
+     state->draining.load(std::memory_order_acquire)||
+     state->gate->phase()!=supervisor::EpochPhase::Active){
+    const auto reason=!event_ok?AuthorityDrainReason::AfterAckEventFailure:
+        !completion_clock||completion_clock->now<commit.commit_ns?
+            AuthorityDrainReason::AfterAckClockFailure:
+        completion_clock->now>=finalization_deadline.value?
+            AuthorityDrainReason::AfterAckDeadline:AuthorityDrainReason::AfterAckGateClosed;
     LatchEngineDrain(*state,reason);
     {
       std::lock_guard lock(tenant.mutex);
       tenant.uncertain_commit.reset();
-      tenant.busy = false;
+      tenant.busy=false;
     }
     lease.reset();
-    BeginEngineDrain(state, supervisor::DrainCause::AuthorityFailure,reason);
-    if (!after_ack_clock) return DependencyError(Commitment::Committed);
-    if (after_ack_clock->now >= finalization_deadline.value) return DeadlineError(Commitment::Committed);
+    BeginEngineDrain(state,supervisor::DrainCause::AuthorityFailure,reason);
+    if(!completion_clock)return DependencyError(Commitment::Committed);
+    if(completion_clock->now>=finalization_deadline.value)return DeadlineError(Commitment::Committed);
+    return InternalError(Commitment::Committed);
+  }
+
+  // Retain the tenant reservation and lease while checking the caller's current
+  // authorization and response deadline. The second clock must not roll back
+  // from verified completion; only the original caller budget governs timeliness
+  // here. A late/cancelled caller never receives a StrictDecision.
+  const auto after_ack_eligibility=eligibility?eligibility->Check():std::optional<ServiceError>{};
+  const auto response_clock=ReadTrustedClock(*state->clock,state->expected_clock);
+  if(!response_clock||response_clock->now<completion_clock->now||
+     (after_ack_eligibility&&!CallerExpiry(after_ack_eligibility))||
+     state->draining.load(std::memory_order_acquire)||
+     state->gate->phase()!=supervisor::EpochPhase::Active){
+    const auto reason=!response_clock||response_clock->now<completion_clock->now?
+        AuthorityDrainReason::AfterAckClockFailure:
+        after_ack_eligibility&&!CallerExpiry(after_ack_eligibility)?
+            AuthorityDrainReason::AfterAckEligibilityFailure:AuthorityDrainReason::AfterAckGateClosed;
+    LatchEngineDrain(*state,reason);
+    {
+      std::lock_guard lock(tenant.mutex);
+      tenant.uncertain_commit.reset();
+      tenant.busy=false;
+    }
+    lease.reset();
+    BeginEngineDrain(state,supervisor::DrainCause::AuthorityFailure,reason);
+    if(!response_clock||response_clock->now<completion_clock->now)
+      return DependencyError(Commitment::Committed);
     if(after_ack_eligibility&&!CallerExpiry(after_ack_eligibility)){
       auto rejected=*after_ack_eligibility;
       rejected.commitment=Commitment::Committed;
@@ -823,7 +848,7 @@ AuthorityResult AuthorityEngine::CheckTrusted(
   {
     std::lock_guard lock(tenant.mutex);
     tenant.uncertain_commit.reset();
-    tenant.busy = false;
+    tenant.busy=false;
   }
   lease.reset();
   if(CallerExpiry(after_ack_eligibility)){
@@ -832,7 +857,7 @@ AuthorityResult AuthorityEngine::CheckTrusted(
     return expired;
   }
   if(cancelled.load(std::memory_order_acquire))return CancelledError(Commitment::Committed);
-  if(after_ack_clock->now>=absolute_deadline.value)return DeadlineError(Commitment::Committed);
+  if(response_clock->now>=absolute_deadline.value)return DeadlineError(Commitment::Committed);
   return StrictDecision{commit.outcome == witness::Outcome::Allow
                             ? DecisionOutcome::Allow : DecisionOutcome::Limited,
                         commit.retry_ns, commit.request.version, commit.commit_ns,
