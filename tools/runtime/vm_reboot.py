@@ -494,6 +494,15 @@ def anchors(root):
     return result
 
 
+def prepare_persistent_supervisor(runtime,build,manifest,parent,output,command,source):
+    # The old exact-CID registration is recovery evidence and must survive reboot.
+    # Each fresh output owns one bounded registry; never reuse a preexisting path.
+    registry=output/'supervisor-registry'
+    runtime.private_dir(registry)
+    return runtime.prepare_supervisor(build,manifest,parent,output,command,source,
+                                      registry_dir=registry)
+
+
 def reopen_old_supervisor(runtime, old, config):
     """Remove the exact terminal coordinator; this supplies no epoch fencing."""
     retained = old['supervisor_container']
@@ -585,8 +594,8 @@ def guest_main(action, config, progress=None):
         '--recover', '--successor', str(output / 'launch-plan.json'), '--run-adapters']
     event_since = str(time.time_ns() // 1_000_000_000 - 1)
     progress['phase'] = 'supervisor_prepare'
-    runner = runtime.prepare_supervisor(build, workspace / config['image_manifest_relative'], root.parent,
-        output, command, config['source_revision'])
+    runner = prepare_persistent_supervisor(runtime,build,workspace / config['image_manifest_relative'],root.parent,
+        output,command,config['source_revision'])
     supervisor_argv = runner.argv
     child = faults.Supervisor(supervisor_argv, runner=runner)
     if action == 'initial':

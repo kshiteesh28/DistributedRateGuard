@@ -228,6 +228,24 @@ class VMRebootTests(unittest.TestCase):
                 with patch.object(vm.time,'monotonic_ns',side_effect=[101,109]),self.assertRaises(vm.FixtureError):
                     vm.rotation_probe(*args[:10])
 
+    def test_supervisor_registration_uses_fresh_persistent_output(self):
+        import types
+        with tempfile.TemporaryDirectory() as temporary:
+            output=Path(temporary)/'workspace'/'initial';output.mkdir(parents=True)
+            runtime=types.SimpleNamespace(private_dir=lambda path:path.mkdir(mode=0o700),
+                prepare_supervisor=unittest.mock.Mock(return_value='runner'))
+            self.assertEqual(vm.prepare_persistent_supervisor(runtime,'build','manifest','parent',
+                output,['--start'],'source'),'runner')
+            registry=output/'supervisor-registry'
+            self.assertTrue(registry.is_dir())
+            self.assertEqual(registry.stat().st_mode&0o777,0o700)
+            self.assertEqual(runtime.prepare_supervisor.call_args.kwargs,{'registry_dir':registry})
+            marker=registry/'exact-cid.json';marker.write_text('retained')
+            with self.assertRaises(FileExistsError):
+                vm.prepare_persistent_supervisor(runtime,'build','manifest','parent',output,[], 'source')
+            self.assertEqual(marker.read_text(),'retained')
+            self.assertEqual(runtime.prepare_supervisor.call_count,1)
+
     def test_old_supervisor_reopens_only_for_exact_diagnostic_terminal_cleanup(self):
         cid = 'a' * 64
         registration = '/tmp/rateguard-supervisors-1000/' + 'b' * 32 + '.json'

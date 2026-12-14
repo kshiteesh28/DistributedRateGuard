@@ -115,12 +115,13 @@ def private_dir(path):
     os.chmod(path, 0o700)
 
 
-def prepare_supervisor(build, image_manifest, runtime_parent, output, arguments, source_revision=None):
+def prepare_supervisor(build, image_manifest, runtime_parent, output, arguments, source_revision=None, registry_dir=None):
     """Prepare one pinned supervisor; args exclude the host executable path."""
     from runtime import supervisor_container
+    options={} if registry_dir is None else {'registry_dir':registry_dir}
     return supervisor_container.prepare(build_dir=build, image_manifest=image_manifest,
         runtime_parent=runtime_parent, output_dir=output, supervisor_args=arguments,
-        source_revision=source_revision)
+        source_revision=source_revision,**options)
 
 
 def reopen_supervisor(registration, image_manifest, source_revision):
