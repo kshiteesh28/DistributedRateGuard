@@ -1088,3 +1088,23 @@ Historical entries below are reconstructed from retained handoffs and GitHub evi
 - **Build Fix / Junior Developer:** Fullb4940fa CI failed GCC13 std::regex maybe-uninitialized withSAN+Werror. Replaced fixed-formatregexes with boundedASCII helpers, preserving exact input limits; kept every warning/SAN flag. Normal+SAN focused026262e/run49126576582 both compiled and passed credential contract. Fullsource qualification remains pending.
 - **Senior Developer / Independent Tester:** Prepared a narrow replica completeness fix: a published dependency-error event remains structurally recorded despite callerPossible; actual missing/publication/clock evidence still marks incomplete. Real mTLS regression checks recorded lost-response sealing versus genuine response-event loss. Independent checker tests retain missing-owner/seal/receipt rejection, checksum and double-debit failure, and explicit bounded producer diagnostics. Agents reached their usage limit before final handoff; root reviewed partial changes and ran15history Python tests PASS, retaining native verification as required. No new agents were spawned to bypass that limit.
 - **Root:** Added late-knownACK authority SealEvents regression and bounded header/producer/event-status diagnostic output with raw synthetic-history retention. No completeness or numerical gate was weakened.254portable runtime tests had passed before these final history-diagnostic additions; final combined receipt is pending. FinalPR13 remains unmerged.
+
+
+## LOG-125 — completion continuation
+
+- **Root:** Continued from exact GitHub diagnostics; no story completion inferred. Published recorded-uncertainty versus missing-event correction to d77103e and retained raw synthetic-history artifacts plus finite producer summaries. Native run49195436284 is pending.
+- **VM:** Published finite allowlisted reboot phase/reason export on feb607a. Unknown/private exception text remains excluded.77 related portable VM tests PASS in1.435s. Actual reboot/fencing/rotation qualification remains failed/pending a new observed result.
+- **Delivery:** Consolidating authority finalization, truthful replica recording, compatible owned guest storage, probe SAN compiler correction and LLD22 as separate review commits. This does not merge PR13 or waive any numerical, completeness, sanitizer or clean-build gate. Independent-agent usage limits prevent further delegated work at present; root continues review and testing without creating replacement agents to bypass them.
+
+
+## LOG-126 — native verification continuation
+
+- **Root / Native:** Run49195919642 at a7babf1 passed all8 selected normal groups, including strict-services RPC regression. Strict smoke producer summaries are complete. Stress still failed with AfterAckDeadline; exported authority1976/1976 and replica39106/39106 published/reserved slots were sealed and complete before shutdown. These partial records do not establish complete run history or the million-decision gate. No campaign decisions accepted and no performance result claimed.
+- **Review:**22 published files on0a79ac5 match exact reviewed local Gitblob hashes. Source inspection shows finalization deadline is checked after the post-ACK caller eligibility callback; the report does not measure the callback separately and cannot assign it as the proven timing cause. Preserve current caps/safety requirements until a reviewed correction is qualified.
+- **CI:** Full-source run49195950801 and controlled VM49195732714 remain in progress at this update. FinalPR13 remains unmerged. This log update is held for the next code/evidence publication to avoid cancelling a running full qualification for documentation alone.
+
+
+### LOG-126 budget-boundary correction and VM observation
+
+- **Senior / Independent Tester:** Existing agents resumed when ordinary allowance became available. Selected LLD23§32.3: verify exact persistence receipt and trusted completion clock before caller-response authentication, then separately verify response clock nonrollback/provenance, caller eligibility and epoch while retaining reservation/lease. No IPC/writer deadline reset or relaxation. Developer8variants and independent3real-journal functions preserve genuine precompletion expiry/auth/clock/gate failures as draining. No new performance result claimed.
+- **VM Native Result:** Run49195732714/feb607a reached recovery after transfer, initial active epoch, owned reset and postboot verification, then exited before fixture_recovered_observation. Overall FAIL; cleanup completed. This does not qualify recovery/fencing/rotation. Junior VM investigation assigned; no raw private SSH logs exported.

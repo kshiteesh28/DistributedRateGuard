@@ -793,6 +793,107 @@ class PostCommitEligibility final : public ICommitEligibility {
   contract::ErrorCode code_;
 };
 
+class PostAckObserver final : public ICommitEligibility {
+ public:
+  explicit PostAckObserver(std::function<std::optional<ServiceError>()> observe)
+      :observe_(std::move(observe)){}
+  std::optional<ServiceError> Check() noexcept override{
+    return ++calls==3?observe_():std::nullopt;
+  }
+  unsigned calls{};
+ private:
+  std::function<std::optional<ServiceError>()> observe_;
+};
+
+void TestPersistenceBudgetEndsBeforeCallerResponseChecks() {
+  for(unsigned variant=0;variant<3;++variant){
+    Fixture fixture;
+    if(!fixture.engine)continue;
+    std::atomic_bool cancelled{false};
+    PostAckObserver eligibility([&]() -> std::optional<ServiceError>{
+      fixture.clock.now.store(25'000'100ULL);
+      if(variant==2)cancelled.store(true);
+      return std::nullopt;
+    });
+    // The matching receipt and completion clock precede the response hook.
+    // Its later work crosses the fixed20ms persistence budget, not a renewed
+    // budget. The original caller alone determines response timeliness now.
+    const auto result=fixture.engine->CheckTrusted(Request("tenant-a","read",61),
+        platform::MonoNanos{variant==1?15'000'100ULL:50'000'100ULL},cancelled,&eligibility);
+    CHECK(eligibility.calls==3);
+    CHECK(fixture.witness_port->commit_deadline()==20'000'100ULL);
+    CHECK(fixture.witness_port->commit_calls()==1);
+    CHECK(!fixture.engine->draining());
+    CHECK(fixture.gate->phase()==EpochPhase::Active);
+    const auto image=fixture.witness_state->ExpectedImage("tenant-a");
+    CHECK(std::holds_alternative<w::BucketImage>(image));
+    if(const auto* value=std::get_if<w::BucketImage>(&image)){
+      CHECK(value->version==1&&value->balance_subunits==1'000'000'000ULL);
+    }
+    if(variant==0){
+      CHECK(std::holds_alternative<StrictDecision>(result));
+      if(const auto* decision=std::get_if<StrictDecision>(&result))
+        CHECK(decision->outcome==contract::DecisionOutcome::Allow);
+    }else{
+      CHECK(std::holds_alternative<ServiceError>(result));
+      if(const auto* error=std::get_if<ServiceError>(&result)){
+        CHECK(error->commitment==contract::Commitment::Committed);
+        CHECK(error->code==(variant==1?contract::ErrorCode::DeadlineExceeded:contract::ErrorCode::Cancelled));
+      }
+    }
+  }
+}
+
+void TestExpiredPersistenceCompletionCannotReachResponseHook() {
+  Fixture fixture;
+  if(!fixture.engine)return;
+  std::atomic_bool cancelled{false};
+  PostAckObserver eligibility([]() -> std::optional<ServiceError>{return std::nullopt;});
+  fixture.witness_port->AfterNextAck([&]{fixture.clock.now.store(20'000'100ULL);});
+  const auto result=fixture.engine->CheckTrusted(Request("tenant-a","read",62),
+      platform::MonoNanos{50'000'100ULL},cancelled,&eligibility);
+  CHECK(std::holds_alternative<ServiceError>(result));
+  CHECK(eligibility.calls==2); // A late completion fails before caller-response work.
+  CHECK(fixture.engine->draining());
+  CHECK(fixture.engine->drain_status().reason==AuthorityDrainReason::AfterAckDeadline);
+  CHECK(fixture.witness_port->commit_deadline()==20'000'100ULL);
+  CHECK(fixture.witness_port->commit_calls()==1);
+}
+
+void TestResponsePhaseStillFencesClockAndAuthorizationFailures() {
+  for(unsigned variant=0;variant<4;++variant){
+    Fixture fixture;
+    if(!fixture.engine)continue;
+    std::atomic_bool cancelled{false};
+    PostAckObserver eligibility([&]() -> std::optional<ServiceError>{
+      if(variant==0){
+        fixture.clock.now.store(25'000'100ULL);
+        return ServiceError{contract::ErrorCategory::Authorization,
+            contract::ErrorCode::PermissionDenied,contract::RetryDisposition::Never,
+            contract::Commitment::NotCommitted};
+      }
+      if(variant==1)fixture.clock.now.store(99); // Backward from verified completion.
+      else if(variant==2)++fixture.clock.identity.namespace_inode;
+      else CHECK(std::holds_alternative<std::monostate>(fixture.gate->BeginDrain(
+          fixture.drain_id,DrainCause::Requested)));
+      return std::nullopt;
+    });
+    const auto result=fixture.engine->CheckTrusted(Request("tenant-a","read",63),
+        platform::MonoNanos{50'000'100ULL},cancelled,&eligibility);
+    CHECK(std::holds_alternative<ServiceError>(result));
+    if(const auto* error=std::get_if<ServiceError>(&result)){
+      CHECK(error->commitment==contract::Commitment::Committed);
+      if(variant==0)CHECK(error->code==contract::ErrorCode::PermissionDenied);
+    }
+    CHECK(eligibility.calls==3);
+    CHECK(fixture.engine->draining());
+    CHECK(fixture.engine->drain_status().reason==(variant==0?
+        AuthorityDrainReason::AfterAckEligibilityFailure:variant==3?
+        AuthorityDrainReason::AfterAckGateClosed:AuthorityDrainReason::AfterAckClockFailure));
+    CHECK(fixture.witness_port->commit_calls()==1);
+  }
+}
+
 void TestPostAckCallerHookExpiryDiffersFromAuthorizationFailure() {
   for(const auto code:{contract::ErrorCode::DeadlineExceeded,contract::ErrorCode::Cancelled,
                       contract::ErrorCode::PermissionDenied}){
@@ -962,6 +1063,9 @@ int main() {
   TestPostAckDeadlineKeepsKnownDebitWithoutDraining();
   TestOwnedCompletionSurvivesCallerExpiryBeforeWitnessDispatch();
   TestPostAckCallerHookExpiryDiffersFromAuthorizationFailure();
+  TestPersistenceBudgetEndsBeforeCallerResponseChecks();
+  TestExpiredPersistenceCompletionCannotReachResponseHook();
+  TestResponsePhaseStillFencesClockAndAuthorizationFailures();
   TestPrecommitCleanupIsIndependentAndUsesOneSharedBudget();
   TestCompletionOverflowAndCleanupFailureRemainFailClosed();
   TestInternalCompletionDeadlineIsNotRenewed();
