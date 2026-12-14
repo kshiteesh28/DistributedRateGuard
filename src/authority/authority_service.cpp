@@ -34,6 +34,7 @@ bool ValidStrictRequestShape(const rateguard::v1::CheckAdmissionRequest& request
       !contract::IsValidIdentifier(request.tenant_id()) ||
       !contract::IsValidIdentifier(request.operation_id()) ||
       request.attempt_id().size() != 16 ||
+      !request.has_caller_deadline_mono_ns()||request.caller_deadline_mono_ns()==0||
       !std::any_of(request.attempt_id().begin(), request.attempt_id().end(),
           [](char value) { return static_cast<unsigned char>(value) != 0; }))
     return false;
@@ -284,7 +285,8 @@ grpc::Status AuthorityService::StrictCheck(
     return grpc::Status::OK;
   }
 
-  const auto deadline = rpc::CaptureAuthorityDeadline(*context, monotonic_clock_);
+  const auto deadline = rpc::CaptureAuthorityDeadline(*context,monotonic_clock_,
+      platform::MonoNanos{request->caller_deadline_mono_ns()});
   if (const auto* failure = std::get_if<ServiceError>(&deadline))
     return FinishEngineError(*failure, *response);
 

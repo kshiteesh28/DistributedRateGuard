@@ -15,6 +15,7 @@
 #include "adapter/sample_adapter.h"
 #include "backend/protected_backend.h"
 #include "platform/clock_linux.h"
+#include "platform/deadline_bridge.h"
 #include "policy/policy_loader.h"
 #include "rpc/strict_rpc_common.h"
 #include "rateguard/security/tls_certificate_verifier.h"
@@ -607,10 +608,17 @@ namespace rateguard::runtime {
           auto invoke=[this](const evaluation::TraceRow& row){
             trace_invoked.fetch_add(1);
             const auto index=trace_index.at(row.ordinal);
-            const auto before=Now(*clock);
             const auto deadline=trace_start+row.arrival_ns+row.deadline_duration_ns;
-            auto system_deadline=std::chrono::system_clock::now();
-            if(deadline>before.value)system_deadline+=std::chrono::nanoseconds(deadline-before.value);
+            auto mapped_deadline=platform::deadline_bridge::ToWall(platform::MonoNanos{deadline},
+                platform::deadline_bridge::WallTime::max(),std::numeric_limits<std::uint64_t>::max(),
+                []{return std::chrono::system_clock::now();},
+                [&]() -> std::optional<platform::MonoNanos>{return Now(*clock);});
+            auto system_deadline=platform::deadline_bridge::WallTime::min();
+            if(const auto* converted=std::get_if<platform::deadline_bridge::WallTime>(&mapped_deadline))
+              system_deadline=*converted;
+            else if(std::get<platform::deadline_bridge::Failure>(mapped_deadline)!=
+                    platform::deadline_bridge::Failure::Expired)
+              throw std::runtime_error("clock_failed");
             auto result=sample->HandlePrepared(std::move(attempts[index]),{
               {
                 deadline

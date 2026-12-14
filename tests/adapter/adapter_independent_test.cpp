@@ -540,6 +540,8 @@ class NonAllowService final : public rg::AdmissionService::Service {
   grpc::Status CheckAdmission(grpc::ServerContext*, const rg::CheckAdmissionRequest* request,
                              rg::AdmissionDecision* response) override {
     ++calls;
+    has_original_deadline.store(request->has_caller_deadline_mono_ns());
+    original_deadline.store(request->caller_deadline_mono_ns());
     const auto delay = delay_ms.load(std::memory_order_acquire);
     if (delay != 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
     response->set_outcome(outcome.load(std::memory_order_acquire));
@@ -552,6 +554,8 @@ class NonAllowService final : public rg::AdmissionService::Service {
   std::atomic<rg::DecisionOutcome> outcome{rg::DECISION_OUTCOME_UNAVAILABLE};
   std::atomic<unsigned> delay_ms{0};
   std::atomic<unsigned> calls{0};
+  std::atomic_bool has_original_deadline{false};
+  std::atomic<std::uint64_t> original_deadline{0};
 };
 
 void TestPublicDeadlineDoesNotUseInternalAuthorityCap(const std::string& path) {
@@ -587,6 +591,8 @@ void TestPublicDeadlineDoesNotUseInternalAuthorityCap(const std::string& path) {
               std::chrono::steady_clock::now() - started).count());
     CHECK(result.outcome == ad::AdapterOutcome::Forwarded && result.http_status == 200);
     CHECK(result.backend_invoked && backend.completed_count() == 1 && service.calls == 1);
+    CHECK(service.has_original_deadline.load());
+    CHECK(service.original_deadline.load()==50'000'100ULL);
     CHECK(Events(fixture, ev::Stage::Forwarded).size() == 1);
     CHECK(Events(fixture, ev::Stage::Completed).size() == 1);
     CheckAdapterReservations(fixture, 2);

@@ -54,9 +54,12 @@ class IAuthorityClient {
   [[nodiscard]] virtual const std::string& authority_uri() const noexcept = 0;
   [[nodiscard]] virtual std::uint32_t replica_slot() const noexcept = 0;
   [[nodiscard]] virtual const policy::Id16& replica_incarnation() const noexcept = 0;
+  // The effective local wait may be shorter. Propagate the original immutable
+  // common-clock bound unchanged so a later transport hop cannot recreate it.
   [[nodiscard]] virtual AuthorityClientResult Check(
       const security::AuthorizedOperation& operation,
       platform::MonoNanos monotonic_deadline,
+      platform::MonoNanos original_caller_deadline,
       std::chrono::system_clock::time_point transport_deadline,
       const std::atomic_bool& cancelled) noexcept = 0;
 };

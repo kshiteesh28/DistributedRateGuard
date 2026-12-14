@@ -1,4 +1,5 @@
 #include "rpc/strict_rpc_common.h"
+#include "platform/deadline_bridge.h"
 
 #include <algorithm>
 #include <chrono>
@@ -18,38 +19,29 @@ authority::ServiceError Error(contract::ErrorCategory category,
 }  // namespace
 
 DeadlineResult CaptureAuthorityDeadline(const grpc::ServerContext& context,
-                                        platform::IClock& clock) noexcept {
+                                        platform::IClock& clock,
+                                        platform::MonoNanos original_caller_deadline) noexcept {
   try {
-    const auto wall_deadline = context.deadline();
-    const auto wall_now = std::chrono::system_clock::now();
-    if (wall_deadline == std::chrono::system_clock::time_point::max() ||
-        wall_deadline <= wall_now)
-      return Error(contract::ErrorCategory::Deadline,
-                   contract::ErrorCode::DeadlineExceeded);
-
-    const auto remaining = wall_deadline - wall_now;
-    if (remaining <= std::chrono::system_clock::duration::zero())
-      return Error(contract::ErrorCategory::Deadline,
-                   contract::ErrorCode::DeadlineExceeded);
-    constexpr auto kWaitCap = std::chrono::nanoseconds(kMaxAuthorityWaitNanos);
-    const auto bounded_duration = remaining >= kWaitCap
-        ? kWaitCap
-        : std::chrono::duration_cast<std::chrono::nanoseconds>(remaining);
-    if (bounded_duration <= std::chrono::nanoseconds::zero())
-      return Error(contract::ErrorCategory::Deadline,
-                   contract::ErrorCode::DeadlineExceeded);
-    const auto bounded = static_cast<std::uint64_t>(bounded_duration.count());
-
-    if (!clock.Healthy())
-      return Error(contract::ErrorCategory::Dependency,
-                   contract::ErrorCode::Unavailable);
-    auto sample = clock.Now();
-    const auto* now = std::get_if<platform::MonoNanos>(&sample);
-    if (now == nullptr || !clock.Healthy() ||
-        now->value > std::numeric_limits<std::uint64_t>::max() - bounded)
-      return Error(contract::ErrorCategory::Dependency,
-                   contract::ErrorCode::Unavailable);
-    return platform::MonoNanos{now->value + bounded};
+    if(original_caller_deadline.value==0)
+      return Error(contract::ErrorCategory::Input,contract::ErrorCode::InvalidArgument);
+    std::optional<platform::MonoNanos> captured_now;
+    auto converted=platform::deadline_bridge::ToMonotonic(context.deadline(),
+        kMaxAuthorityWaitNanos,[&]() -> std::optional<platform::MonoNanos>{
+          if(!clock.Healthy())return std::nullopt;
+          const auto sample=clock.Now();
+          const auto* now=std::get_if<platform::MonoNanos>(&sample);
+          captured_now=now&&clock.Healthy()?std::optional{*now}:std::nullopt;
+          return captured_now;
+        },[]{return std::chrono::system_clock::now();});
+    if(const auto* deadline=std::get_if<platform::MonoNanos>(&converted)){
+      const auto bounded=std::min(deadline->value,original_caller_deadline.value);
+      if(!captured_now||bounded<=captured_now->value)
+        return Error(contract::ErrorCategory::Deadline,contract::ErrorCode::DeadlineExceeded);
+      return platform::MonoNanos{bounded};
+    }
+    if(std::get<platform::deadline_bridge::Failure>(converted)==platform::deadline_bridge::Failure::Expired)
+      return Error(contract::ErrorCategory::Deadline,contract::ErrorCode::DeadlineExceeded);
+    return Error(contract::ErrorCategory::Dependency,contract::ErrorCode::Unavailable);
   } catch (...) {
     return Error(contract::ErrorCategory::Dependency,
                  contract::ErrorCode::Unavailable);
@@ -149,6 +141,7 @@ bool BindDecisionEnvelope(
       !contract::IsValidIdentifier(request.operation_id()) ||
       !nonzero_attempt || request.epoch_id().size() != 16 ||
       request.policy_digest().size() != 32 ||
+      !request.has_caller_deadline_mono_ns()||request.caller_deadline_mono_ns()==0||
       request.epoch_id().compare(0, request.epoch_id().size(),
           reinterpret_cast<const char*>(registry.epoch_id().data()), 16) != 0 ||
       request.policy_digest().compare(0, request.policy_digest().size(),

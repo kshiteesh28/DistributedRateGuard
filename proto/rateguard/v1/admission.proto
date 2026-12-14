@@ -20,16 +20,20 @@ enum AdmissionMode {
   ADMISSION_MODE_CREDIT = 2;
 }
 
-// Deadline is supplied by the gRPC call context, not a request timestamp.
 // Tenant and operation are selectors only; identity authorization comes from
-// the authenticated adapter URI SAN and immutable epoch policy. Cost, mode,
-// time, and deadline are never trusted from request fields.
+// the authenticated adapter URI SAN and immutable epoch policy. Cost, mode and
+// accounting time are derived by the server, never supplied by this request.
+// Unreleased v1 requires the original common-clock deadline in addition to the
+// gRPC transport deadline. It can only shorten the server's transport/D6 bound;
+// it is not refill/commit time and is meaningful only in the verified epoch's
+// shared CLOCK_MONOTONIC namespace. All participants require this revision.
 message CheckAdmissionRequest {
   string tenant_id = 1;
   string operation_id = 2;
   bytes attempt_id = 3;      // exactly 16 bytes
   bytes epoch_id = 4;        // exactly 16 bytes
   bytes policy_digest = 5;   // exactly 32 bytes
+  optional uint64 caller_deadline_mono_ns = 6; // required present and nonzero
 }
 
 message AdmissionDecision {
