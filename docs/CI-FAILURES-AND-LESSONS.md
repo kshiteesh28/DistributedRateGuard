@@ -193,3 +193,10 @@ Independent operational lanes keep stress failure from hiding post-forward conta
 - Classicoverlay2 VM candidate49126172847 reached complete orchestration and actual reboot observation, but returned FAIL without exported phase-specific reboot blockers. This means the earlier image transfer passed; it does not qualify reboot, fencing or credential rotation. Retain the exact result and add bounded phase-specific failure evidence before diagnosing a new cause.
 
 - Run49195436284 compiled candidate code and passed7of8normal groups; the RPC deadline test used UINT64_MAX to simulate ordinary expiry while expecting Abort. The new checked cleanup budget correctly cannot exist at UINT64_MAX. Changed that fixture to finite+10s expiry, preserving all original deadline/no-debit/one-Abort assertions. Separate engine overflow tests retain no-charge/drain checks. No production overflow check was removed.
+
+
+## Original deadline preservation — typed one-VM bound
+
+Retained-artifact-only run49198390837 proves an actual charged transition2020886ns beyond its frozen original deadline. Runtime and checker both use scheduled arrival, so the checker is not changed. Clock bridge read order can extend deadlines by sampling gaps, and gRPC relative timeout propagation cannot independently preserve an exact original bound. The candidate carries mandatory presence-bearing field6 unchanged across both hops, applying original/transport/D6 minimums while server time alone drives accounting. Pre-release legacy messages fail closed and all participants require one new exact-source/image fenced epoch. See deadline-counterexample-49198390837.json and LLD23§32.5; no safety pass claimed.
+
+Root initially named a new contract-test variable zero, colliding with the existing AdmissionDecision zero in main. Independent review caught it; renamed zero_deadline before qualification. Fast CI explicitly builds/tests rateguard.contracts, so this cannot be hidden by a partial test selection. New schema and fixtures still require complete source qualification.

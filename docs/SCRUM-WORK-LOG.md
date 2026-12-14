@@ -1095,3 +1095,31 @@ Historical entries below are reconstructed from retained handoffs and GitHub evi
 - **Root:** Continued from exact GitHub diagnostics; no story completion inferred. Published recorded-uncertainty versus missing-event correction to d77103e and retained raw synthetic-history artifacts plus finite producer summaries. Native run49195436284 is pending.
 - **VM:** Published finite allowlisted reboot phase/reason export on feb607a. Unknown/private exception text remains excluded.77 related portable VM tests PASS in1.435s. Actual reboot/fencing/rotation qualification remains failed/pending a new observed result.
 - **Delivery:** Consolidating authority finalization, truthful replica recording, compatible owned guest storage, probe SAN compiler correction and LLD22 as separate review commits. This does not merge PR13 or waive any numerical, completeness, sanitizer or clean-build gate. Independent-agent usage limits prevent further delegated work at present; root continues review and testing without creating replacement agents to bypass them.
+
+
+## LOG-126 — native verification continuation
+
+- **Root / Native:** Run49195919642 at a7babf1 passed all8 selected normal groups, including strict-services RPC regression. Strict smoke producer summaries are complete. Stress still failed with AfterAckDeadline; exported authority1976/1976 and replica39106/39106 published/reserved slots were sealed and complete before shutdown. These partial records do not establish complete run history or the million-decision gate. No campaign decisions accepted and no performance result claimed.
+- **Review:**22 published files on0a79ac5 match exact reviewed local Gitblob hashes. Source inspection shows finalization deadline is checked after the post-ACK caller eligibility callback; the report does not measure the callback separately and cannot assign it as the proven timing cause. Preserve current caps/safety requirements until a reviewed correction is qualified.
+- **CI:** Full-source run49195950801 and controlled VM49195732714 remain in progress at this update. FinalPR13 remains unmerged. This log update is held for the next code/evidence publication to avoid cancelling a running full qualification for documentation alone.
+
+
+### LOG-126 budget-boundary correction and VM observation
+
+- **Senior / Independent Tester:** Existing agents resumed when ordinary allowance became available. Selected LLD23§32.3: verify exact persistence receipt and trusted completion clock before caller-response authentication, then separately verify response clock nonrollback/provenance, caller eligibility and epoch while retaining reservation/lease. No IPC/writer deadline reset or relaxation. Developer8variants and independent3real-journal functions preserve genuine precompletion expiry/auth/clock/gate failures as draining. No new performance result claimed.
+- **VM Native Result:** Run49195732714/feb607a reached recovery after transfer, initial active epoch, owned reset and postboot verification, then exited before fixture_recovered_observation. Overall FAIL; cleanup completed. This does not qualify recovery/fencing/rotation. Junior VM investigation assigned; no raw private SSH logs exported.
+
+
+## LOG-127 — retained deadline counterexample and reboot evidence retention
+
+- **Root / Native:** Conservative clock helper run49199087907 passed normal/SAN. Full0a79 qualification49195950801 passed build/component steps but failed strict numeric and VM gates; no release acceptance. Retained-artifact-only49198390837 verified first late charged attempt103: commit229484701801 versus original deadline229482680915 (+2020886ns); no forwarding/completion. The checker deadline matches frozen runtime schedule and remains unchanged.
+- **Senior / Independent Tester:** Selected typed immutable original CLOCK_MONOTONIC field6, mandatory presence/nonzero, unchanged propagation and shorten-only transport/D6 minimum. No caller quota/refill timestamp, fallback or checker epsilon. All participants must use new exact-source/image in a fenced epoch. Fixtures and native verification remain pending; clock read-order tests alone are not an end-to-end guarantee.
+- **Root VM Fix:** Diagnostic49197720125 localized FileNotFoundError to reopening old supervisor. Source default registration lives in /tmp, cleared by reboot. Controlled VM now explicitly selects a fresh registry inside persistent private per-epoch output. Exact CID, source/hash, mount, socket, no-restart and terminal-removal checks stay unchanged. Ordinary callers retain existing default; reboot qualification requires persistent registry selection.24VM-reboot portable tests PASS; actual rerun pending. No quota/safety/performance completion claimed; PR13 unmerged.
+
+
+### LOG-127 continuation verification
+
+- **Root:** Restored202 missing tracked source/fixture/tool files from exact0a79 GitHub blobs without overwriting existing edits after scratch recovery. No local native SDK installed. Completed mandatory deadline-field contract/golden checks and generic validation; legacy hex remains an explicit negative, new tag6/varint1000 fixture is deliberate. Current portable runtime264PASS in15.934s; VM82PASS. Workflow YAML and shell checks pass; new C++/wire tests still require native compilation.
+- **Publication plan:** One diagnostic source update includes field6/plumbing, conservative bridge normal+SAN target, all independent RPC/adapter/golden fixtures, reviewed budget-boundary behavior and evidence/contract amendments. Preserve unchanged original-deadline checker, workload, all numerical gates and final PR13 hold. No mixed legacy/current runtime is qualified; exact-source/image fresh epoch required.
+
+- **Independent Review:** Typed deadline field/plumbing and missing/zero/expiry/MAX/extended-transport/byte-exact propagation tests inspected without weakening the checker. One root-authored duplicate variable in contract_test was corrected (a75b2e3); fast contract target is explicit. No forgotten IAuthorityClient mocks/calls found. Normal/SAN bridge compilation passed in its focused native lane; complete typed RPC qualification remains pending. Candidate264 runtimePythonPASS, evaluation40collected/39PASS/1native-reader skip.

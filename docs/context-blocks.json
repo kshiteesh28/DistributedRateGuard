@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "generated_date": "2026-12-13",
+  "generated_date": "2026-12-14",
   "recheck_mutable_state": true,
   "objective": "Implement DistributedRateGuard releases A/B/C from the reviewed contracts, with independent acceptance evidence for every story.",
   "repository": {
@@ -24,14 +24,14 @@
     "PRD": 8,
     "SRD": 5,
     "HLD": 5,
-    "LLD": 22
+    "LLD": 23
   },
   "state": {
-    "documents": "reviewed_specifications_revision_8_5_5_22",
+    "documents": "reviewed_specifications_revision_8_5_5_23",
     "implementation": "docker_epoch_binding_component_verified_full_lifecycle_pending",
     "benchmarks": "not_run",
     "model_checking": "not_run",
-    "note": "Candidate strict high-load lifecycle reached CLOSED/nativeexit0, but independent history remains UNKNOWN until recording fixes qualify. Reboot observation failed; finite phase diagnostics added. Production credits and release benchmarks remain open; PR13 stays unmerged."
+    "note": "Original-deadline safety failure proven by retained artifact (+2020886ns charged late, no forwarding). Mandatory typed original-deadline contract and conservative bridges await native qualification; old wire-component evidence does not qualify the new semantic contract. Recovery registration now persists outside /tmp; actual recovery/rotation still pending. PR13 remains unmerged."
   },
   "constraints": [
     "Single Docker Linux VM/shared verified CLOCK_MONOTONIC provenance.",
@@ -1190,7 +1190,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 22,
+          "revision": 23,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/complete-release-a/docs/LLD.md"
         }
       ],
@@ -1297,7 +1297,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 22,
+          "revision": 23,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/complete-release-a/docs/LLD.md"
         }
       ],
@@ -1392,7 +1392,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 22,
+          "revision": 23,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/complete-release-a/docs/LLD.md"
         }
       ],
@@ -1590,7 +1590,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 22,
+          "revision": 23,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/complete-release-a/docs/LLD.md"
         }
       ],
@@ -1845,7 +1845,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 22,
+          "revision": 23,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/complete-release-a/docs/LLD.md"
         }
       ],
@@ -2107,7 +2107,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 22,
+          "revision": 23,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/complete-release-a/docs/LLD.md"
         }
       ],
@@ -2321,7 +2321,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 22,
+          "revision": 23,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/complete-release-a/docs/LLD.md"
         }
       ],
@@ -2466,7 +2466,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 22,
+          "revision": 23,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/complete-release-a/docs/LLD.md"
         }
       ],
@@ -2647,7 +2647,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 22,
+          "revision": 23,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/complete-release-a/docs/LLD.md"
         }
       ],
@@ -2787,7 +2787,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 22,
+          "revision": 23,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/complete-release-a/docs/LLD.md"
         }
       ],
@@ -2918,7 +2918,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 22,
+          "revision": 23,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/complete-release-a/docs/LLD.md"
         }
       ],
@@ -3025,7 +3025,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 22,
+          "revision": 23,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/complete-release-a/docs/LLD.md"
         }
       ],
@@ -3137,7 +3137,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 22,
+          "revision": 23,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/complete-release-a/docs/LLD.md"
         }
       ],
@@ -3235,7 +3235,7 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 22,
+          "revision": 23,
           "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/complete-release-a/docs/LLD.md"
         }
       ],
@@ -3303,5 +3303,5 @@
     "historical_actual_effort": "unknown_not_recorded",
     "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/SCRUM-WORK-LOG.md"
   },
-  "generated_at_utc": "2026-12-13"
+  "generated_at_utc": "2026-12-14"
 }
