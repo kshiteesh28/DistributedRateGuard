@@ -352,6 +352,14 @@ def public_reboot(report):
     allowed = ('verdict', 'scope', 'source_revision', 'image_id', 'recovery_close_sha256',
                'durable_old_epoch_closed', 'admission_history_verdict', 'continuous_quota_bound')
     result = {key: report[key] for key in allowed if key in report and type(report[key]) is str and len(report[key]) <= 256}
+    if report.get('phase') in ('preflight','initial_epoch','reset','reconnect','verify_reboot','recovery','assessment','complete'):
+        result['phase']=report['phase']
+    reasons={'guest_preflight_failed','guest_recovery_observation_failed',
+             'guest_command_exited_before_fixture_active','guest_command_exited_before_fixture_preflight',
+             'guest_command_exited_before_fixture_postboot','guest_command_exited_before_fixture_recovered_observation',
+             'guest_command_timeout_fixture_active','isolated_guest_did_not_return_with_verified_new_native_boot'}
+    if report.get('reason') in reasons:
+        result['reason']=report['reason']
     result['blockers'] = [value for value in report.get('blockers', []) if type(value) is str and
                           re.fullmatch('[A-Za-z0-9_:.-]{1,200}', value)][:64]
     return result

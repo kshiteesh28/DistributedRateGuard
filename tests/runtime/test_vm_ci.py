@@ -359,6 +359,16 @@ class CiTests(unittest.TestCase):
         with self.assertRaisesRegex(ci.Blocked, 'external_tool_pins_required'):
             ci.fixture_config(dict(endpoint=endpoint()), value, observed())
 
+    def test_public_reboot_keeps_only_finite_phase_and_failure_reason(self):
+        result=ci.public_reboot(dict(verdict='FAIL',phase='initial_epoch',
+            reason='guest_command_exited_before_fixture_active',stderr='PRIVATE',blockers=[]))
+        self.assertEqual(result['phase'],'initial_epoch')
+        self.assertEqual(result['reason'],'guest_command_exited_before_fixture_active')
+        self.assertNotIn('PRIVATE',json.dumps(result))
+        result=ci.public_reboot(dict(phase='/private/secret',reason='PRIVATE_KEY'))
+        self.assertNotIn('phase',result)
+        self.assertNotIn('reason',result)
+
     def test_public_reboot_report_drops_diagnostics_and_fixture(self):
         value = ci.public_reboot(dict(verdict='UNKNOWN', scope='controlled_vm_reboot_lifecycle',
                                       stderr='PRIVATE_KEY', fixture={'secret': 'PRIVATE_KEY'},

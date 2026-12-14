@@ -829,6 +829,7 @@ def collect(config, output):
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     qmp, session, report = None, None, dict(schema_version=1, verdict='UNKNOWN', scope='controlled_vm_reboot_observation', blockers=GAPS)
     try:
+        report['phase']='preflight'
         validate_config(config)
         report.update(source_revision=config['source_revision'], image_id=config['image_id'], fixture_uuid=config['fixture_uuid'],
                       runtime_root=config['guest_runtime_root'])
@@ -846,16 +847,19 @@ def collect(config, output):
         need(result['return_code'] == 0 and not result['output_truncated'], 'guest_preflight_failed')
         persist(output / 'guest-preflight.json', pre)
         consume_endpoint(config)
+        report['phase']='initial_epoch'
         session = Session(ssh_command(config, 'initial'))
         before = session.message('fixture_active', timeout=180)['snapshot']
         need(before['facts']['machine_id'] != local_machine, 'guest_endpoint_is_this_host')
         validate_pre_events(before)
         persist(output / 'before-reset.json', before)
+        report['phase']='reset'
         reset = qmp.reset()
         persist(output / 'owned-qmp-reset.json', reset)
         report['owned_reset'] = reset
         persist(output / 'interrupted-ssh.json', session.finish(timeout=30))
         session = None
+        report['phase']='reconnect'
         deadline, after, last_probe_stderr = time.monotonic() + 180, None, ''
         while time.monotonic() < deadline:
             probe = Session(ssh_command(config, 'postboot'))
@@ -871,9 +875,11 @@ def collect(config, output):
         if after is None:
             report['last_reconnect_diagnostic'] = last_probe_stderr
             raise FixtureUnavailable('isolated_guest_did_not_return_with_verified_new_native_boot')
+        report['phase']='verify_reboot'
         verify_reboot(before, after, config)
         persist(output / 'after-reset.json', after)
         report.update(old_boot_uuid=before['facts']['boot_uuid'], new_boot_uuid=after['facts']['boot_uuid'])
+        report['phase']='recovery'
         recovery = Session(ssh_command(config, 'recover'))
         try:
             observation = recovery.message('fixture_recovered_observation', timeout=240)['observation']
@@ -884,7 +890,9 @@ def collect(config, output):
         observation['host_retained_postboot_prefix'] = after['events_before_recovery']
         observation['host_retained_old_container_observations'] = after['old_container_observations']
         persist(output / 'recovery-observation.json', observation)
+        report['phase']='assessment'
         report.update(assess(before, observation, config, reset))
+        report['phase']='complete'
         report.update(source_revision=config['source_revision'], image_id=config['image_id'], fixture_uuid=config['fixture_uuid'],
                       old_epoch_id=before['epoch_id'], new_epoch_id=observation.get('successor_epoch_id'))
     except Exception as error:
