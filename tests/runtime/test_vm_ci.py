@@ -369,6 +369,20 @@ class CiTests(unittest.TestCase):
         self.assertNotIn('phase',result)
         self.assertNotIn('reason',result)
 
+    def test_public_reboot_revalidates_finite_guest_failure_without_private_output(self):
+        proof = dict(action='recover',phase='old_supervisor',error_kind='RunnerError',
+                     reason='supervisor_registration_missing',native=dict(return_code=1,native_exit_known=True))
+        report = ci.public_reboot(dict(verdict='FAIL',reason='guest_action_failed',guest_failure=proof,stderr='PRIVATE_KEY'))
+        self.assertEqual(report['guest_failure'],proof)
+        self.assertEqual(report['reason'],'guest_action_failed')
+        self.assertNotIn('PRIVATE',json.dumps(report))
+        for invalid in ({**proof,'stderr':'PRIVATE_KEY'}, {**proof,'reason':'PRIVATE_KEY'},
+                        {**proof,'native':dict(return_code=True)}, {**proof,'phase':{}},None):
+            with self.subTest(invalid=invalid):
+                value=ci.public_reboot(dict(verdict='FAIL',guest_failure=invalid))
+                self.assertNotIn('guest_failure',value)
+                self.assertNotIn('PRIVATE',json.dumps(value))
+
     def test_public_reboot_report_drops_diagnostics_and_fixture(self):
         value = ci.public_reboot(dict(verdict='UNKNOWN', scope='controlled_vm_reboot_lifecycle',
                                       stderr='PRIVATE_KEY', fixture={'secret': 'PRIVATE_KEY'},
