@@ -389,8 +389,11 @@ grpc::Status AdmissionService::CheckAdmission(
   rateguard::v1::DecisionOutcome wire_outcome = rateguard::v1::DECISION_OUTCOME_UNAVAILABLE;
 
   if (const auto* service_error = std::get_if<ServiceError>(&result)) {
-    if (service_error->commitment == contract::Commitment::Possible)
-      impl_->event_history_incomplete.store(true, std::memory_order_release);
+    // Caller uncertainty is an observed terminal outcome, not a missing event.
+    // Publish it below; the independent checker must reconcile it with the
+    // complete authority history/journal. Missing evidence at any owner still
+    // invalidates the run, and actual response-publication failure seals this
+    // producer incomplete. An uncertain result never authorizes forwarding.
     final_status = StatusOrApplicationError(*service_error, *response);
     const auto outcome = rpc::ApplicationDecisionOutcome(*service_error);
     if (outcome) {
