@@ -536,8 +536,9 @@ void TestCommitDeadlineAfterWitnessValidateAborts(const std::string& policy_path
   CHECK(fixture.witness_port->validate_calls() == 0 &&
         fixture.witness_port->commit_calls() == 0);
   fixture.witness_port->SetAfterValidate([&fixture] {
-    fixture.mono_clock.now.store(std::numeric_limits<std::uint64_t>::max(),
-                                 std::memory_order_release);
+    // Expire the caller while leaving room for the checked cleanup budget.
+    // uint64 exhaustion is a separate overflow/fail-closed engine test.
+    fixture.mono_clock.now.fetch_add(10'000'000'000ULL,std::memory_order_acq_rel);
   });
   const auto result = client->StrictCheck(
       StrictRequest(fixture, "zeta", "list", 0xC2),
