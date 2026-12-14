@@ -3,6 +3,7 @@
 #include "adapter/trusted_request_context.h"
 #include "backend/protected_backend.h"
 #include "rateguard/v1/error_contract.h"
+#include "platform/deadline_bridge.h"
 
 #include <algorithm>
 #include <limits>
@@ -311,23 +312,19 @@ AdapterResult SampleAdapter::HandleAcquired(const events::AttemptId& id,
     SetBytes(request.mutable_attempt_id(), id);
     SetBytes(request.mutable_epoch_id(), impl_->registry->epoch_id());
     SetBytes(request.mutable_policy_digest(), impl_->registry->policy_digest());
-    now = impl_->Now();
-    if (!now) return terminal(AdapterOutcome::Unavailable);
+    request.set_caller_deadline_mono_ns(deadline.at.value);
     if (cancelled.load(std::memory_order_acquire)) return terminal(AdapterOutcome::Cancelled);
-    if (now->value >= deadline.at.value) return terminal(AdapterOutcome::DeadlineExceeded);
     // The public adapter retains the caller's budget across both hops. The
     // separate replica-to-authority client owns the 20 ms internal wait cap.
-    // Bound the unsigned nanosecond budget before any signed conversion, then
-    // cap the addition by the remaining system duration to avoid overflow.
-    const auto system_now = std::chrono::system_clock::now();
-    if (system_deadline <= system_now) return terminal(AdapterOutcome::DeadlineExceeded);
-    const auto remaining = std::min<std::uint64_t>(deadline.at.value - now->value,
-        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()));
-    const auto monotonic_budget = std::chrono::duration_cast<std::chrono::system_clock::duration>(
-        std::chrono::nanoseconds(static_cast<std::int64_t>(remaining)));
-    const auto transport_budget = std::min(monotonic_budget, system_deadline - system_now);
-    const auto rpc_deadline = system_now + transport_budget;
-    auto call = impl_->client.CheckAdmission(request, rpc_deadline);
+    // A wall sample before the monotonic sample makes conversion delay consume
+    // the original budget rather than extending its transport deadline.
+    auto mapped_deadline=platform::deadline_bridge::ToWall(deadline.at,system_deadline,
+        std::numeric_limits<std::uint64_t>::max(),
+        []{return std::chrono::system_clock::now();},[&]{return impl_->Now();});
+    const auto* rpc_deadline=std::get_if<platform::deadline_bridge::WallTime>(&mapped_deadline);
+    if(!rpc_deadline)return terminal(std::get<platform::deadline_bridge::Failure>(mapped_deadline)==
+        platform::deadline_bridge::Failure::Expired?AdapterOutcome::DeadlineExceeded:AdapterOutcome::Unavailable);
+    auto call = impl_->client.CheckAdmission(request, *rpc_deadline);
     if (std::holds_alternative<security::NotSent>(call)) return terminal(AdapterOutcome::Unavailable);
     const auto& invocation = std::get<security::Invoked<rateguard::v1::AdmissionDecision>>(call);
     if (!invocation.has_transport_status() || !invocation.transport_status()->ok())

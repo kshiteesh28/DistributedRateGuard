@@ -156,6 +156,9 @@ int Positive(const Inputs& x, unsigned char ordinal) {
   attempt.back() = ordinal;
   request.set_attempt_id(std::string(reinterpret_cast<const char*>(attempt.data()), attempt.size()));
   request.set_epoch_id(x.epoch); request.set_policy_digest(x.policy);
+  const auto original_deadline=Now();
+  Need(original_deadline<=UINT64_MAX-2'000'000'000ULL);
+  request.set_caller_deadline_mono_ns(original_deadline+2'000'000'000ULL);
   rateguard::v1::AdmissionDecision response;
   grpc::ClientContext context; context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(2));
   const auto status = stub->CheckAdmission(&context, request, &response);

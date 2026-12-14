@@ -324,6 +324,8 @@ rg::CheckAdmissionRequest StrictRequest(const RpcFixture& fixture,
   request.set_attempt_id(attempt);
   request.set_epoch_id(reinterpret_cast<const char*>(fixture.policy->epoch_id().data()), 16);
   request.set_policy_digest(reinterpret_cast<const char*>(fixture.digest.data()), 32);
+  // Test-owned original common-clock bound, not a quota-accounting timestamp.
+  request.set_caller_deadline_mono_ns(fixture.mono_clock.now.load()+50'000'000ULL);
   return request;
 }
 
@@ -408,6 +410,7 @@ void TestActualReplicaMtlSCallsAuthorityEngine(const std::string& policy_path) {
     CHECK(image->version == 4 && image->balance_subunits == 0);
 
   fixture.mono_clock.now.store(1'000'000'100ULL, std::memory_order_release);
+  request.set_caller_deadline_mono_ns(1'050'000'100ULL); // Fresh caller attempt after refill.
   request.set_attempt_id(std::string(16, static_cast<char>(0xB4)));
   const auto refilled = client->StrictCheck(
       request, std::chrono::system_clock::now() + std::chrono::seconds(5));
@@ -555,6 +558,166 @@ void TestCommitDeadlineAfterWitnessValidateAborts(const std::string& policy_path
     CHECK(value->version == 0 && value->balance_subunits == 6'000'000'000ULL);
 }
 
+std::variant<sec::PinnedPeerRpcClient,sec::PinnedClientFactoryFailure>
+CreateTypedDeadlineCaller(RpcFixture& fixture,int port,WallClock& clock,bool through_replica) {
+  const auto& local=through_replica?*fixture.adapter:*fixture.replica;
+  const auto& remote=through_replica?*fixture.replica:*fixture.authority;
+  sec::PinnedPeerClientConfig config{
+      through_replica?sec::ClientCallPurpose::AdapterToReplicaAdmission:sec::ClientCallPurpose::ReplicaToAuthority,
+      "127.0.0.1:"+std::to_string(port),local.registered.uri,remote.registered.uri,
+      fixture.pki.root_certificate_pem(),local.certificate_pem,local.private_key_pem};
+  return sec::PinnedPeerRpcClient::Create(std::move(config),fixture.registry,clock);
+}
+
+void TestTypedOriginalDeadlineIsRequiredAndNeverMintsTime(const std::string& path) {
+  for(const bool through_replica:{false,true}) {
+    RpcFixture fixture(path);
+    if(!fixture.engine||!fixture.witness_state)return;
+    AuthorityNode authority(fixture);
+    if(!authority.server)return;
+    std::unique_ptr<AdmissionNode> admission;
+    if(through_replica)admission=std::make_unique<AdmissionNode>(fixture,authority);
+    if(through_replica&&!admission->server)return;
+    WallClock wall(fixture.wall_now);
+    auto storage=CreateTypedDeadlineCaller(fixture,through_replica?admission->port:authority.port,wall,through_replica);
+    auto* client=std::get_if<sec::PinnedPeerRpcClient>(&storage);
+    CHECK(client!=nullptr);
+    if(!client)continue;
+    CHECK(std::holds_alternative<sec::ClientCallGuardPassed>(client->PrepareConnection(
+        std::chrono::system_clock::now()+std::chrono::seconds(5))));
+    for(unsigned variant=0;variant<3;++variant) {
+      auto request=StrictRequest(fixture,"zeta","list",static_cast<unsigned char>(0x81+variant));
+      if(variant==0)request.clear_caller_deadline_mono_ns(); // Explicit legacy negative.
+      else request.set_caller_deadline_mono_ns(variant==1?0:100); // Equality is expired.
+      const auto transport_deadline=std::chrono::system_clock::now()+std::chrono::seconds(5);
+      const auto call=through_replica?client->CheckAdmission(request,transport_deadline):client->StrictCheck(request,transport_deadline);
+      const auto* invoked=std::get_if<sec::Invoked<rg::AdmissionDecision>>(&call);
+      CHECK(invoked&&invoked->has_transport_status());
+      if(invoked&&invoked->has_transport_status()) {
+        const auto code=invoked->transport_status()->error_code();
+        CHECK(code==(variant==2?grpc::StatusCode::DEADLINE_EXCEEDED:grpc::StatusCode::INVALID_ARGUMENT));
+      }
+      CHECK(fixture.witness_port->validate_calls()==0&&fixture.witness_port->commit_calls()==0);
+      const auto state=fixture.witness_state->ExpectedImage("zeta");
+      CHECK(std::holds_alternative<w::BucketImage>(state));
+      if(const auto* image=std::get_if<w::BucketImage>(&state))
+        CHECK(image->version==0&&image->balance_subunits==6'000'000'000ULL);
+    }
+    // MAX is a legal restrictive metadata value, not a refill timestamp or
+    // permission to evade transport or the unchanged20ms authority wait cap.
+    auto request=StrictRequest(fixture,"zeta","list",0x84);
+    request.set_caller_deadline_mono_ns(std::numeric_limits<std::uint64_t>::max());
+    const auto transport_deadline=std::chrono::system_clock::now()+std::chrono::seconds(5);
+    const auto call=through_replica?client->CheckAdmission(request,transport_deadline):client->StrictCheck(request,transport_deadline);
+    const auto* invoked=std::get_if<sec::Invoked<rg::AdmissionDecision>>(&call);
+    CHECK(invoked&&invoked->has_transport_status()&&invoked->transport_status()->ok());
+    if(invoked&&invoked->has_transport_status()&&invoked->transport_status()->ok())
+      CHECK(invoked->raw_response().outcome()==rg::DECISION_OUTCOME_ALLOW);
+    CHECK(fixture.witness_port->validate_calls()==1&&fixture.witness_port->commit_calls()==1);
+    CHECK(fixture.witness_port->last_validate_deadline()>100&&
+          fixture.witness_port->last_validate_deadline()<=20'000'100ULL);
+    const auto state=fixture.witness_state->ExpectedImage("zeta");
+    CHECK(std::holds_alternative<w::BucketImage>(state));
+    if(const auto* image=std::get_if<w::BucketImage>(&state))
+      CHECK(image->version==1&&image->balance_subunits==4'000'000'000ULL&&image->last_refill_ns==100);
+  }
+}
+
+void TestOriginalMonotonicBoundWinsOverDeliberatelyLongTransport(const std::string& path) {
+  RpcFixture fixture(path);
+  if(!fixture.engine||!fixture.witness_state)return;
+  AuthorityNode server(fixture);
+  if(!server.server)return;
+  WallClock wall(fixture.wall_now);
+  auto storage=CreateReplicaClient(fixture,server.port,wall);
+  auto* client=std::get_if<sec::PinnedPeerRpcClient>(&storage);
+  CHECK(client!=nullptr);
+  if(!client)return;
+  CHECK(std::holds_alternative<sec::ClientCallGuardPassed>(client->PrepareConnection(
+      std::chrono::system_clock::now()+std::chrono::seconds(5))));
+  constexpr std::uint64_t original=10'000'100;
+  auto request=StrictRequest(fixture,"zeta","list",0x85);
+  request.set_caller_deadline_mono_ns(original);
+  fixture.witness_port->SetAfterValidate([&]{fixture.mono_clock.now.store(original);});
+  // The5s transport context stays live. Only the immutable original bound can
+  // reject this exact-equality transition; no timing epsilon or posthoc repair.
+  const auto call=client->StrictCheck(request,std::chrono::system_clock::now()+std::chrono::seconds(5));
+  const auto* invoked=std::get_if<sec::Invoked<rg::AdmissionDecision>>(&call);
+  CHECK(invoked&&invoked->has_transport_status()&&
+        invoked->transport_status()->error_code()==grpc::StatusCode::DEADLINE_EXCEEDED);
+  CHECK(fixture.witness_port->last_validate_deadline()==original);
+  CHECK(fixture.witness_port->validate_calls()==1&&fixture.witness_port->abort_calls()==1&&
+        fixture.witness_port->commit_calls()==0);
+  CHECK(!fixture.engine->draining());
+  const auto before=fixture.witness_state->ExpectedImage("zeta");
+  CHECK(std::holds_alternative<w::BucketImage>(before));
+  if(const auto* image=std::get_if<w::BucketImage>(&before))
+    CHECK(image->version==0&&image->balance_subunits==6'000'000'000ULL);
+  fixture.witness_port->SetAfterValidate({});
+  const auto next=client->StrictCheck(StrictRequest(fixture,"zeta","list",0x86),
+      std::chrono::system_clock::now()+std::chrono::seconds(5));
+  const auto* next_call=std::get_if<sec::Invoked<rg::AdmissionDecision>>(&next);
+  CHECK(next_call&&next_call->has_transport_status()&&next_call->transport_status()->ok()&&
+        next_call->raw_response().outcome()==rg::DECISION_OUTCOME_ALLOW);
+  const auto after=fixture.witness_state->ExpectedImage("zeta");
+  CHECK(std::holds_alternative<w::BucketImage>(after));
+  if(const auto* image=std::get_if<w::BucketImage>(&after))CHECK(image->version==1);
+}
+
+class OriginalBoundRecordingAuthority final : public rg::AuthorityService::Service {
+ public:
+  grpc::Status StrictCheck(grpc::ServerContext*,const rg::CheckAdmissionRequest* request,
+      rg::AdmissionDecision* response) override {
+    ++calls;
+    present.store(request->has_caller_deadline_mono_ns());
+    original.store(request->caller_deadline_mono_ns());
+    response->set_outcome(rg::DECISION_OUTCOME_UNAVAILABLE);
+    response->set_mode(rg::ADMISSION_MODE_STRICT);
+    response->set_attempt_id(request->attempt_id());
+    response->set_epoch_id(request->epoch_id());
+    response->set_policy_digest(request->policy_digest());
+    return grpc::Status::OK;
+  }
+  std::atomic<unsigned> calls{0};
+  std::atomic_bool present{false};
+  std::atomic<std::uint64_t> original{0};
+};
+
+void TestReplicaForwardsOriginalBoundUnchanged(const std::string& path) {
+  RpcFixture fixture(path);
+  if(!fixture.engine)return;
+  OriginalBoundRecordingAuthority authority;
+  int port=0;
+  grpc::ServerBuilder builder;
+  rateguard::rpc::ConfigureStrictRpcServerLimits(builder);
+  builder.AddListeningPort("127.0.0.1:0",ServerCredentials(fixture.pki.root_certificate_pem(),
+      *fixture.authority,fixture.registry->peer_pins()),&port);
+  builder.RegisterService(&authority);
+  auto server=builder.BuildAndStart();
+  CHECK(server&&port>0);
+  if(!server)return;
+  AdmissionNode admission(fixture,port);
+  if(!admission.server)return;
+  WallClock wall(fixture.wall_now);
+  auto storage=CreateTypedDeadlineCaller(fixture,admission.port,wall,true);
+  auto* client=std::get_if<sec::PinnedPeerRpcClient>(&storage);
+  CHECK(client!=nullptr);
+  if(client) {
+    CHECK(std::holds_alternative<sec::ClientCallGuardPassed>(client->PrepareConnection(
+        std::chrono::system_clock::now()+std::chrono::seconds(5))));
+    constexpr std::uint64_t original=1'234'567'890;
+    auto request=StrictRequest(fixture,"zeta","list",0x87);
+    request.set_caller_deadline_mono_ns(original);
+    const auto call=client->CheckAdmission(request,std::chrono::system_clock::now()+std::chrono::seconds(5));
+    const auto* invoked=std::get_if<sec::Invoked<rg::AdmissionDecision>>(&call);
+    CHECK(invoked&&invoked->has_transport_status()&&invoked->transport_status()->ok()&&
+          invoked->raw_response().outcome()==rg::DECISION_OUTCOME_UNAVAILABLE);
+    CHECK(authority.calls==1&&authority.present.load()&&authority.original.load()==original);
+    CHECK(fixture.witness_port->validate_calls()==0&&fixture.witness_port->commit_calls()==0);
+  }
+  admission.Stop();server->Shutdown();server->Wait();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -567,6 +730,9 @@ int main(int argc, char** argv) {
   TestMissingReplicaResponseEventStillSealsIncomplete(argv[1]);
   TestPeerExpiryAfterWitnessValidateAbortsBeforeDebit(argv[1]);
   TestCommitDeadlineAfterWitnessValidateAborts(argv[1]);
+  TestTypedOriginalDeadlineIsRequiredAndNeverMintsTime(argv[1]);
+  TestOriginalMonotonicBoundWinsOverDeliberatelyLongTransport(argv[1]);
+  TestReplicaForwardsOriginalBoundUnchanged(argv[1]);
   if (failures != 0) return 1;
   return 0;
 }
