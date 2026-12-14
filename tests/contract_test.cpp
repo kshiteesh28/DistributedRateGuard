@@ -1,3 +1,4 @@
+#include <limits>
 #include "proto/rateguard/v1/admission.pb.h"
 #include "proto/rateguard/v1/authority.pb.h"
 #include "rateguard/v1/error_contract.h"
@@ -98,7 +99,9 @@ int main(int argc, char** argv) {
   Field(check, "tenant_id", 1); Field(check, "operation_id", 2);
   Field(check, "attempt_id", 3); Field(check, "epoch_id", 4);
   Field(check, "policy_digest", 5);
-  Check(check->field_count() == 5, "CheckAdmissionRequest has no client cost/mode/time fields");
+  Field(check,"caller_deadline_mono_ns",6);
+  Check(check->field_count()==6,"shared request includes only shorten-only deadline addition");
+  Check(check->FindFieldByName("caller_deadline_mono_ns")->has_presence(),"deadline presence is explicit");
 
   const auto* decision = AdmissionDecision::descriptor();
   Field(decision, "outcome", 1); Field(decision, "epoch_id", 2);
@@ -160,7 +163,16 @@ int main(int argc, char** argv) {
         "identifier grammar and 1..128 byte bound");
 
   CheckAdmissionRequest req;
-  RoundTrip(root, "check_admission_request.hex", req, "CheckAdmissionRequest");
+  RoundTrip(root,"check_admission_request_deadline.hex",req,"typed deadline request");
+  Check(req.has_caller_deadline_mono_ns()&&req.caller_deadline_mono_ns()==1000,"deadline golden tag6 varint1000");
+  CheckAdmissionRequest legacy;
+  RoundTrip(root,"check_admission_request.hex",legacy,"legacy request parse compatibility");
+  Check(!legacy.has_caller_deadline_mono_ns(),"legacy fixture preserved without field6");
+  Check(validation::ValidateCheckAdmissionRequest(legacy,"acct-1","publish",Seq(0x10,16),Seq(0x20,32)).has_value(),"legacy semantic rejection");
+  auto zero_deadline=req;zero_deadline.set_caller_deadline_mono_ns(0);
+  Check(validation::ValidateCheckAdmissionRequest(zero_deadline,"acct-1","publish",Seq(0x10,16),Seq(0x20,32)).has_value(),"present zero rejected");
+  auto maximum=req;maximum.set_caller_deadline_mono_ns(std::numeric_limits<std::uint64_t>::max());
+  Check(!validation::ValidateCheckAdmissionRequest(maximum,"acct-1","publish",Seq(0x10,16),Seq(0x20,32)).has_value(),"MAX is syntax only; service caps separately");
   Check(req.tenant_id() == "acct-1" && req.operation_id() == "publish" &&
         req.attempt_id() == Seq(0x00, 16) && req.epoch_id() == Seq(0x10, 16) &&
         req.policy_digest() == Seq(0x20, 32), "check request fixture values");

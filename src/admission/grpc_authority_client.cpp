@@ -3,6 +3,7 @@
 #include "policy/policy_snapshot.h"
 #include "rateguard/v1/error_contract.h"
 #include "rpc/strict_rpc_common.h"
+#include "platform/deadline_bridge.h"
 
 #include <algorithm>
 #include <limits>
@@ -73,21 +74,16 @@ bool IsValidEnvelope(const rateguard::v1::AdmissionDecision& response,
   }
 }
 
-std::chrono::system_clock::time_point ClampSystemDeadline(
+platform::deadline_bridge::Result<platform::deadline_bridge::WallTime> ClampSystemDeadline(
     std::chrono::system_clock::time_point requested,
-    platform::MonoNanos now, platform::MonoNanos deadline) noexcept {
-  const auto system_now = std::chrono::system_clock::now();
-  if (deadline.value <= now.value) return system_now;
-  const auto remaining = std::min<std::uint64_t>(
-      deadline.value - now.value, rpc::kMaxAuthorityWaitNanos);
-  using Duration = std::chrono::system_clock::duration;
-  const auto max_add = std::chrono::duration_cast<std::chrono::nanoseconds>(
-      std::chrono::system_clock::time_point::max() - system_now).count();
-  const auto bounded = std::min<std::uint64_t>(remaining,
-      max_add <= 0 ? 0ULL : static_cast<std::uint64_t>(max_add));
-  const auto capped = system_now + std::chrono::duration_cast<Duration>(
-      std::chrono::nanoseconds(static_cast<std::int64_t>(bounded)));
-  return std::min(requested, capped);
+    platform::IClock& clock,platform::MonoNanos deadline) noexcept {
+  return platform::deadline_bridge::ToWall(deadline,requested,rpc::kMaxAuthorityWaitNanos,
+      []{return std::chrono::system_clock::now();},[&]() -> std::optional<platform::MonoNanos>{
+        if(!clock.Healthy())return std::nullopt;
+        const auto sample=clock.Now();
+        const auto* now=std::get_if<platform::MonoNanos>(&sample);
+        return now&&clock.Healthy()?std::optional{*now}:std::nullopt;
+      });
 }
 
 }  // namespace
@@ -174,11 +170,14 @@ GrpcAuthorityClient::Create(
 AuthorityClientResult GrpcAuthorityClient::Check(
     const security::AuthorizedOperation& operation,
     platform::MonoNanos monotonic_deadline,
+    platform::MonoNanos original_caller_deadline,
     std::chrono::system_clock::time_point transport_deadline,
     const std::atomic_bool& cancelled) noexcept {
   if (!impl_) return Failure(ErrorCode::Unavailable, Commitment::NotCommitted);
   bool dispatched = false;
   try {
+    if(original_caller_deadline.value==0)return Failure(ErrorCode::InvalidArgument,Commitment::NotCommitted);
+    monotonic_deadline.value=std::min(monotonic_deadline.value,original_caller_deadline.value);
     if (cancelled.load(std::memory_order_acquire))
       return Failure(ErrorCode::Cancelled, Commitment::NotCommitted);
     if (operation.registry().get() != impl_->registry.get() ||
@@ -199,13 +198,19 @@ AuthorityClientResult GrpcAuthorityClient::Check(
     rateguard::v1::CheckAdmissionRequest request;
     request.set_tenant_id(operation.tenant_id());
     request.set_operation_id(operation.operation_id());
+    request.set_caller_deadline_mono_ns(original_caller_deadline.value);
     request.set_attempt_id(operation.attempt_id());
     request.set_epoch_id(reinterpret_cast<const char*>(operation.epoch_id().data()),
                          operation.epoch_id().size());
     request.set_policy_digest(reinterpret_cast<const char*>(operation.policy_digest().data()),
                               operation.policy_digest().size());
-    const auto deadline = ClampSystemDeadline(transport_deadline, *initial_now,
-                                               monotonic_deadline);
+    auto mapped_deadline=ClampSystemDeadline(transport_deadline,impl_->monotonic_clock,
+                                             monotonic_deadline);
+    const auto* converted=std::get_if<platform::deadline_bridge::WallTime>(&mapped_deadline);
+    if(!converted)return Failure(std::get<platform::deadline_bridge::Failure>(mapped_deadline)==
+        platform::deadline_bridge::Failure::Expired?ErrorCode::DeadlineExceeded:ErrorCode::Unavailable,
+        Commitment::NotCommitted);
+    const auto deadline=*converted;
     if (deadline <= std::chrono::system_clock::now())
       return Failure(ErrorCode::DeadlineExceeded, Commitment::NotCommitted);
 

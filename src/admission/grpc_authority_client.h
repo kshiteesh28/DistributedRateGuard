@@ -36,6 +36,7 @@ class GrpcAuthorityClient final : public IAuthorityClient {
   [[nodiscard]] AuthorityClientResult Check(
       const security::AuthorizedOperation& operation,
       platform::MonoNanos monotonic_deadline,
+      platform::MonoNanos original_caller_deadline,
       std::chrono::system_clock::time_point transport_deadline,
       const std::atomic_bool& cancelled) noexcept override;
 

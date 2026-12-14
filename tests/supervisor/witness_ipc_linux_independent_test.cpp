@@ -216,6 +216,22 @@ int ConnectSeqpacket(const std::string& path) {
   return fd;
 }
 
+// Simulate local post-response work consuming the remaining fixed IPC budget.
+// Delegate both security observations to the real recorded-process probe.
+class DelaySecondProbe final : public plat::IRecordedProcessProbe {
+ public:
+  explicit DelaySecondProbe(plat::IRecordedProcessProbe& delegate):delegate_(delegate){}
+  plat::LinuxProcessProbeResult Check(const plat::RecordedLinuxProcess& recorded,
+      plat::MonoNanos deadline,const std::atomic_bool& cancel) noexcept override {
+    auto result=delegate_.Check(recorded,deadline,cancel);
+    if(++checks_==2)std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    return result;
+  }
+ private:
+  plat::IRecordedProcessProbe& delegate_;
+  unsigned checks_{};
+};
+
 void ChildAuthority(int go_fd, int ready_fd, int client_go_fd, int result_fd,
                     int handoff_fd, const std::string& socket_path,
                     const plat::ClockIdentity& identity, const sup::RegisteredWitnessPeer& server_peer,
@@ -267,7 +283,9 @@ void ChildAuthority(int go_fd, int ready_fd, int client_go_fd, int result_fd,
       *wrong_start_deadline, cancel);
   const auto* wrong_start_failure = std::get_if<auth::WitnessFailure>(&wrong_start_result);
   if (!wrong_start_failure || wrong_start_failure->code != w::Error::OwnershipFailure ||
-      wrong_start_failure->commitment != rateguard::v1::contract::Commitment::NotCommitted) {
+      wrong_start_failure->commitment != rateguard::v1::contract::Commitment::NotCommitted ||
+      wrong_start_failure->stage != auth::WitnessFailureStage::BeforeSendIdentity ||
+      wrong_start_failure->response_250us != 0 || wrong_start_failure->after_response_250us != 0) {
     const char e='E'; (void)WriteExact(result_fd,&e,1); _exit(39);
   }
 
@@ -293,6 +311,25 @@ void ChildAuthority(int go_fd, int ready_fd, int client_go_fd, int result_fd,
       const char e='E'; (void)WriteExact(result_fd,&e,1); _exit(42);
     }
   }
+  DelaySecondProbe slow_probe(**probe_ptr);
+  auth::LocalWitnessClientConfig slow_config{socket_path,server_peer,binding};
+  auto slow_client_result=auth::LocalWitnessClient::Create(
+      std::move(slow_config),**clock_ptr,slow_probe);
+  auto* slow_client=std::get_if<std::unique_ptr<auth::LocalWitnessClient>>(&slow_client_result);
+  auto slow_deadline=deadline();
+  if(!slow_client||!*slow_client||!slow_deadline){
+    const char e='E';(void)WriteExact(result_fd,&e,1);_exit(70);
+  }
+  auto late=(*slow_client)->Validate(legitimate,before,*slow_deadline,cancel);
+  const auto* late_failure=std::get_if<auth::WitnessFailure>(&late);
+  if(!late_failure||late_failure->code!=w::Error::OwnershipFailure||
+      late_failure->commitment!=rateguard::v1::contract::Commitment::NotCommitted||
+      late_failure->stage!=auth::WitnessFailureStage::AfterResponseDeadline||
+      late_failure->after_response_250us<120){
+    const char e='E';(void)WriteExact(result_fd,&e,1);_exit(71);
+  }
+  // The ordinary client below recovers the exact retained Validate permit and
+  // aborts it; no late response grants admission or releases a reservation.
   auth::LocalWitnessClientConfig config{socket_path, server_peer, binding};
   auto client_result = auth::LocalWitnessClient::Create(std::move(config), **clock_ptr, **probe_ptr);
   auto* client = std::get_if<std::unique_ptr<auth::LocalWitnessClient>>(&client_result);
@@ -595,3 +632,4 @@ int main() {
   return failures ? 1 : 0;
 }
 #endif
+

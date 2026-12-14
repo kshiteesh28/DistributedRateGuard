@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "scope": "package_input_observation_only",
+  "vm_provisioned": false,
+  "native_qualification": false,
+  "workflow_run": 48786432994,
+  "job_id": 149987896323,
+  "evidence_url": "https://github.com/kshiteesh28/DistributedRateGuard/actions/runs/48786432994/job/149987896323",
+  "selected_versions": {
+    "git": "1:2.43.0-1ubuntu7.4",
+    "openssl": "3.0.13-0ubuntu3.16",
+    "libssl3t64": "3.0.13-0ubuntu3.16",
+    "libssl-dev": "3.0.13-0ubuntu3.16"
+  },
+  "origins": {
+    "git": [
+      "git | 1:2.43.0-1ubuntu7.4 | mirror+file:/etc/apt/apt-mirrors.txt noble-updates/main amd64 Packages",
+      "git | 1:2.43.0-1ubuntu7.4 | mirror+file:/etc/apt/apt-mirrors.txt noble-security/main amd64 Packages",
+      "git | 1:2.43.0-1ubuntu7 | mirror+file:/etc/apt/apt-mirrors.txt noble/main amd64 Packages"
+    ],
+    "libssl-dev": [
+      "libssl-dev | 3.0.13-0ubuntu3.16 | mirror+file:/etc/apt/apt-mirrors.txt noble-updates/main amd64 Packages",
+      "libssl-dev | 3.0.13-0ubuntu3.16 | mirror+file:/etc/apt/apt-mirrors.txt noble-security/main amd64 Packages",
+      "libssl-dev | 3.0.13-0ubuntu3 | mirror+file:/etc/apt/apt-mirrors.txt noble/main amd64 Packages"
+    ],
+    "libssl3t64": [
+      "libssl3t64 | 3.0.13-0ubuntu3.16 | mirror+file:/etc/apt/apt-mirrors.txt noble-updates/main amd64 Packages",
+      "libssl3t64 | 3.0.13-0ubuntu3.16 | mirror+file:/etc/apt/apt-mirrors.txt noble-security/main amd64 Packages",
+      "libssl3t64 | 3.0.13-0ubuntu3 | mirror+file:/etc/apt/apt-mirrors.txt noble/main amd64 Packages"
+    ],
+    "openssl": [
+      "openssl | 3.0.13-0ubuntu3.16 | mirror+file:/etc/apt/apt-mirrors.txt noble-updates/main amd64 Packages",
+      "openssl | 3.0.13-0ubuntu3.16 | mirror+file:/etc/apt/apt-mirrors.txt noble-security/main amd64 Packages",
+      "openssl | 3.0.13-0ubuntu3 | mirror+file:/etc/apt/apt-mirrors.txt noble/main amd64 Packages"
+    ]
+  },
+  "dependencies": {
+    "libssl-dev": "libssl3t64 (= 3.0.13-0ubuntu3.16)",
+    "openssl": "libc6 (>= 2.34), libssl3t64 (>= 3.0.9)",
+    "libssl3t64": "libc6 (>= 2.38)"
+  },
+  "limitations": [
+    "Observed runner package metadata is not guest installation evidence.",
+    "Stock guest package availability and exact installed versions remain verified by the provisioning harness."
+  ],
+  "workflow_head_commit": "64773a146ed1d6b1176e09ca8edb0fe4f531b91b"
+}

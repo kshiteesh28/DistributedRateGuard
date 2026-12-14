@@ -3,6 +3,7 @@
 #include "adapter/trusted_request_context.h"
 #include "backend/protected_backend.h"
 #include "rateguard/v1/error_contract.h"
+#include "platform/deadline_bridge.h"
 
 #include <algorithm>
 #include <limits>
@@ -47,6 +48,20 @@ events::Outcome EventOutcome(AdapterOutcome outcome) noexcept {
     case AdapterOutcome::Invalid: return events::Outcome::Invalid;
     case AdapterOutcome::Unauthenticated: return events::Outcome::Unauthenticated;
     default: return events::Outcome::Unavailable;
+  }
+}
+AdmissionTerminalOutcome MeasurementOutcome(AdapterOutcome outcome) noexcept {
+  switch (outcome) {
+    case AdapterOutcome::Forwarded: return AdmissionTerminalOutcome::Allow;
+    case AdapterOutcome::Limited: return AdmissionTerminalOutcome::Limited;
+    case AdapterOutcome::Overloaded: return AdmissionTerminalOutcome::Overloaded;
+    case AdapterOutcome::Invalid: return AdmissionTerminalOutcome::Invalid;
+    case AdapterOutcome::Unauthenticated: return AdmissionTerminalOutcome::Unauthenticated;
+    case AdapterOutcome::Forbidden: return AdmissionTerminalOutcome::Forbidden;
+    case AdapterOutcome::DeadlineExceeded: return AdmissionTerminalOutcome::DeadlineExceeded;
+    case AdapterOutcome::Cancelled: return AdmissionTerminalOutcome::Cancelled;
+    case AdapterOutcome::IncompleteHistory: return AdmissionTerminalOutcome::IncompleteHistory;
+    default: return AdmissionTerminalOutcome::Unavailable;
   }
 }
 
@@ -179,6 +194,7 @@ SampleAdapter::PrepareConnection(std::chrono::system_clock::time_point deadline)
 AdapterResult SampleAdapter::Handle(const TrustedRequestContext& context, MonoDeadline deadline,
     std::chrono::system_clock::time_point system_deadline, const std::atomic<bool>& cancelled,
     backend::IProtectedBackend& backend) noexcept {
+  const auto receipt = impl_->Now();
   events::AttemptId id{};
   {
     std::lock_guard lock(impl_->lifecycle);
@@ -193,25 +209,79 @@ AdapterResult SampleAdapter::Handle(const TrustedRequestContext& context, MonoDe
       id[i + 8] = static_cast<std::uint8_t>(counter >> ((7 - i) * 8));
     }
   }
+  return HandleAcquired(id,context,deadline,system_deadline,cancelled,backend,receipt);
+}
+
+std::variant<PreparedAdapterAttempt,AdapterOutcome> SampleAdapter::BeginAttempt(
+    const TrustedRequestContext& context) noexcept {
+  std::lock_guard lock(impl_->lifecycle);
+  if(impl_->sealed || impl_->exhausted) return AdapterOutcome::Unavailable;
+  if(context.registry().get()!=impl_->registry.get() || context.adapter_uri()!=impl_->adapter_uri ||
+      !impl_->registry->policy().IsAuthorized(impl_->adapter_uri,policy::PrincipalRole::Adapter,
+                                           context.tenant_id(),context.operation_id()))
+    return AdapterOutcome::Forbidden;
+  events::AttemptId id{};
+  const auto counter=impl_->next_attempt;
+  if(counter==std::numeric_limits<std::uint64_t>::max()) impl_->exhausted=true;
+  else ++impl_->next_attempt;
+  for(std::size_t i=0;i<8;++i){
+    id[i]=static_cast<std::uint8_t>(impl_->ordinal>>((7-i)*8));
+    id[i+8]=static_cast<std::uint8_t>(counter>>((7-i)*8));
+  }
+  return PreparedAdapterAttempt(impl_.get(),id,context);
+}
+
+AdapterResult SampleAdapter::HandlePrepared(PreparedAdapterAttempt&& prepared,
+    MonoDeadline deadline,std::chrono::system_clock::time_point system_deadline,
+    const std::atomic<bool>& cancelled,backend::IProtectedBackend& backend) noexcept {
+  const auto receipt = impl_->Now();
+  if(prepared.owner_!=impl_.get()) return Result(AdapterOutcome::Invalid);
+  prepared.owner_=nullptr;
+  {
+    std::lock_guard lock(impl_->lifecycle);
+    if(impl_->sealed) return Result(AdapterOutcome::Unavailable,prepared.id_);
+    if(impl_->handlers>=kMaxActiveAdapterAttempts) return Result(AdapterOutcome::Overloaded,prepared.id_);
+    ++impl_->handlers;
+  }
+  return HandleAcquired(prepared.id_,prepared.context_,deadline,system_deadline,cancelled,backend,receipt);
+}
+
+AdapterResult SampleAdapter::HandleAcquired(const events::AttemptId& id,
+    const TrustedRequestContext& context,MonoDeadline deadline,
+    std::chrono::system_clock::time_point system_deadline,const std::atomic<bool>& cancelled,
+    backend::IProtectedBackend& backend,std::optional<platform::MonoNanos> receipt) noexcept {
   struct HandlerLease final {
     Impl& impl;
     ~HandlerLease() { std::lock_guard lock(impl.lifecycle); --impl.handlers; }
   } handler{*impl_};
   ForwardAttempt attempt(id, deadline);
+  std::optional<AdmissionMeasurement> measurement;
+  auto finish = [&](AdapterOutcome outcome) {
+    auto result = Result(outcome, id);
+    // Error paths before a Received reservation still retain a real sample
+    // when available; missing owner history independently invalidates the run.
+    if (!measurement && receipt) {
+      const auto now = impl_->Now();
+      if (now && now->value >= receipt->value)
+        measurement = AdmissionMeasurement(receipt->value, now->value, MeasurementOutcome(outcome));
+    }
+    result.admission_measurement = measurement;
+    return result;
+  };
   try {
     if (context.registry().get() != impl_->registry.get() ||
         context.adapter_uri() != impl_->adapter_uri ||
         !impl_->registry->policy().IsAuthorized(impl_->adapter_uri, policy::PrincipalRole::Adapter,
                                               context.tenant_id(), context.operation_id()))
-      return Result(AdapterOutcome::Forbidden, id);
+      return finish(AdapterOutcome::Forbidden);
     const auto* tenant = impl_->registry->policy().FindTenant(context.tenant_id());
     const auto* operation = tenant ? tenant->FindOperation(context.operation_id()) : nullptr;
     if (!operation || operation->cost_units != context.cost_units())
-      return Result(AdapterOutcome::Invalid, id);
+      return finish(AdapterOutcome::Invalid);
     auto received_result = impl_->producer.Reserve();
     if (std::holds_alternative<events::RecorderError>(received_result)) {
       impl_->incomplete.store(true, std::memory_order_release);
-      return Result(AdapterOutcome::IncompleteHistory, id);
+      return finish(AdapterOutcome::IncompleteHistory);
     }
     auto received = std::move(std::get<events::EventRecorder::EventReservation>(received_result));
     auto terminal = [&](AdapterOutcome outcome) {
@@ -220,9 +290,11 @@ AdapterResult SampleAdapter::Handle(const TrustedRequestContext& context, MonoDe
       if (!now || !impl_->Publish(std::move(received), events::Stage::Received,
               EventOutcome(outcome), id, context.cost_units(), *now)) {
         impl_->incomplete.store(true, std::memory_order_release);
-        return Result(AdapterOutcome::IncompleteHistory, id);
+        return finish(AdapterOutcome::IncompleteHistory);
       }
-      return Result(outcome, id);
+      if (receipt && now->value >= receipt->value)
+        measurement = AdmissionMeasurement(receipt->value, now->value, MeasurementOutcome(outcome));
+      return finish(outcome);
     };
     auto now = impl_->Now();
     if (!now) return terminal(AdapterOutcome::Unavailable);
@@ -240,23 +312,19 @@ AdapterResult SampleAdapter::Handle(const TrustedRequestContext& context, MonoDe
     SetBytes(request.mutable_attempt_id(), id);
     SetBytes(request.mutable_epoch_id(), impl_->registry->epoch_id());
     SetBytes(request.mutable_policy_digest(), impl_->registry->policy_digest());
-    now = impl_->Now();
-    if (!now) return terminal(AdapterOutcome::Unavailable);
+    request.set_caller_deadline_mono_ns(deadline.at.value);
     if (cancelled.load(std::memory_order_acquire)) return terminal(AdapterOutcome::Cancelled);
-    if (now->value >= deadline.at.value) return terminal(AdapterOutcome::DeadlineExceeded);
     // The public adapter retains the caller's budget across both hops. The
     // separate replica-to-authority client owns the 20 ms internal wait cap.
-    // Bound the unsigned nanosecond budget before any signed conversion, then
-    // cap the addition by the remaining system duration to avoid overflow.
-    const auto system_now = std::chrono::system_clock::now();
-    if (system_deadline <= system_now) return terminal(AdapterOutcome::DeadlineExceeded);
-    const auto remaining = std::min<std::uint64_t>(deadline.at.value - now->value,
-        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()));
-    const auto monotonic_budget = std::chrono::duration_cast<std::chrono::system_clock::duration>(
-        std::chrono::nanoseconds(static_cast<std::int64_t>(remaining)));
-    const auto transport_budget = std::min(monotonic_budget, system_deadline - system_now);
-    const auto rpc_deadline = system_now + transport_budget;
-    auto call = impl_->client.CheckAdmission(request, rpc_deadline);
+    // A wall sample before the monotonic sample makes conversion delay consume
+    // the original budget rather than extending its transport deadline.
+    auto mapped_deadline=platform::deadline_bridge::ToWall(deadline.at,system_deadline,
+        std::numeric_limits<std::uint64_t>::max(),
+        []{return std::chrono::system_clock::now();},[&]{return impl_->Now();});
+    const auto* rpc_deadline=std::get_if<platform::deadline_bridge::WallTime>(&mapped_deadline);
+    if(!rpc_deadline)return terminal(std::get<platform::deadline_bridge::Failure>(mapped_deadline)==
+        platform::deadline_bridge::Failure::Expired?AdapterOutcome::DeadlineExceeded:AdapterOutcome::Unavailable);
+    auto call = impl_->client.CheckAdmission(request, *rpc_deadline);
     if (std::holds_alternative<security::NotSent>(call)) return terminal(AdapterOutcome::Unavailable);
     const auto& invocation = std::get<security::Invoked<rateguard::v1::AdmissionDecision>>(call);
     if (!invocation.has_transport_status() || !invocation.transport_status()->ok())
@@ -283,27 +351,29 @@ AdapterResult SampleAdapter::Handle(const TrustedRequestContext& context, MonoDe
     if (!impl_->Publish(std::move(received), events::Stage::Received, events::Outcome::Allow,
                         id, context.cost_units(), *now)) {
       attempt.Fail();
-      return Result(AdapterOutcome::IncompleteHistory, id);
+      return finish(AdapterOutcome::IncompleteHistory);
     }
+    if (receipt && now->value >= receipt->value)
+      measurement = AdmissionMeasurement(receipt->value, now->value, AdmissionTerminalOutcome::Allow);
     // A forwarding slot is reserved only for a validated timely ALLOW. Denied
     // attempts have no synthetic Forwarded stage and consume no second slot.
     auto forwarded_result = impl_->producer.Reserve();
     if (std::holds_alternative<events::RecorderError>(forwarded_result)) {
       impl_->incomplete.store(true, std::memory_order_release);
       attempt.Fail();
-      return Result(AdapterOutcome::IncompleteHistory, id);
+      return finish(AdapterOutcome::IncompleteHistory);
     }
     auto forwarded = std::move(std::get<events::EventRecorder::EventReservation>(forwarded_result));
     if (std::holds_alternative<security::ClientCallGuardFailure>(
             impl_->client.ValidateBeforeForward(invocation))) {
       impl_->incomplete.store(true, std::memory_order_release);
-      return Result(AdapterOutcome::IncompleteHistory, id);
+      return finish(AdapterOutcome::IncompleteHistory);
     }
     {
       auto transition_result = impl_->gate.TryAcquireActiveTransition(impl_->registry->epoch_id());
       if (std::holds_alternative<supervisor::GateError>(transition_result)) {
         impl_->incomplete.store(true, std::memory_order_release);
-        return Result(AdapterOutcome::IncompleteHistory, id);
+        return finish(AdapterOutcome::IncompleteHistory);
       }
       auto transition = std::move(std::get<supervisor::ActiveTransitionGuard>(transition_result));
       (void)transition;
@@ -315,17 +385,18 @@ AdapterResult SampleAdapter::Handle(const TrustedRequestContext& context, MonoDe
               cancelled.load(std::memory_order_acquire) ||
               system_deadline <= std::chrono::system_clock::now())) {
         impl_->incomplete.store(true, std::memory_order_release);
-        return Result(AdapterOutcome::IncompleteHistory, id);
+        return finish(AdapterOutcome::IncompleteHistory);
       }
     }
     if (!impl_->Publish(std::move(forwarded), events::Stage::Forwarded, events::Outcome::Allow,
                         id, context.cost_units(), *now))
-      return Result(AdapterOutcome::IncompleteHistory, id);
+      return finish(AdapterOutcome::IncompleteHistory);
     // Exactly one backend call; failure cannot refund quota or retry this attempt.
     const auto completion = backend.Forward(context, id, deadline.at);
     auto result = Result(completion.status == backend::BackendStatus::Completed
         ? AdapterOutcome::Forwarded : AdapterOutcome::BackendFailure, id);
     result.backend_invoked = true;
+    result.admission_measurement = measurement;
     if (completion.status == backend::BackendStatus::RecorderFailure) {
       impl_->incomplete.store(true, std::memory_order_release);
       result.outcome = AdapterOutcome::IncompleteHistory;
@@ -335,7 +406,7 @@ AdapterResult SampleAdapter::Handle(const TrustedRequestContext& context, MonoDe
   } catch (...) {
     attempt.Fail();
     impl_->incomplete.store(true, std::memory_order_release);
-    return Result(AdapterOutcome::IncompleteHistory, id);
+    return finish(AdapterOutcome::IncompleteHistory);
   }
 }
 
@@ -351,3 +422,4 @@ AdapterFinalizeResult SampleAdapter::SealEvents() noexcept {
   return incomplete ? AdapterFinalizeResult::SealedIncomplete : AdapterFinalizeResult::SealedComplete;
 }
 }  // namespace rateguard::adapter
+

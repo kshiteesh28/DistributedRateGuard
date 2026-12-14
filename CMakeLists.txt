@@ -143,7 +143,7 @@ set_tests_properties(rateguard.bucket_math_oracle PROPERTIES TIMEOUT 60)
 
 # RG-002 immutable policy, canonical identity, and independent serialization oracle.
 find_package(nlohmann_json 3.11.3 EXACT CONFIG REQUIRED)
-find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
+find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto SSL)
 add_library(rateguard_policy
   src/policy/policy_loader.cpp
   src/policy/canonical_codec.cpp)
@@ -181,6 +181,11 @@ if(RATEGUARD_SANITIZE_CLOCK)
   target_compile_options(rateguard_clock PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
   target_link_options(rateguard_clock INTERFACE -fsanitize=address,undefined)
 endif()
+add_executable(rateguard_deadline_bridge_tests tests/platform/deadline_bridge_test.cpp)
+target_link_libraries(rateguard_deadline_bridge_tests PRIVATE rateguard_clock)
+target_compile_options(rateguard_deadline_bridge_tests PRIVATE -Wall -Wextra -Werror -pedantic)
+add_test(NAME rateguard.deadline_bridge COMMAND rateguard_deadline_bridge_tests)
+set_tests_properties(rateguard.deadline_bridge PROPERTIES TIMEOUT 15)
 add_executable(rateguard_clock_tests tests/clock_test.cpp)
 target_link_libraries(rateguard_clock_tests PRIVATE rateguard_clock)
 add_test(NAME rateguard.clock COMMAND rateguard_clock_tests)
@@ -1042,3 +1047,159 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_compile_options(rateguard_docker_epoch_gate_linux_probe PRIVATE
     -Wall -Wextra -Werror -pedantic)
 endif()
+
+# Durable operational host binding; never authorizes migration or cloning.
+add_library(rateguard_host_boot_anchor src/supervisor/host_boot_anchor.cpp)
+target_link_libraries(rateguard_host_boot_anchor PUBLIC
+  rateguard_runtime_owner rateguard_bootstrap_inventory rateguard_unix_http_transport
+  rateguard_clock nlohmann_json::nlohmann_json OpenSSL::Crypto)
+target_compile_options(rateguard_host_boot_anchor PRIVATE -Wall -Wextra -Werror -pedantic)
+target_link_libraries(rateguard_bootstrap_recovery_reader PUBLIC rateguard_host_boot_anchor)
+add_executable(rateguard_host_boot_anchor_tests tests/supervisor/host_boot_anchor_test.cpp)
+target_link_libraries(rateguard_host_boot_anchor_tests PRIVATE rateguard_host_boot_anchor)
+target_compile_options(rateguard_host_boot_anchor_tests PRIVATE -Wall -Wextra -Werror -pedantic)
+add_test(NAME rateguard.host_boot_anchor COMMAND rateguard_host_boot_anchor_tests)
+set_tests_properties(rateguard.host_boot_anchor PROPERTIES TIMEOUT 60)
+
+# Source-bound, immutable recovery-close evidence; historical manifests stay read-only.
+execute_process(COMMAND git -C "${CMAKE_CURRENT_SOURCE_DIR}" rev-parse HEAD
+  OUTPUT_VARIABLE RATEGUARD_BUILD_SOURCE_REVISION OUTPUT_STRIP_TRAILING_WHITESPACE
+  ERROR_QUIET RESULT_VARIABLE RATEGUARD_SOURCE_GIT_RESULT)
+if(NOT RATEGUARD_SOURCE_GIT_RESULT EQUAL 0)
+  set(RATEGUARD_BUILD_SOURCE_REVISION "unrecorded")
+endif()
+add_library(rateguard_recovery_close src/supervisor/recovery_close.cpp)
+target_link_libraries(rateguard_recovery_close PUBLIC
+  rateguard_runtime_owner rateguard_launch_journal rateguard_manifest_codec
+  rateguard_bootstrap_inventory rateguard_host_boot_anchor nlohmann_json::nlohmann_json OpenSSL::Crypto)
+target_compile_definitions(rateguard_recovery_close PRIVATE
+  RATEGUARD_SOURCE_REVISION="${RATEGUARD_BUILD_SOURCE_REVISION}")
+target_compile_options(rateguard_recovery_close PRIVATE -Wall -Wextra -Werror -pedantic)
+target_link_libraries(rateguard_bootstrap_recovery_reader PUBLIC rateguard_recovery_close)
+add_executable(rateguard_recovery_close_tests tests/supervisor/recovery_close_test.cpp)
+target_link_libraries(rateguard_recovery_close_tests PRIVATE rateguard_recovery_close rateguard_bootstrap_store rateguard_manifest_store)
+target_compile_options(rateguard_recovery_close_tests PRIVATE -Wall -Wextra -Werror -pedantic)
+add_test(NAME rateguard.recovery_close COMMAND rateguard_recovery_close_tests)
+set_tests_properties(rateguard.recovery_close PROPERTIES TIMEOUT 90)
+add_executable(rateguard_recovery_inspect tools/runtime/recovery_inspect.cpp)
+target_link_libraries(rateguard_recovery_inspect PRIVATE rateguard_recovery_close)
+target_compile_options(rateguard_recovery_inspect PRIVATE -Wall -Wextra -Werror -pedantic)
+
+# Complete release-A lifecycle and actual role processes (proposed until gates pass).
+add_library(rateguard_launch_journal src/supervisor/launch_journal.cpp)
+target_link_libraries(rateguard_launch_journal PUBLIC
+  rateguard_runtime_owner rateguard_bootstrap_inventory OpenSSL::Crypto)
+target_compile_options(rateguard_launch_journal PRIVATE -Wall -Wextra -Werror -pedantic)
+target_link_libraries(rateguard_bootstrap_recovery_reader PUBLIC rateguard_launch_journal)
+add_library(rateguard_lifecycle
+  src/supervisor/container_launcher.cpp
+  src/supervisor/epoch_supervisor.cpp)
+target_link_libraries(rateguard_lifecycle PUBLIC
+  rateguard_docker_epoch_process_controller rateguard_manifest_store
+  rateguard_bootstrap_recovery_reader rateguard_launch_journal rateguard_host_boot_anchor rateguard_recovery_close
+  nlohmann_json::nlohmann_json OpenSSL::Crypto)
+target_compile_options(rateguard_lifecycle PRIVATE -Wall -Wextra -Werror -pedantic)
+add_executable(rateguard_epoch_supervisor_lifecycle_tests
+  tests/supervisor/epoch_supervisor_lifecycle_test.cpp)
+target_link_libraries(rateguard_epoch_supervisor_lifecycle_tests PRIVATE rateguard_lifecycle)
+target_compile_options(rateguard_epoch_supervisor_lifecycle_tests PRIVATE
+  -Wall -Wextra -Werror -pedantic)
+add_test(NAME rateguard.epoch_supervisor_lifecycle
+  COMMAND rateguard_epoch_supervisor_lifecycle_tests)
+set_tests_properties(rateguard.epoch_supervisor_lifecycle PROPERTIES TIMEOUT 90)
+
+add_library(rateguard_runtime
+  src/runtime/runtime_config.cpp
+  src/runtime/history_export.cpp
+  src/runtime/supervisor_witness.cpp
+  src/runtime/witness_delegation.cpp
+  src/runtime/participant_readiness.cpp
+  src/runtime/role_runtime.cpp)
+target_link_libraries(rateguard_runtime PUBLIC rateguard_lifecycle
+  rateguard_sample_adapter rateguard_witness_ipc rateguard_clock nlohmann_json::nlohmann_json)
+target_include_directories(rateguard_runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_options(rateguard_runtime PRIVATE -Wall -Wextra -Werror -pedantic)
+add_executable(rateguard_role src/runtime/role_main.cpp)
+target_link_libraries(rateguard_role PRIVATE rateguard_runtime)
+target_compile_options(rateguard_role PRIVATE -Wall -Wextra -Werror -pedantic)
+foreach(role IN ITEMS authority replica adapter witness)
+  add_executable(rateguard_${role}_role src/runtime/role_main.cpp)
+  target_link_libraries(rateguard_${role}_role PRIVATE rateguard_runtime)
+  target_compile_options(rateguard_${role}_role PRIVATE -Wall -Wextra -Werror -pedantic)
+  set_target_properties(rateguard_${role}_role PROPERTIES OUTPUT_NAME "rateguard-${role}")
+endforeach()
+add_executable(rateguard_supervisor src/runtime/supervisor_main.cpp)
+target_link_libraries(rateguard_supervisor PRIVATE rateguard_runtime)
+target_compile_options(rateguard_supervisor PRIVATE -Wall -Wextra -Werror -pedantic)
+
+add_executable(rateguard_runtime_trace_runner_tests
+  tests/evaluation/runtime_trace_runner_test.cpp)
+target_include_directories(rateguard_runtime_trace_runner_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(rateguard_runtime_trace_runner_tests PRIVATE Threads::Threads)
+target_compile_options(rateguard_runtime_trace_runner_tests PRIVATE
+  -Wall -Wextra -Werror -pedantic)
+add_test(NAME rateguard.runtime_trace_runner COMMAND rateguard_runtime_trace_runner_tests)
+set_tests_properties(rateguard.runtime_trace_runner PROPERTIES TIMEOUT 30)
+add_executable(rateguard_forwarded_barrier_tests tests/runtime/forwarded_barrier_test.cpp)
+target_link_libraries(rateguard_forwarded_barrier_tests PRIVATE rateguard_runtime)
+target_compile_options(rateguard_forwarded_barrier_tests PRIVATE -Wall -Wextra -Werror -pedantic)
+add_test(NAME rateguard.forwarded_barrier COMMAND rateguard_forwarded_barrier_tests)
+set_tests_properties(rateguard.forwarded_barrier PROPERTIES TIMEOUT 15)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(rateguard_credential_rotation_probe tools/probes/credential_rotation_probe.cpp)
+  target_include_directories(rateguard_credential_rotation_probe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_link_libraries(rateguard_credential_rotation_probe PRIVATE
+    rateguard_security rateguard_proto nlohmann_json::nlohmann_json OpenSSL::SSL OpenSSL::Crypto)
+  target_compile_options(rateguard_credential_rotation_probe PRIVATE -Wall -Wextra -Werror -pedantic)
+endif()
+add_executable(rateguard_credential_rotation_contract_tests tests/security/credential_rotation_contract_test.cpp)
+target_include_directories(rateguard_credential_rotation_contract_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_options(rateguard_credential_rotation_contract_tests PRIVATE -Wall -Wextra -Werror -pedantic)
+add_test(NAME rateguard.credential_rotation_contract COMMAND rateguard_credential_rotation_contract_tests)
+set_tests_properties(rateguard.credential_rotation_contract PROPERTIES TIMEOUT 10)
+if(RATEGUARD_SANITIZE_RUNTIME)
+  target_compile_options(rateguard_forwarded_barrier_tests PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+  target_link_options(rateguard_forwarded_barrier_tests PRIVATE -fsanitize=address,undefined)
+endif()
+if(RATEGUARD_SANITIZE_SECURITY)
+  foreach(target IN ITEMS rateguard_credential_rotation_contract_tests rateguard_credential_rotation_probe)
+    if(TARGET ${target})
+      target_compile_options(${target} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+      target_link_options(${target} PRIVATE -fsanitize=address,undefined)
+    endif()
+  endforeach()
+endif()
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_test(NAME rateguard.acceptance_tools
+  COMMAND "${Python3_EXECUTABLE}" -m unittest discover -s tests/evaluation -p "test_*.py" -v)
+set_tests_properties(rateguard.acceptance_tools PROPERTIES
+  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 60)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(rateguard_unix_http_json_body_linux_tests
+    tests/supervisor/unix_http_json_body_linux_test.cpp)
+  target_link_libraries(rateguard_unix_http_json_body_linux_tests PRIVATE rateguard_unix_http_transport)
+  target_compile_options(rateguard_unix_http_json_body_linux_tests PRIVATE -Wall -Wextra -Werror -pedantic)
+  add_test(NAME rateguard.unix_http_json_body_linux COMMAND rateguard_unix_http_json_body_linux_tests)
+  set_tests_properties(rateguard.unix_http_json_body_linux PROPERTIES TIMEOUT 30)
+endif()
+set_tests_properties(rateguard.acceptance_tools PROPERTIES
+  ENVIRONMENT "RATEGUARD_HISTORY_READER=$<TARGET_FILE:rateguard_history_inspect>")
+
+add_test(NAME rateguard.runtime_deployment_tools
+  COMMAND "${Python3_EXECUTABLE}" -m unittest discover -s tests/runtime -p "test_*.py" -v)
+set_tests_properties(rateguard.runtime_deployment_tools PROPERTIES
+  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 60)
+
+# Actual local control startup races; checks stay enabled in release builds.
+add_executable(rateguard_control_connect_tests tests/runtime/control_connect_test.cpp)
+target_include_directories(rateguard_control_connect_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(rateguard_control_connect_tests PRIVATE Threads::Threads)
+target_compile_options(rateguard_control_connect_tests PRIVATE -Wall -Wextra -Werror -pedantic)
+if(RATEGUARD_SANITIZE_RUNTIME)
+  target_compile_options(rateguard_control_connect_tests PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+  target_link_options(rateguard_control_connect_tests PRIVATE -fsanitize=address,undefined)
+endif()
+add_test(NAME rateguard.control_connect COMMAND rateguard_control_connect_tests)
+set_tests_properties(rateguard.control_connect PROPERTIES TIMEOUT 15)
+

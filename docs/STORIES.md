@@ -324,3 +324,17 @@ Acceptance criteria (not run):
 
 The full replay command/report remains a Release B deliverable. Its independent strict decision oracle and golden fixtures are required earlier as test support for Release A; this does not move replay product scope into A. The performance p99 population and target-build lock are defined in PRD 8 / SRD 5 / LLD 9. No story is implemented or accepted by this clarification.
 
+
+
+## Current review implementation — 2026-12-12
+
+PR31 (`feature/complete-release-a` → `feature/distributed-rateguard`) contains reviewed work in progress. This status supplements historical component notes above; no additional full story or numerical release gate is accepted. Current design is LLD20 §30; PRD8/SRD5 remain binding.
+
+| Story | Review code and remaining evidence |
+| --- | --- |
+| RG-005 | Runtime registry/collector retention lifecycle, exact-file seven-day cleanup and visible incomplete recovery. Native qualification, unfinalized crash recovery and other export-producing tools remain open. |
+| RG-009 | Immutable first-terminal admission measurement separated from final backend outcome; native regression tests require exact-source CI. |
+| RG-011B | Complete schema2 offered-trace replay, two-policy comparison, per-tenant counts/costs, hashes and first divergence. Synthetic tests establish the offline contract; full Release B evidence remains pending. |
+| RG-012 | Bounded empirical service-knee collector, independent raw-history/observation rechecking and source/image/host-bound evidence consumption. Actual knee, five-run latency/service and credit comparison measurements remain unperformed. |
+
+Latest full run48927876579 passed focused normal/SAN and real20-check strict smoke but failed the first large correctness epoch; zero campaign commits were accepted. The SDK refresh stays pending validation. Controlled reboot, postcommit failure paths, trust rotation, complete strict evidence and B/C delivery remain open. Final PR13 to main stays unmerged.

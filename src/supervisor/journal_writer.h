@@ -37,6 +37,17 @@ struct JournalWriterLimits final {
   std::size_t max_pending_records{kMaxPendingRecords};
 };
 
+// Local bounded diagnostics only: no identifiers, paths or journal payloads.
+enum class JournalDrainStage : std::uint8_t {
+  Owner=1, Clock, CommitTime, QueueDeadline, Paths, Contents, Validation,
+  Encoding, Write, Sync, AfterSyncPaths, AfterSyncChecks, AfterSyncFault,
+  CallerWait, CallerClock, CallerCommitTime, Exception, Stop,
+};
+struct JournalDrainDiagnostic final {
+  JournalDrainStage stage;
+  Error error;
+};
+
 struct TransactionIdentity final {
   EpochBinding binding{};
   std::string tenant_id;
@@ -81,7 +92,7 @@ class JournalWriter final {
   ~JournalWriter();
 
   [[nodiscard]] static Result<std::unique_ptr<JournalWriter>> CreateNew(
-      const RuntimeOwner& owner, const GenesisSeed& seed, platform::IClock& clock,
+      const IWitnessArtifactOwner& owner, const GenesisSeed& seed, platform::IClock& clock,
       IJournalIo* test_io = nullptr, JournalWriterLimits test_limits = {}) noexcept;
 
   // deadline is an absolute validated CLOCK_MONOTONIC value. Completion is
@@ -96,6 +107,7 @@ class JournalWriter final {
   [[nodiscard]] AckQuery QueryAck(const StrictCommit& commit) const noexcept;
   [[nodiscard]] const JournalHeader& header() const noexcept;
   [[nodiscard]] bool draining() const noexcept;
+  [[nodiscard]] std::optional<JournalDrainDiagnostic> drain_diagnostic() const noexcept;
   [[nodiscard]] JournalWriterLimits limits() const noexcept;
   // Construction handoff only; a state machine never adopts a used writer.
   [[nodiscard]] bool pristine() const noexcept;

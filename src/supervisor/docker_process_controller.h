@@ -188,6 +188,9 @@ struct DockerCreateIntentIdentity final {
   std::string create_name;
 };
 
+// Shared structural contract used before Create and by exact-name resolution.
+[[nodiscard]] bool ValidateDockerCreateIntentIdentity(const DockerCreateIntentIdentity&) noexcept;
+
 enum class DockerInventoryIssueCode : std::uint8_t {
   MalformedRow, MissingIdentity, InvalidContainerId, MissingLabel,
   LabelMismatch, InvalidLabelValue, InvalidCreateName,
