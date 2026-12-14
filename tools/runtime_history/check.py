@@ -23,11 +23,14 @@ class EvidenceError(ValueError):
 
 class IncompleteEvidence(EvidenceError):
     """Required observations are unavailable; no safety conclusion is possible."""
+    def __init__(self, reason, diagnostic=None):
+        super().__init__(reason)
+        self.diagnostic = diagnostic
 
 
-def complete(condition, reason):
+def complete(condition, reason, diagnostic=None):
     if not condition:
-        raise IncompleteEvidence(reason)
+        raise IncompleteEvidence(reason, diagnostic)
 
 
 def require(condition, reason):
@@ -192,6 +195,32 @@ def runtime_provenance(manifest, plan_path, closed_path):
             'participants': len(expected)}
 
 
+def producer_diagnostic(roster, key, producer, slots):
+    """Finite synthetic identity/footer context, never paths or event payloads.
+
+    This describes supplied export metadata, not an authenticated root cause.
+    Completeness/checksum acceptance remains unchanged.
+    """
+    names = {r.get('file') for r in roster if (r.get('owner'), r.get('index')) == key}
+    participant = next(iter(names)) if len(names) == 1 else None
+    if not (type(participant) is str and re.fullmatch('[A-Za-z0-9_.-]{1,128}', participant)):
+        participant = 'unavailable'
+    status_counts = Counter()
+    for row in slots.values():
+        status = row.get('status')
+        label = {1:'reserved', 2:'published', 3:'abandoned'}.get(status, 'invalid') if type(status) is int else 'invalid'
+        status_counts[label] += 1
+    return dict(scope='supplied_producer_footer', participant=participant,
+                producer_owner=key[0], producer_index=key[1],
+                owner_role={1:'generator', 2:'authority', 3:'replica', 4:'adapter', 5:'backend'}.get(key[0], 'unknown'),
+                capacity=producer['capacity'], reserved_count=producer['reserved_count'],
+                published_count=producer['published_count'], sealed=producer['sealed'],
+                incomplete=producer['incomplete'], slots_observed=len(slots),
+                status_counts=dict(status_counts),
+                first_sequence=min(slots) if slots else None,
+                last_sequence=max(slots) if slots else None)
+
+
 def read_history(path, manifest, roster, expected_budget=None, reader_path=None):
     """Recompute frozen RGHIST01 checksums including implicit unused slots."""
     require(Path(path).stat().st_size <= MAX_BYTES, "history exceeds resource cap")
@@ -239,13 +268,17 @@ def read_history(path, manifest, roster, expected_budget=None, reader_path=None)
         require(cap == expected[key] and cap > 0 and count <= cap, "capacity mismatch")
         require(type(p['sealed']) is bool and type(p['incomplete']) is bool, "invalid producer completeness flags")
         require(number(p['published_count']) <= count and len(slots) <= count, "producer count contradiction")
-        complete(p['sealed'] and not p['incomplete'] and p['published_count'] == count, "unsealed/incomplete producer")
-        complete(len(slots) == count and (not slots or min(slots) == 1 and max(slots) == count), "unpublished/reservation gap")
+        if not (p['sealed'] and not p['incomplete'] and p['published_count'] == count):
+            raise IncompleteEvidence("unsealed/incomplete producer", producer_diagnostic(roster, key, p, slots))
+        if not (len(slots) == count and (not slots or min(slots) == 1 and max(slots) == count)):
+            raise IncompleteEvidence("unpublished/reservation gap", producer_diagnostic(roster, key, p, slots))
         hbytes = bytearray(b'RGPS1' + u(owner, 1) + u(index, 4) + u(cap) + u(count) + u(count) + flag(p['sealed']) + flag(p['incomplete']))
         for seq in range(1, count + 1):
             e = slots[seq]
             require(e['status'] in (1, 2, 3), "invalid event status")
-            complete(e['status'] == 2, "reserved unpublished event")
+            if e['status'] != 2:
+                raise IncompleteEvidence("reserved unpublished event", dict(
+                    producer_diagnostic(roster, key, p, slots), failing_sequence=seq))
             require(1 <= e['stage'] <= 6 and 0 <= e['outcome'] <= 7, "invalid event")
             require(owner == (1, 2, 3, 4, 4, 5)[e['stage'] - 1], "stage owner mismatch")
             payload = b'RGEV1' + u(e['stage'], 1) + u(e['outcome'], 1) + fixed(e['attempt_id'], 16) + u(e['timestamp_ns']) + u(e['cost_units'])
@@ -678,6 +711,8 @@ def main():
     except (IncompleteEvidence, OSError, subprocess.TimeoutExpired) as error:
         report = {'schema_version': 1, 'verdict': 'UNKNOWN', 'reason': str(error),
                   'runtime_safety_acceptance': 'UNKNOWN', 'performance_acceptance': 'NOT_EVALUATED'}
+        if isinstance(error, IncompleteEvidence) and error.diagnostic is not None:
+            report['diagnostic'] = error.diagnostic
     except (EvidenceError, ValueError, KeyError, TypeError, StopIteration) as error:
         report = {'schema_version': 1, 'verdict': 'FAIL', 'reason': str(error), 'performance_acceptance': 'NOT_EVALUATED'}
     print(json.dumps(report, sort_keys=True))

@@ -741,6 +741,16 @@ void TestPostAckDeadlineKeepsKnownDebitWithoutDraining() {
   CHECK(std::holds_alternative<StrictDecision>(next));
   if(const auto* decision=std::get_if<StrictDecision>(&next))CHECK(decision->version==2);
   CHECK(fixture.witness_port->commit_calls() == 2);
+  CHECK(std::holds_alternative<std::monostate>(fixture.gate->BeginDrain(
+      fixture.drain_id,DrainCause::Requested)));
+  CHECK(fixture.engine->SealEvents()==EventSealResult::Complete);
+  const auto sealed=fixture.recorder->ExportSnapshotV1();
+  CHECK(std::holds_alternative<events::EventSnapshotV1>(sealed));
+  if(const auto* history=std::get_if<events::EventSnapshotV1>(&sealed)){
+    CHECK(history->complete);
+    CHECK(history->producers.size()==1);
+    CHECK(history->producers[0].reserved_count==history->producers[0].published_count);
+  }
 }
 
 void TestOwnedCompletionSurvivesCallerExpiryBeforeWitnessDispatch() {

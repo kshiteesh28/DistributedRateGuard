@@ -123,6 +123,113 @@ class HistoryEvidenceTests(unittest.TestCase):
                 with self.assertRaises(check.IncompleteEvidence):
                     check.evaluate(manifest, histories, journal)
 
+    def test_incomplete_producer_context_is_finite_and_preserves_unknown(self):
+        for mutation in ('unsealed','incomplete','unpublished','abandoned'):
+            with self.subTest(mutation=mutation),tempfile.TemporaryDirectory() as path:
+                manifest,histories,journal=fixtures.fixture(Path(path))
+                file=histories['all.ndjson']
+                rows=list(map(json.loads,file.read_text().splitlines()))
+                producer=next(row for row in rows if row['type']=='producer')
+                if mutation=='unsealed':producer['sealed']=False
+                if mutation=='incomplete':producer['incomplete']=True
+                if mutation=='unpublished':producer['published_count']-=1
+                if mutation=='abandoned':
+                    next(row for row in rows if row['type']=='event')['status']=3
+                    producer['incomplete']=True
+                    producer['published_count']-=1
+                file.write_text('\n'.join(map(json.dumps,rows))+'\n')
+                with self.assertRaises(check.IncompleteEvidence) as caught:
+                    check.evaluate(manifest,histories,journal)
+                detail=caught.exception.diagnostic
+                self.assertEqual(str(caught.exception),'unsealed/incomplete producer')
+                self.assertEqual(detail['scope'],'supplied_producer_footer')
+                self.assertEqual(detail['participant'],'all.ndjson')
+                self.assertEqual((detail['producer_owner'],detail['producer_index']),(producer['owner'],producer['index']))
+                self.assertEqual(detail['owner_role'],'generator')
+                self.assertEqual(detail['reserved_count'],producer['reserved_count'])
+                self.assertEqual(detail['published_count'],producer['published_count'])
+                self.assertEqual(detail['sealed'],producer['sealed'])
+                self.assertEqual(detail['incomplete'],producer['incomplete'])
+                self.assertLess(len(json.dumps(detail)),1024)
+                self.assertNotIn(path,json.dumps(detail))
+                self.assertNotIn('attempt_id',json.dumps(detail))
+                if mutation=='abandoned':self.assertEqual(detail['status_counts']['abandoned'],1)
+
+    def test_producer_diagnostics_never_export_paths_or_unbounded_labels(self):
+        p=dict(capacity=3,reserved_count=3,published_count=2,sealed=True,incomplete=True)
+        slots={1:{'status':2},2:{'status':3},3:{'status':1}}
+        for name in ('/private/pki/client.key','x'*129,'bad\nlabel'):
+            result=check.producer_diagnostic([dict(file=name,owner=3,index=7)],(3,7),p,slots)
+            self.assertEqual(result['participant'],'unavailable')
+            self.assertEqual(result['owner_role'],'replica')
+            self.assertEqual(result['status_counts'],{'published':1,'abandoned':1,'reserved':1})
+            self.assertNotIn(name,json.dumps(result))
+
+    def test_cli_emits_incomplete_producer_context_without_success(self):
+        with tempfile.TemporaryDirectory() as path:
+            directory=Path(path)
+            manifest,histories,journal=fixtures.fixture(directory)
+            file=histories['all.ndjson'];rows=list(map(json.loads,file.read_text().splitlines()))
+            next(row for row in rows if row['type']=='producer')['incomplete']=True
+            file.write_text('\n'.join(map(json.dumps,rows))+'\n')
+            with self.assertRaises(check.IncompleteEvidence) as caught:
+                check.evaluate(manifest,histories,journal)
+            manifest_file=directory/'manifest.json';manifest_file.write_text(json.dumps(manifest))
+            argv=['check','--manifest',str(manifest_file),'--history','all.ndjson='+str(file),
+                  '--journal',str(journal),'--reader','/unused/reader']
+            output=io.StringIO()
+            with patch.object(sys,'argv',argv),patch.object(check,'evaluate_runtime',side_effect=caught.exception),contextlib.redirect_stdout(output):
+                self.assertEqual(check.main(),1)
+            result=json.loads(output.getvalue())
+            self.assertEqual(result['verdict'],'UNKNOWN')
+            self.assertEqual(result['runtime_safety_acceptance'],'UNKNOWN')
+            self.assertEqual(result['diagnostic']['participant'],'all.ndjson')
+
+    def test_caller_uncertainty_is_separate_from_complete_ledger_evidence(self):
+        def uncertain_caller(manifest,events):
+            manifest['healthy_strict']=False
+            attempt=manifest['attempts'][0]['attempt_id']
+            # The authority committed ALLOW, but the replica and adapter observed
+            # a dependency/transport error; neither forwarded nor refunded it.
+            for event in events[3]:
+                if event['attempt_id']==attempt:event['outcome']=5
+            for event in events[4]:
+                if event['attempt_id']==attempt and event['stage']==4:event['outcome']=5
+            for owner in (4,5):
+                events[owner]=[event for event in events[owner] if not
+                    (event['attempt_id']==attempt and event['stage'] in (5,6))]
+                for sequence,event in enumerate(events[owner],1):event['sequence']=sequence
+        with tempfile.TemporaryDirectory() as path:
+            result=check.evaluate(*fixtures.fixture(Path(path),uncertain_caller))
+            self.assertEqual(result['verdict'],'PASS')
+            self.assertEqual(result['commits'],3)
+            self.assertEqual(result['evaluated_outcomes'],{'ALLOW':2,'LIMITED':1})
+            self.assertEqual(result['counts']['terminal_errors'],1)
+            self.assertEqual(result['counts']['forwarded'],1)
+            self.assertEqual(result['counts']['completed'],1)
+            self.assertEqual(result['model_hash'],result['actual_hash'])
+            self.assertEqual(result['performance_acceptance'],'NOT_EVALUATED')
+        for lost in ('authority-seal','authority-event','adapter-receipt'):
+            def incomplete(manifest,events):
+                uncertain_caller(manifest,events)
+                attempt=manifest['attempts'][0]['attempt_id']
+                owner=2 if lost=='authority-event' else 4
+                stage=2 if owner==2 else 4
+                if lost!='authority-seal':
+                    events[owner]=[event for event in events[owner] if not
+                        (event['attempt_id']==attempt and event['stage']==stage)]
+                    for sequence,event in enumerate(events[owner],1):event['sequence']=sequence
+            with self.subTest(lost=lost),tempfile.TemporaryDirectory() as path:
+                manifest,histories,journal=fixtures.fixture(Path(path),incomplete)
+                if lost=='authority-seal':
+                    file=histories['all.ndjson'];rows=list(map(json.loads,file.read_text().splitlines()))
+                    next(row for row in rows if row['type']=='producer' and row['owner']==2)['incomplete']=True
+                    file.write_text('\n'.join(map(json.dumps,rows))+'\n')
+                    with self.assertRaises(check.IncompleteEvidence):check.evaluate(manifest,histories,journal)
+                elif lost=='authority-event':
+                    with self.assertRaises(check.EvidenceError):check.evaluate(manifest,histories,journal)
+                else:self.assertEqual(check.evaluate(manifest,histories,journal)['verdict'],'UNKNOWN')
+
     def test_checksum_and_rehashed_double_debit_remain_hard_failures(self):
         def double_debit(manifest, events):
             row = dict(events[2][0]); row['sequence'] = 4; events[2].append(row)

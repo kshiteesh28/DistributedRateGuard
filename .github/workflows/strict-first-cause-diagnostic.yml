@@ -25,9 +25,9 @@ jobs:
       - name: Build diagnostic binaries and relevant tests only
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DRATEGUARD_FETCH_GRPC=OFF -DRATEGUARD_REQUIRE_PRODUCT_CONTRACTS=ON
-          cmake --build build --parallel 2 --target rateguard_supervisor rateguard_role rateguard_authority_role rateguard_replica_role rateguard_adapter_role rateguard_witness_role rateguard_recovery_inspect rateguard_history_inspect rateguard_clock_linux_smoke rateguard_credential_rotation_probe rateguard_journal_writer_tests rateguard_authority_engine_tests rateguard_strict_witness_independent_tests rateguard_witness_ipc_independent_tests rateguard_witness_ipc_linux_independent_tests rateguard_forwarded_barrier_tests rateguard_credential_rotation_contract_tests -- -k 0
+          cmake --build build --parallel 2 --target rateguard_supervisor rateguard_role rateguard_authority_role rateguard_replica_role rateguard_adapter_role rateguard_witness_role rateguard_recovery_inspect rateguard_history_inspect rateguard_clock_linux_smoke rateguard_credential_rotation_probe rateguard_strict_services_independent_tests rateguard_journal_writer_tests rateguard_authority_engine_tests rateguard_strict_witness_independent_tests rateguard_witness_ipc_independent_tests rateguard_witness_ipc_linux_independent_tests rateguard_forwarded_barrier_tests rateguard_credential_rotation_contract_tests -- -k 0
       - name: Run affected normal contract tests
-        run: ctest --test-dir build --output-on-failure --no-tests=error -R '^rateguard[.](witness_journal|authority_engine|strict_witness_independent|witness_ipc(_linux)?_independent|forwarded_barrier|credential_rotation_contract)$'
+        run: ctest --test-dir build --output-on-failure --no-tests=error -R '^rateguard[.](strict_services_independent|witness_journal|authority_engine|strict_witness_independent|witness_ipc(_linux)?_independent|forwarded_barrier|credential_rotation_contract)$'
       - name: Observe actual strict smoke then one original stress epoch
         run: |
           python3 tools/runtime/build_image.py --build-dir "$(realpath build)" --output "$GITHUB_WORKSPACE/build/runtime-image.json"
@@ -45,6 +45,31 @@ jobs:
                   p=root/name
                   if p.is_file() and p.stat().st_size<=65536:
                       output['reports'].append({'path':str(p),'evidence':json.loads(p.read_text())})
+          summaries=[]
+          for root in (pathlib.Path('build/diagnostic-smoke'),pathlib.Path('build/diagnostic-stress/epoch-00-n1')):
+              for role in ['authority']+[f'{kind}{slot:02d}' for slot in range(8) for kind in ('replica','adapter')]:
+                  path=root/'histories'/role/'events.ndjson'
+                  if not path.is_file(): continue
+                  summary={'path':str(path),'bytes':path.stat().st_size,'producers':[],'event_counts':{}}
+                  if path.stat().st_size>1073741824:
+                      summary['status']='EXCEEDS_CAP';summaries.append(summary);continue
+                  with path.open() as stream:
+                      for line in stream:
+                          if len(line)>16384: summary['status']='OVERSIZED_ROW';break
+                          row=json.loads(line)
+                          if row.get('type') in ('header','producer'):
+                              fields=('schema_version','complete','budget_bytes','planned_bytes') if row['type']=='header' else ('owner','index','capacity','reserved_count','published_count','sealed','incomplete')
+                              selected={key:row[key] for key in fields if key in row and type(row[key]) in (int,bool)}
+                              if row['type']=='header': summary['header']=selected
+                              elif len(summary['producers'])<32: summary['producers'].append(selected)
+                          elif row.get('type')=='event':
+                              values=[row.get(key) for key in ('owner','stage','outcome','status')]
+                              if all(type(value) is int and 0<=value<=255 for value in values):
+                                  key=','.join(map(str,values))
+                                  if key in summary['event_counts'] or len(summary['event_counts'])<256:
+                                      summary['event_counts'][key]=summary['event_counts'].get(key,0)+1
+                  summaries.append(summary)
+          output['history_summaries']=summaries
           p=pathlib.Path('build/diagnostic-stress/campaign-result.json')
           if p.is_file() and p.stat().st_size<=65536:
               output['campaign']=json.loads(p.read_text())
@@ -60,6 +85,13 @@ jobs:
           name: strict-first-cause-${{ github.run_id }}
           path: |
             build/first-cause-diagnostic.json
+            build/diagnostic-stress/epoch-*/histories/**/*.ndjson
+            build/diagnostic-stress/epoch-*/witness-journal.v1
+            build/diagnostic-stress/epoch-*/observations.ndjson
+            build/diagnostic-stress/epoch-*/acceptance-manifest.json
+            build/diagnostic-stress/epoch-*/launch-plan.json
+            build/diagnostic-stress/epoch-*/closed-manifest.json
+            build/diagnostic-stress/epoch-*/frozen.jsonl
             build/Testing/Temporary/LastTest.log
           retention-days: 7
           if-no-files-found: error

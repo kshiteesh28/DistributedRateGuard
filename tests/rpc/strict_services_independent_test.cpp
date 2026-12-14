@@ -231,6 +231,86 @@ void TestAdapterAdmissionEndToEnd(const std::string& policy_path) {
       ReportTwoHopFailure("lost_response_state", 0, fixture, uncertain_request, uncertain, uncertain_elapsed);
     CHECK(new_image.version == old_image->version + 1);
   }
+
+  // A lost caller response is fully observable even though its commitment is
+  // unknown to the replica. Quiesce the actual RPC handlers before sealing;
+  // complete authority state and the published error remain available for
+  // independent reconciliation. This is not a full-system safety verdict.
+  admission_server.Stop();
+  authority_server.Stop();
+  CHECK(std::holds_alternative<std::monostate>(fixture.gate->BeginDrain(
+      fixture.drain_id,rateguard::supervisor::DrainCause::Requested)));
+  CHECK(fixture.engine->SealEvents()==rateguard::authority::EventSealResult::Complete);
+  CHECK(admission_server.service->SealEvents()==
+      rateguard::admission::AdmissionFinalizeResult::SealedComplete);
+  const auto snapshot=fixture.recorder->ExportSnapshotV1();
+  CHECK(std::holds_alternative<rateguard::events::EventSnapshotV1>(snapshot));
+  if(const auto* history=std::get_if<rateguard::events::EventSnapshotV1>(&snapshot)){
+    CHECK(history->complete);
+    bool authority_event=false,replica_error=false;
+    for(const auto& producer:history->producers){
+      CHECK(producer.sealed&&!producer.incomplete);
+      CHECK(producer.reserved_count==producer.published_count);
+      for(const auto& slot:producer.slots){
+        if(slot.status!=rateguard::events::SlotStatus::Published||
+           slot.event.attempt_id!=Fill<16>(0xE5))continue;
+        if(producer.owner==rateguard::events::ProducerOwner::Authority)
+          authority_event=slot.event.stage==rateguard::events::Stage::StrictDecision;
+        if(producer.owner==rateguard::events::ProducerOwner::Replica)
+          replica_error=slot.event.stage==rateguard::events::Stage::Responded&&
+              slot.event.outcome!=rateguard::events::Outcome::Allow;
+      }
+    }
+    CHECK(authority_event&&replica_error);
+  }
+}
+
+void TestMissingReplicaResponseEventStillSealsIncomplete(const std::string& policy_path){
+  RpcFixture fixture(policy_path);
+  if(!fixture.engine||!fixture.witness_state)return;
+  AuthorityNode authority_server(fixture);
+  if(!authority_server.server)return;
+  AdmissionNode admission_server(fixture,authority_server);
+  if(!admission_server.server)return;
+  WallClock adapter_clock(fixture.wall_now);
+  sec::PinnedPeerClientConfig config{
+      sec::ClientCallPurpose::AdapterToReplicaAdmission,
+      "127.0.0.1:"+std::to_string(admission_server.port),
+      fixture.adapter->registered.uri,fixture.replica->registered.uri,
+      fixture.pki.root_certificate_pem(),fixture.adapter->certificate_pem,
+      fixture.adapter->private_key_pem};
+  auto created=sec::PinnedPeerRpcClient::Create(std::move(config),fixture.registry,adapter_clock);
+  auto* adapter=std::get_if<sec::PinnedPeerRpcClient>(&created);
+  CHECK(adapter!=nullptr);
+  if(!adapter)return;
+  CHECK(std::holds_alternative<sec::ClientCallGuardPassed>(adapter->PrepareConnection(
+      std::chrono::system_clock::now()+std::chrono::seconds(5))));
+  // The durable transition exists, but the replica cannot acquire a valid
+  // event timestamp. Unlike caller uncertainty, this is an actual evidence gap.
+  fixture.witness_port->SetAfterCommit([&]{fixture.mono_clock.healthy.store(false);});
+  const auto call=adapter->CheckAdmission(StrictRequest(fixture,"zeta","list",0xE6),
+      std::chrono::system_clock::now()+std::chrono::seconds(5));
+  const auto* invoked=std::get_if<sec::Invoked<rg::AdmissionDecision>>(&call);
+  CHECK(invoked!=nullptr);
+  if(invoked&&invoked->has_transport_status()&&invoked->transport_status()->ok())
+    CHECK(invoked->raw_response().outcome()!=rg::DECISION_OUTCOME_ALLOW);
+  admission_server.Stop();
+  authority_server.Stop();
+  CHECK(fixture.gate->phase()!=rateguard::supervisor::EpochPhase::Active);
+  CHECK(admission_server.service->SealEvents()==
+      rateguard::admission::AdmissionFinalizeResult::SealedIncomplete);
+  const auto snapshot=fixture.recorder->ExportSnapshotV1();
+  CHECK(std::holds_alternative<rateguard::events::EventSnapshotV1>(snapshot));
+  if(const auto* history=std::get_if<rateguard::events::EventSnapshotV1>(&snapshot)){
+    CHECK(!history->complete);
+    bool incomplete_replica=false;
+    for(const auto& producer:history->producers){
+      if(producer.owner!=rateguard::events::ProducerOwner::Replica)continue;
+      incomplete_replica=producer.sealed&&producer.incomplete&&
+          producer.reserved_count>producer.published_count;
+    }
+    CHECK(incomplete_replica);
+  }
 }
 
 rg::CheckAdmissionRequest StrictRequest(const RpcFixture& fixture,
@@ -483,6 +563,7 @@ int main(int argc, char** argv) {
   }
   TestActualReplicaMtlSCallsAuthorityEngine(argv[1]);
   TestAdapterAdmissionEndToEnd(argv[1]);
+  TestMissingReplicaResponseEventStillSealsIncomplete(argv[1]);
   TestPeerExpiryAfterWitnessValidateAbortsBeforeDebit(argv[1]);
   TestCommitDeadlineAfterWitnessValidateAborts(argv[1]);
   if (failures != 0) return 1;
