@@ -169,8 +169,8 @@ int main(int argc, char** argv) {
   RoundTrip(root,"check_admission_request.hex",legacy,"legacy request parse compatibility");
   Check(!legacy.has_caller_deadline_mono_ns(),"legacy fixture preserved without field6");
   Check(validation::ValidateCheckAdmissionRequest(legacy,"acct-1","publish",Seq(0x10,16),Seq(0x20,32)).has_value(),"legacy semantic rejection");
-  auto zero=req;zero.set_caller_deadline_mono_ns(0);
-  Check(validation::ValidateCheckAdmissionRequest(zero,"acct-1","publish",Seq(0x10,16),Seq(0x20,32)).has_value(),"present zero rejected");
+  auto zero_deadline=req;zero_deadline.set_caller_deadline_mono_ns(0);
+  Check(validation::ValidateCheckAdmissionRequest(zero_deadline,"acct-1","publish",Seq(0x10,16),Seq(0x20,32)).has_value(),"present zero rejected");
   auto maximum=req;maximum.set_caller_deadline_mono_ns(std::numeric_limits<std::uint64_t>::max());
   Check(!validation::ValidateCheckAdmissionRequest(maximum,"acct-1","publish",Seq(0x10,16),Seq(0x20,32)).has_value(),"MAX is syntax only; service caps separately");
   Check(req.tenant_id() == "acct-1" && req.operation_id() == "publish" &&
