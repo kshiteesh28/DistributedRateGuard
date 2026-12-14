@@ -26,6 +26,55 @@ class VMRebootTests(unittest.TestCase):
         return dict(action='recover',phase='old_supervisor',error_kind='RunnerError',
                     reason='supervisor_registration_missing',native={})
 
+    def test_recovery_partial_result_projects_exact_native_error_without_private_output(self):
+        raw = dict(return_code=1,native_exit_known=True,timed_out=False,stdout_truncated=False,
+                   stderr='{"launch_error":14}\nsupervisor: launch_unavailable\nPRIVATE_KEY /private/secret\n')
+        failure = {**self.failure(),'phase':'successor_active','reason':'supervisor_exited_before_active'}
+        proof = vm.recovery_diagnostic(raw,failure)
+        self.assertTrue(vm.valid_recovery_diagnostic(proof))
+        self.assertEqual(proof['native'],dict(return_code=1,native_exit_known=True,timed_out=False,stdout_truncated=False))
+        self.assertEqual(proof['launch_error'],'ReadinessFailed')
+        self.assertEqual(proof['supervisor_error'],'launch_unavailable')
+        self.assertEqual(proof['failure'],failure)
+        self.assertNotIn('PRIVATE',json.dumps(proof))
+        self.assertNotIn('/private',json.dumps(proof))
+
+    def test_native_projection_rejects_extra_keys_unknown_codes_and_conflicting_results(self):
+        for raw in ('{"launch_error":14,"secret":"PRIVATE_KEY"}',
+                    '{"launch_error":true}', '{"launch_error":19}',
+                    'supervisor: /private/secret', 'supervisor: PRIVATE_KEY',
+                    'x' * 4097):
+            with self.subTest(raw=raw[:40]):
+                proof=vm.recovery_diagnostic(dict(stderr=raw))
+                self.assertEqual(proof['launch_error'],'unobserved')
+                self.assertEqual(proof['supervisor_error'],'unobserved')
+                self.assertNotIn('PRIVATE',json.dumps(proof))
+        proof=vm.recovery_diagnostic(dict(stderr='{"launch_error":14}\n{"launch_error":16}\nsupervisor: launch_unavailable\nsupervisor: workload_failed'))
+        self.assertEqual(proof['launch_error'],'conflicting')
+        self.assertEqual(proof['supervisor_error'],'conflicting')
+
+    def test_native_projection_schema_is_finite_and_strictly_typed(self):
+        proof=vm.recovery_diagnostic(dict(return_code=1))
+        for key,value in (('native',dict(stderr='PRIVATE_KEY')),('native',dict(return_code=True)),
+                           ('native',dict(native_exit_known=1)),('supervisor_error','PRIVATE_KEY'),
+                           ('launch_error','PRIVATE_KEY'),('failure',dict(reason='PRIVATE_KEY')),
+                           ('supervisor_error',{}),('launch_error',[])):
+            with self.subTest(key=key,value=value):
+                self.assertFalse(vm.valid_recovery_diagnostic({**proof,key:value}))
+        self.assertFalse(vm.valid_recovery_diagnostic({**proof,'stderr':'PRIVATE_KEY'}))
+
+    def test_partial_recovery_diagnostic_cannot_turn_failed_native_run_into_acceptance(self):
+        before,after,fixture,reset=self.evidence()
+        after['recovery_return_code']=1
+        after['trust_rotation']=None
+        after['recovery_diagnostic']=vm.recovery_diagnostic(dict(return_code=1,native_exit_known=True,
+            stderr='{"launch_error":14}\nsupervisor: launch_unavailable'))
+        report=vm.assess(before,after,fixture,reset)
+        self.assertEqual(report['verdict'],'UNKNOWN')
+        self.assertIn('native_recovery_or_successor_not_closed',report['blockers'])
+        self.assertIn('native_trust_rotation_unavailable',report['blockers'])
+        self.assertEqual(report['recovery_diagnostic'],after['recovery_diagnostic'])
+
     def test_guest_failure_emits_only_allowlisted_phase_kind_reason_and_native_fields(self):
         error = ValueError('PRIVATE_KEY /private/path ssh secret')
         progress = dict(phase='supervisor_finish',native=dict(return_code=1,native_exit_known=True,

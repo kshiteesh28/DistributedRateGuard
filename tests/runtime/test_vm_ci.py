@@ -369,6 +369,19 @@ class CiTests(unittest.TestCase):
         self.assertNotIn('phase',result)
         self.assertNotIn('reason',result)
 
+    def test_public_partial_recovery_diagnostic_drops_unapproved_fields(self):
+        proof=dict(native=dict(return_code=1,native_exit_known=True),failure=None,
+                   supervisor_error='launch_unavailable',launch_error='ReadinessFailed')
+        report=ci.public_reboot(dict(verdict='UNKNOWN',recovery_diagnostic=proof,stderr='PRIVATE_KEY'))
+        self.assertEqual(report['recovery_diagnostic'],proof)
+        self.assertEqual(report['verdict'],'UNKNOWN')
+        for value in ({**proof,'stderr':'PRIVATE_KEY'},{**proof,'launch_error':'PRIVATE_KEY'},
+                      {**proof,'native':dict(native_exit_known=1)},None):
+            with self.subTest(value=value):
+                result=ci.public_reboot(dict(verdict='UNKNOWN',recovery_diagnostic=value))
+                self.assertNotIn('recovery_diagnostic',result)
+                self.assertNotIn('PRIVATE',json.dumps(result))
+
     def test_public_reboot_revalidates_finite_guest_failure_without_private_output(self):
         proof = dict(action='recover',phase='old_supervisor',error_kind='RunnerError',
                      reason='supervisor_registration_missing',native=dict(return_code=1,native_exit_known=True))

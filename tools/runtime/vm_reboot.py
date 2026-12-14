@@ -48,7 +48,12 @@ GUEST_REASONS = {'unclassified','supervisor_registration_missing','supervisor_ex
     'old_supervisor_registration_identity_mismatch','diagnostic_cleanup_requires_same_root_explicit_recovery',
     'prior_supervisor_not_proven_removed','runtime_root_outside_private_parent','unix_socket_path_bound',
     'supervisor_exited_before_active','active_marker_timeout','native_manifest_phase','native_manifest_binding',
-    'supervisor_pipe_timeout','launch_journal_cap','native_close_sidecar_cap','supervisor_remove_unknown_no_retry'}
+    'supervisor_pipe_timeout','launch_journal_cap','native_close_sidecar_cap','supervisor_remove_unknown_no_retry',
+    'credential_probe_command_incomplete','credential_active_configuration_binding','credential_pretraffic_journal_cap',
+    'credential_probe_mutated_quota_or_peer_file','credential_probe_clock_binding','credential_probe_not_before_smoke_traffic',
+    'credential_probe_not_qualified','credential_positive_not_authenticated_invalid','credential_rejection_not_certificate_alert',
+    'credential_identity_evidence_missing','credential_root_or_peer_binding','credential_native_time_order',
+    'credential_digest_invalid','credential_probe_operation_must_be_unknown'}
 
 
 def valid_guest_failure(value):
@@ -72,6 +77,53 @@ def native_failure_summary(result):
     return {key: result[key] for key in ('return_code','native_exit_known','timed_out','stdout_truncated')
             if key in result and ((type(result[key]) is int and -128 <= result[key] <= 255)
                 if key == 'return_code' else type(result[key]) is bool)}
+
+
+
+# Exact source-owned supervisor errors and LaunchError ordinal order. These are
+# diagnostic observations only and never supply launch/closure acceptance.
+SUPERVISOR_ERRORS = {'unobserved','conflicting','launch_unavailable','workload_failed',
+    'recovery_blocked_unknown_or_unfenced','drain_blocked_unknown_or_unfenced',
+    'runtime_owner_failed','host_anchor_open_failed','host_anchor_create_failed',
+    'clock_qualification_failed','process_probe_failed','docker_qualification_failed',
+    'launch_journal_failed','runtime_config_mount_missing','runtime_config_replace',
+    'runtime_config_sync','runtime_config_directory_sync','runtime_config_temp',
+    'runtime_config_bound','trace_incomplete','run_timeout_bound'}
+LAUNCH_ERRORS = ('InvalidPlan','InvalidState','Busy','OwnerLost','StorageFailure','StorageUncertain',
+    'CorruptJournal','RecoveryRequired','CapacityExceeded','CreateFailed','CreateUncertain','StartFailed',
+    'StartUncertain','IdentityUnavailable','ReadinessFailed','ManifestFailed','FenceUnknown','NotFound','AllocationFailure')
+
+
+def recovery_diagnostic(result, failure=None):
+    errors, launches = set(), set()
+    raw = result.get('stderr') if type(result) is dict else None
+    if type(raw) is str and len(raw) <= 4096:
+        for line in raw.splitlines()[:64]:
+            if line.startswith('supervisor: '):
+                code = line[len('supervisor: '):]
+                if code in SUPERVISOR_ERRORS - {'unobserved','conflicting'}:
+                    errors.add(code)
+                continue
+            try:
+                value = json.loads(line)
+            except (ValueError,TypeError,RecursionError):
+                continue
+            if (type(value) is dict and set(value) == {'launch_error'} and type(value['launch_error']) is int and
+                    0 <= value['launch_error'] < len(LAUNCH_ERRORS)):
+                launches.add(LAUNCH_ERRORS[value['launch_error']])
+    def single(values):
+        return next(iter(values)) if len(values) == 1 else 'conflicting' if values else 'unobserved'
+    return dict(native=native_failure_summary(result), failure=failure if valid_guest_failure(failure) else None,
+                supervisor_error=single(errors), launch_error=single(launches))
+
+
+def valid_recovery_diagnostic(value):
+    return (type(value) is dict and set(value) == {'native','failure','supervisor_error','launch_error'} and
+        type(value['supervisor_error']) is str and value['supervisor_error'] in SUPERVISOR_ERRORS and
+        type(value['launch_error']) is str and value['launch_error'] in (*LAUNCH_ERRORS,'unobserved','conflicting') and
+        (value['failure'] is None or valid_guest_failure(value['failure'])) and
+        type(value['native']) is dict and value['native'] == native_failure_summary(value['native']) and
+        all(type(v) is int if k == 'return_code' else type(v) is bool for k,v in value['native'].items()))
 
 
 def guest_failure(action, progress, error):
@@ -629,7 +681,9 @@ def guest_main(action, config, progress=None):
             artifacts/'initial', plan, root, child, facts)
     except runtime.DriverError as error:
         current['recovery_active_error'] = str(error)
+        current['recovery_failure'] = guest_failure('recover',progress,error)
     except Exception as error:
+        current['recovery_failure'] = guest_failure('recover',progress,error)
         current['trust_rotation'] = dict(verdict='UNKNOWN', reason='credential_probe_incomplete', error_type=type(error).__name__)
     progress['phase'] = 'supervisor_finish'
     result = child.finish(timeout=180)
@@ -637,6 +691,7 @@ def guest_main(action, config, progress=None):
     persist(output / 'supervisor-result.json', result)
     current['recovery_return_code'] = result['return_code']
     current['recovery_native_exit_known'] = result.get('native_exit_known') is True
+    current['recovery_diagnostic'] = recovery_diagnostic(result,current.get('recovery_failure'))
     if result.get('native_exit_known') is True and result['return_code'] == 0 and not result['stdout_truncated'] and not result['timed_out']:
         progress['phase'] = 'successor_manifest'
         new_manifest = faults.read_manifest(root / ('epoch-' + plan['epoch_id']) / 'manifest-store/manifest.json', plan, 'CLOSED')
@@ -854,8 +909,11 @@ def assess(before, after, config, reset):
         if not before['facts'].get('tool_hashes', {}).get(name):
             gaps.append('image_bound_native_tool_missing:' + name)
     if gaps:
-        return dict(schema_version=1, verdict='UNKNOWN', scope='controlled_vm_reboot_lifecycle', blockers=gaps,
+        result = dict(schema_version=1, verdict='UNKNOWN', scope='controlled_vm_reboot_lifecycle', blockers=gaps,
                     admission_history_verdict='UNKNOWN', continuous_quota_bound='NOT_CLAIMED', cleanup_used=False)
+        if valid_recovery_diagnostic(after.get('recovery_diagnostic')):
+            result['recovery_diagnostic'] = after['recovery_diagnostic']
+        return result
     validate_pre_events(before)
     digest = verify_native_close(before, after)
     rotation = verify_trust_rotation(before, after)
