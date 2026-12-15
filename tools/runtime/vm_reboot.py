@@ -94,8 +94,118 @@ LAUNCH_ERRORS = ('InvalidPlan','InvalidState','Busy','OwnerLost','StorageFailure
     'StartUncertain','IdentityUnavailable','ReadinessFailed','ManifestFailed','FenceUnknown','NotFound','AllocationFailure')
 
 
+
+READINESS_STAGES = {'Prepare','Ready','EnableAdapters','ForwardedBarrier','GateActivate'}
+READINESS_PARTICIPANTS = {'authority','witness'} | {f'{role}{slot:02d}' for role in ('replica','adapter') for slot in range(8)}
+# Finite source-owned labels from runtime/diagnostic_code.h. No exception text.
+READINESS_CODES = set("""
+none output_setup recorder_stopped admission_measurement_missing confirmed_forwarded_capacity offer_cancelled
+observation_output_failed output_finish unexpected_workload_failure trace_admission_measurement
+control_process_not_live control_peer_credentials control_peer_uid control_peer_pid absolute_runtime_root
+activate_phase activation_binding activation_process_proof adapter adapter_replica_binding admission_service
+arrival_ns artifact_byte_limit attempt_id authority authority_client authority_engine authority_identity
+authority_incarnation authority_service boot_uuid boottime_offset_nanoseconds boottime_offset_seconds
+budget_bytes capacity certificate_aggregate certificate_registry checksum64 clock_binding clock_failed
+clock_id clock_identity clock_qualification_failed command complete config_artifact_budget config_binding
+config_json config_keys config_leaf config_leaves config_number config_participant config_role config_route
+config_routes config_size config_string config_type config_version containers control_bind control_command
+control_connect control_delegation control_directory control_endpoint control_error control_peer
+control_process control_read control_receive control_request control_response control_send control_size
+control_socket control_unauthorized cost_units create_operation_id create_private_directory
+deadline_duration_ns delegation_binding delegation_directory delegation_epoch delegation_fd
+delegation_identity delegation_linux delegation_owner delegation_peer delegation_phase destination digest
+docker_qualification_failed docker_transport_failed domain_id domain_mismatch
+drain_blocked_unknown_or_unfenced drain_phase duplicate_endpoint duplicate_option epoch_id epoch_path
+error_code event event_capacity event_plan file_changed file_open_failed file_read_failed finished gate_create
+generated header healthy history_byte_cap history_close history_create history_directory history_file
+history_path history_snapshot history_sync history_write host_anchor_clock host_anchor_create_failed
+host_anchor_deadline_overflow host_anchor_open_failed host_anchor_stat_failed image incarnation incomplete
+index initial_claim_failed invalid_clock_id invalid_clock_offsets invalid_decimal invalid_file_metadata
+invalid_file_path invalid_plan_json invalid_role invalid_signed_decimal journal_binding journal_file
+journal_header_invalid journal_header_read journal_open launch_error launch_identity_failed
+launch_journal_failed launch_plan_required launch_unavailable leaf_certificate_files linux_required
+listen_address local_certificate_file local_principal_binding local_uri manifest_digest manifest_file
+manifest_invalid max_journal_bytes measured monotonic_offset_nanoseconds monotonic_offset_seconds mount_bound
+namespace_device namespace_inode nonroot_supervisor_required observation_file observer_pidns_device
+observer_pidns_inode offered_capacity offered_publish opaque_context operation_id option_value ordinal outcome
+owner participant participant_id plan_key_missing plan_keys plan_roster_bound plan_schema plan_string
+planned_bytes policy_binding policy_digest policy_digest_binding policy_file policy_load
+prepare_manifest_phase prepare_phase private_key_file probe_binding process_probe_failed producer
+producer_attach published_count read_only_mounts readiness_stage ready_phase
+recovery_blocked_unknown_or_unfenced replica replica_binding replica_incarnation replica_index replica_slot
+reserved_count role root_certificate_file routes rpc_listen run_phase run_start run_timeout_bound
+runtime_config_bound runtime_config_directory_sync runtime_config_mount_missing runtime_config_replace
+runtime_config_sync runtime_config_temp runtime_error runtime_exception runtime_owner_failed sample_adapter
+schema_version seal_checksum64 sealed self_manifest_binding self_process_binding self_stat_bound
+self_stat_invalid sequence server_credentials server_credentials_binding slot_bound slot_id source stage
+start_ns state status stop_phase successor_requires_recovery supervisor_pid supervisor_start_ticks
+supervisor_uid tenant_id timestamp_ns trace_ambiguous_route trace_attempt trace_context trace_cost_or_capacity
+trace_empty_partition trace_incomplete trace_line trace_number trace_order trace_route trace_schema trace_slot
+trace_stopped trusted_context trusted_current_clock_plan_required type unknown_option unsafe_private_directory
+upstream_address upstream_uri usage wall_clock_untrusted witness witness_client witness_delegation_required
+witness_genesis witness_journal witness_server witness_start witness_state workload_failed workload_start
+workload_trace_file
+""".split())
+AUTHORITY_DRAIN_REASONS = ('None', 'EventPublicationFailure', 'VersionExhausted', 'EventReservationFailure', 'RequestFingerprintFailure', 'ValidateUnresolved', 'ValidateRejected', 'PermitMismatch', 'EligibilityAbortFailure', 'AllocationAbortFailure', 'StateImageMismatch', 'BucketMathIntegrityFailure', 'StateHashFailure', 'PayloadHashFailure', 'FingerprintFailure', 'PermitFingerprintMismatch', 'PrecommitAbortFailure', 'CommitNotApplied', 'WitnessCommitFailure', 'ReceiptMismatch', 'AfterAckEventFailure', 'AfterAckCancelled', 'AfterAckClockFailure', 'AfterAckDeadline', 'AfterAckGateClosed', 'ReconcileReceiptMissing', 'ReconcileReceiptMismatch', 'ReconcileUnexpectedReceipt', 'Unclassified', 'StateUnavailable', 'AfterAckEligibilityFailure', 'TimeoutResolutionFailure')
+READINESS_HEALTH = {'clock_healthy','wall_healthy','recorder_stopped','witness_healthy','engine_draining',
+                    'workload_failed','connection_attempted','connection_prepared'}
+
+
+def readiness_diagnostic(value):
+    if type(value) is not dict:
+        return None
+    result = {}
+    if type(value.get('readiness_stage')) is str and value['readiness_stage'] in READINESS_STAGES:
+        result['readiness_stage'] = value['readiness_stage']
+    if type(value.get('control_error')) is str and value['control_error'] in READINESS_CODES:
+        result['control_error'] = value['control_error']
+    if not result:
+        return None
+    for key in ('error_code','failure_code','failure_detail'):
+        if type(value.get(key)) is str and value[key] in READINESS_CODES:
+            result[key] = value[key]
+    if type(value.get('participant')) is str and value['participant'] in READINESS_PARTICIPANTS:
+        result['participant'] = value['participant']
+    for key in ('role','native_reason','native_disposition'):
+        if type(value.get(key)) is int and 0 <= value[key] <= (3 if key == 'role' else 255):
+            result[key] = value[key]
+    for key in ('healthy','finished'):
+        if type(value.get(key)) is bool:
+            result[key] = value[key]
+    health = value.get('health_flags')
+    if type(health) is dict:
+        clean = {key:health[key] for key in READINESS_HEALTH if type(health.get(key)) is bool}
+        if clean:
+            result['health_flags'] = clean
+    authority = value.get('authority_drain')
+    if type(authority) is dict:
+        clean = {}
+        code = authority.get('reason_code')
+        if type(code) is int and 0 <= code < len(AUTHORITY_DRAIN_REASONS) and authority.get('reason') == AUTHORITY_DRAIN_REASONS[code]:
+            clean.update(reason_code=code,reason=AUTHORITY_DRAIN_REASONS[code])
+        if type(authority.get('witness_failure_present')) is bool:
+            clean['witness_failure_present'] = authority['witness_failure_present']
+        for key in ('witness_error','witness_commitment','witness_stage','before_send_250us','response_250us','after_response_250us'):
+            if type(authority.get(key)) is int and 0 <= authority[key] <= 255:
+                clean[key] = authority[key]
+        if clean:
+            result['authority_drain'] = clean
+    witness = value.get('witness_drain')
+    if type(witness) is dict:
+        clean = {key:witness[key] for key in ('stage','error') if type(witness.get(key)) is int and 0 <= witness[key] <= 255}
+        if clean:
+            result['witness_drain'] = clean
+    return result
+
+
+def valid_readiness_diagnostics(value):
+    return (type(value) is list and len(value) <= 8 and
+            all(type(item) is dict and item == readiness_diagnostic(item) for item in value))
+
+
 def recovery_diagnostic(result, failure=None):
     errors, launches = set(), set()
+    readiness = []
     raw = result.get('stderr') if type(result) is dict else None
     if type(raw) is str and len(raw) <= 4096:
         for line in raw.splitlines()[:64]:
@@ -111,14 +221,18 @@ def recovery_diagnostic(result, failure=None):
             if (type(value) is dict and set(value) == {'launch_error'} and type(value['launch_error']) is int and
                     0 <= value['launch_error'] < len(LAUNCH_ERRORS)):
                 launches.add(LAUNCH_ERRORS[value['launch_error']])
+            observed = readiness_diagnostic(value)
+            if observed is not None and observed not in readiness and len(readiness) < 8:
+                readiness.append(observed)
     def single(values):
         return next(iter(values)) if len(values) == 1 else 'conflicting' if values else 'unobserved'
     return dict(native=native_failure_summary(result), failure=failure if valid_guest_failure(failure) else None,
-                supervisor_error=single(errors), launch_error=single(launches))
+                supervisor_error=single(errors), launch_error=single(launches), readiness=readiness)
 
 
 def valid_recovery_diagnostic(value):
-    return (type(value) is dict and set(value) == {'native','failure','supervisor_error','launch_error'} and
+    return (type(value) is dict and set(value) == {'native','failure','supervisor_error','launch_error','readiness'} and
+        valid_readiness_diagnostics(value['readiness']) and
         type(value['supervisor_error']) is str and value['supervisor_error'] in SUPERVISOR_ERRORS and
         type(value['launch_error']) is str and value['launch_error'] in (*LAUNCH_ERRORS,'unobserved','conflicting') and
         (value['failure'] is None or valid_guest_failure(value['failure'])) and

@@ -4,6 +4,7 @@ import base64
 import contextlib
 import io
 import queue
+import re
 import hashlib
 import json
 import importlib.util
@@ -38,6 +39,57 @@ class VMRebootTests(unittest.TestCase):
         self.assertEqual(proof['failure'],failure)
         self.assertNotIn('PRIVATE',json.dumps(proof))
         self.assertNotIn('/private',json.dumps(proof))
+
+    def test_readiness_failure_identifies_fixed_role_and_control_cause(self):
+        rejected=dict(control_error='control_process_not_live',participant='authority',native_reason=17,native_disposition=3)
+        failed=dict(readiness_stage='Prepare',error_code='control_response')
+        stderr='\n'.join(json.dumps(row) for row in (rejected,failed,dict(launch_error=14)))+'\nsupervisor: launch_unavailable'
+        proof=vm.recovery_diagnostic(dict(return_code=1,native_exit_known=True,stderr=stderr))
+        self.assertEqual(proof['readiness'],[rejected,failed])
+        self.assertTrue(vm.valid_recovery_diagnostic(proof))
+        self.assertEqual(proof['launch_error'],'ReadinessFailed')
+
+    def test_readiness_projection_preserves_typed_health_and_known_drain_only(self):
+        source=dict(readiness_stage='Ready',role=0,healthy=False,finished=False,
+                    health_flags=dict(clock_healthy=True,engine_draining=True,private='PRIVATE_KEY'),
+                    authority_drain=dict(reason_code=18,reason='WitnessCommitFailure',witness_failure_present=True,
+                         witness_error=17,witness_commitment=1,witness_stage=8,response_250us=46,private='PRIVATE_KEY'),
+                    witness_drain=dict(stage=1,error=2),failure_code='none',failure_detail='runtime_exception',
+                    stderr='PRIVATE_KEY',policy_digest='PRIVATE_KEY',trace_progress={'tenant':'PRIVATE_KEY'})
+        projection=vm.readiness_diagnostic(source)
+        self.assertEqual(projection['authority_drain']['reason'],'WitnessCommitFailure')
+        self.assertEqual(projection['health_flags'],dict(clock_healthy=True,engine_draining=True))
+        self.assertEqual(projection['witness_drain'],dict(stage=1,error=2))
+        self.assertNotIn('PRIVATE',json.dumps(projection))
+        self.assertTrue(vm.valid_readiness_diagnostics([projection]))
+        self.assertFalse(vm.valid_readiness_diagnostics([source]))
+
+    def test_readiness_public_contract_rejects_unregistered_labels_types_and_extra_fields(self):
+        good=dict(readiness_stage='Ready',role=0,healthy=False)
+        for key,value in (('readiness_stage','PRIVATE_KEY'),('role',True),('role',4),('healthy',0),
+                          ('participant','tenant_PRIVATE'),('control_error','PRIVATE_KEY'),
+                          ('error_code','PRIVATE_KEY'),('native_reason',256),
+                          ('health_flags',dict(clock_healthy=1)),
+                          ('authority_drain',dict(reason_code=18,reason='PRIVATE_KEY')),
+                          ('witness_drain',dict(stage=True)),('stderr','PRIVATE_KEY')):
+            with self.subTest(key=key,value=value):
+                self.assertFalse(vm.valid_readiness_diagnostics([{**good,key:value}]))
+        self.assertFalse(vm.valid_readiness_diagnostics([good]*9))
+        self.assertFalse(vm.valid_readiness_diagnostics({}))
+
+    def test_readiness_projection_is_deduplicated_and_bounded_to_first_eight_records(self):
+        rows=[dict(control_error='control_response',participant=f'replica{i:02d}') for i in range(8)]
+        rows.extend((rows[0],dict(control_error='control_response',participant='authority')))
+        proof=vm.recovery_diagnostic(dict(stderr='\n'.join(json.dumps(row) for row in rows)))
+        self.assertEqual(proof['readiness'],rows[:8])
+        self.assertTrue(vm.valid_recovery_diagnostic(proof))
+
+    def test_native_label_allowlists_match_source_owned_definitions(self):
+        labels=set(re.findall(r'"([A-Za-z0-9_]+)"',(ROOT/'src/runtime/diagnostic_code.h').read_text()))
+        self.assertEqual(vm.READINESS_CODES,labels)
+        header=(ROOT/'src/authority/authority_engine.h').read_text()
+        body=re.search(r'enum class AuthorityDrainReason[^\{]+\{([^}]+)',header,re.S).group(1)
+        self.assertEqual(vm.AUTHORITY_DRAIN_REASONS,tuple(re.findall(r'\b[A-Za-z][A-Za-z0-9]+\b',body)))
 
     def test_native_projection_rejects_extra_keys_unknown_codes_and_conflicting_results(self):
         for raw in ('{"launch_error":14,"secret":"PRIVATE_KEY"}',

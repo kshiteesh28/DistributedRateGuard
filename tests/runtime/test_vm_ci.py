@@ -371,7 +371,7 @@ class CiTests(unittest.TestCase):
 
     def test_public_partial_recovery_diagnostic_drops_unapproved_fields(self):
         proof=dict(native=dict(return_code=1,native_exit_known=True),failure=None,
-                   supervisor_error='launch_unavailable',launch_error='ReadinessFailed')
+                   supervisor_error='launch_unavailable',launch_error='ReadinessFailed',readiness=[])
         report=ci.public_reboot(dict(verdict='UNKNOWN',recovery_diagnostic=proof,stderr='PRIVATE_KEY'))
         self.assertEqual(report['recovery_diagnostic'],proof)
         self.assertEqual(report['verdict'],'UNKNOWN')
@@ -381,6 +381,19 @@ class CiTests(unittest.TestCase):
                 result=ci.public_reboot(dict(verdict='UNKNOWN',recovery_diagnostic=value))
                 self.assertNotIn('recovery_diagnostic',result)
                 self.assertNotIn('PRIVATE',json.dumps(result))
+
+    def test_public_readiness_projection_revalidates_nested_labels_and_types(self):
+        readiness=dict(control_error='control_process_not_live',participant='witness',native_reason=17,native_disposition=3)
+        proof=dict(native=dict(return_code=1,native_exit_known=True),failure=None,
+                   supervisor_error='launch_unavailable',launch_error='ReadinessFailed',readiness=[readiness])
+        result=ci.public_reboot(dict(verdict='UNKNOWN',recovery_diagnostic=proof))
+        self.assertEqual(result['recovery_diagnostic']['readiness'],[readiness])
+        for row in ({**readiness,'stderr':'PRIVATE_KEY'},{**readiness,'participant':'PRIVATE_KEY'},
+                    {**readiness,'native_reason':True},{'readiness_stage':'PRIVATE_KEY'}):
+            with self.subTest(row=row):
+                projected=ci.public_reboot(dict(verdict='UNKNOWN',recovery_diagnostic={**proof,'readiness':[row]}))
+                self.assertNotIn('recovery_diagnostic',projected)
+                self.assertNotIn('PRIVATE',json.dumps(projected))
 
     def test_public_reboot_revalidates_finite_guest_failure_without_private_output(self):
         proof = dict(action='recover',phase='old_supervisor',error_kind='RunnerError',
