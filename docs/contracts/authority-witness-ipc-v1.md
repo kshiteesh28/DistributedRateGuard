@@ -16,3 +16,10 @@ Concrete implemented interfaces are recorded in [LLD15 §25](../LLD.md#25-strict
 
 **Component qualification:** [RG008-A](../evidence/RG-008-A.md), source `40072f6616e8924e088583202531f74efdb6ad07`, Linux run46706958647 passed both clean builds and all sanitizer lanes. This does not qualify full deployment or release gates.
 
+
+
+## Timeout continuity operation — candidate revision3
+
+Wireopcode5 ResolveTimedOutCommit carries the exact permit token and immutable commit; unknown opcode6 remains invalid. Existing QueryAck is accounting-only and cannot resume service. Opcode5 success requires the exact committed server permit/receipt, no committing slot, live expected postimage/version/hash and last transition, no pending append, exact writer ACK and non-draining writer/state. It never writes, heals or clears drain. Local stage+LinuxProcessProbeFailure::DeadlineExpired metadata is not transmitted in two-byte wire failures; remote messages cannot forge eligibility.
+
+Authority may issue exactly one such query under a separate fresh checked20ms accounting-cleanup deadline after a typed local postresponse deadline failure. Original Commit/client waits and original caller bound stay unchanged. Busy/uncertain state and lease remain held; success returns the original caller a Committed deadline error, never ALLOW. Failure or absent proof drains irreversibly. No Commit retry/refund/epoch reset occurs. LLD24§33 and independent pending-image/draining-writer tests govern this pre-release addition; all exact-source/image participants require a fresh fenced epoch. No numerical or native acceptance is claimed here.

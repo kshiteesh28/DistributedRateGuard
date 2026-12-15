@@ -1,6 +1,6 @@
 # DistributedRateGuard — Low-Level Design
 
-**Revision:** 23 · **Date:** 2026-12-14 UTC · **Status:** Proposed design with component implementations; strict RPC and trusted adapter qualification have separate evidence; full runtime/deployment and release gates remain open
+**Revision:** 24 · **Date:** 2026-12-14 UTC · **Status:** Proposed design with component implementations; strict RPC and trusted adapter qualification have separate evidence; full runtime/deployment and release gates remain open
 **Current source branch:** `feature/distributed-rateguard`; layout contract on `feature/RG-006-epoch-artifact-layout`
 **Binding sources:** [PRD revision 8](PRD.md), [SRD revision 5](SRD.md)
 **Architecture input:** [proposed HLD revision 5](HLD.md), delivered with this LLD.
@@ -871,7 +871,7 @@ Requirements supported include PRD-002/007/009/024/025, FR-002/003/007/008/009/0
 | Class and concrete source | Owner and lifetime | Contract |
 |---|---|---|
 | `AuthorityEngine` / `src/authority/authority_engine.{h,cpp}` | One authority process; preloaded immutable policy and one private tenant state/mutex per configured tenant | `Create` imports the supervisor's persisted JournalHeader, verified clock identity, real EpochGate, nonzero supervisor drain-operation ID, mandatory IStateWitness and Authority-owned event producer. Epoch/policy/owner mismatches reject construction. It never activates a gate. |
-| `IStateWitness` / `src/authority/witness_port.h` | Borrowed by engine; must outlive it | `Validate`, `Commit`, `QueryAck`, `Abort` are typed noexcept ports. A durable receipt proves its bound transaction, not ALLOW or forwarding permission. |
+| `IStateWitness` / `src/authority/witness_port.h` | Borrowed by engine; must outlive it | `Validate`, `Commit`, `QueryAck`, `Abort` and the separate read-only `ResolveTimedOutCommit` (§33) are typed noexcept ports. A durable receipt proves its bound transaction, not ALLOW or forwarding permission. |
 | `LocalWitnessClient` / `src/authority/local_witness_client.{h,cpp}` | Authority-owned; shared clock/probe outlive client | Implements port over one bounded Unix connection per call. Supervisor-provisioned socket path, epoch binding and expected server UID/process identity are immutable. No automatic Commit retry. |
 | `WitnessServer` / `src/supervisor/witness_server.{h,cpp}` | Supervisor-owned; owns four joined workers, one acceptor, bounded descriptors and permit cache; RuntimeOwner, clock and process probe outlive it | Owns a shared real WitnessStateMachine in the supervisor process. `Create/Start/Stop` never activate or fence an epoch. Start is one-shot; uncertain shutdown cannot authorize reset. |
 | `witness_ipc_v1` / `src/supervisor/witness_wire.{h,cpp}` | Stateless codec | Version1, network-order fixed32-byte header, bounded16KiB packet, correlation ID, absolute common-clock deadline and typed Validate/Commit/QueryAck/Abort payloads. Unknown/malformed/oversized messages reject. |
@@ -1103,3 +1103,18 @@ The engine still samples server CLOCK_MONOTONIC for refill and the actual logica
 
 
 Deployment compatibility for §32.5: protobuf field addition is binary-readable but not semantically compatible with legacy servers that ignore it. Activate only a newly fenced epoch whose registered participants all use the new exact source/image and byte-pinned tools. Mixed/legacy serving cannot qualify readiness. Absence/zero rejection and unchanged propagation are required independent tests; rollout cannot silently rely on older transport-only enforcement.
+
+
+## 33. Timeout-only accounting resolution — revision24
+
+Selected candidate implementation; native qualification remains pending. PRD8/SRD5 unchanged. FR-006 permits committed/unresolved caller results; D5/FR-008/022 require drain on authority/identity/integrity failure. This section supersedes unconditional postcommit-timeout drain ONLY under the proof below. Existing accounting-only QueryAck/Reconcile never authorizes serving or reopening DRAINING.
+
+Original Commit completion and replica authority wait remain20ms (the latter capped by original caller budget); adapter deadline remains50ms. A positively classified local DeadlineExpired with Possible commitment may enter ONE separate accounting-only operation under fresh checked absolute Now+20ms. Total server bookkeeping may outlive the client. This does not renew Commit or extend caller waiting. Generic OwnershipFailure/stage10, missing classification, actual identity/integrity/clock failure, overflow, shutdown or an already-draining epoch cannot qualify.
+
+Retain exact immutable commit, permit/token, tenant busy reservation and CommitLease through resolution; no same-tenant successor, authority mutex over IPC, Commit retry, loop, new sequence/attempt, refund or reclamation. Existing bounded pending/tenant caps apply; at most one resolution per transition.
+
+NEW read-only ResolveTimedOutCommit(permit_token,immutable commit,cleanup_deadline) is distinct from QueryAck. Fresh UID/PID/start/epoch/common-clock checks apply before/after IPC. In existing permit→state lock order, require exact committed permit/fingerprint/payload/receipt, no committing/pending/append, exact last transition/version, expected image==commit.after and matching new_state_hash, exact Durable writer ACK, and writer+state non-draining through final proof check. It must never append, apply, repair, replay or clear drain. Durable ACK alone, pending publication, newer/different image or any draining object cannot return ContinuityConfirmed.
+
+Only fresh exact ContinuityConfirmed permits authority to recheck its unchanged poststate/hash, clock, epoch and gate, clear uncertain bookkeeping and release busy/lease. The original attempt returns Committed timeout/dependency error NEVER StrictDecision/ALLOW, even if caller deadline remains future. Later NEW attempts can proceed. Unknown/NotFound, stale or missing proof, mismatch, identity/clock/I/O failure, cleanup expiry or any drain takes the existing fail-closed epoch-drain path. No already-drained object resumes.
+
+Independent tests must reject Durable-before-image-publication and Durable-while-draining, preserve one debit/version and original failed response, block same-tenant successors through proof, enforce one nonrenewed cleanup budget and no Commit retry, reject forged/missing proof and non-timeout identity reasons, and cover overflow/shutdown. Require fresh fenced same-source/image participants, updated wire/decoder contracts, normal/SAN/native tests and unchanged original-deadline/numerical gates. Bounded model evidence is not a universal proof. No new release acceptance is claimed.
