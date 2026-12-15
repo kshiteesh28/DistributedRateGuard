@@ -148,10 +148,12 @@ class DirectWitness final : public IStateWitness {
     WitnessReceipt receipt{id.binding, id.tenant_id, id.version, id.request_fingerprint,
                            id.payload_hash, ack.journal_index(), ack.record_hash()};
     std::function<void()> after_ack;
+    std::optional<platform::LinuxProcessReason> typed_timeout;
     {
       std::lock_guard lock(mutex_);
       permits_.erase(permit.token);
       after_ack = std::move(after_next_ack_);
+      typed_timeout=std::exchange(timeout_next_ack_,std::nullopt);
       if (lose_next_ack_) {
         lose_next_ack_ = false;
         return WitnessFailure{w::Error::IoFailure, contract::Commitment::Possible,
@@ -159,7 +161,36 @@ class DirectWitness final : public IStateWitness {
       }
     }
     if (after_ack) after_ack();
+    if(typed_timeout){
+      WitnessFailure failure{w::Error::TimedOut,contract::Commitment::Possible,
+          WitnessFailureStage::AfterResponseIdentity};
+      failure.process_failure_reason=typed_timeout;
+      return failure;
+    }
     return receipt;
+  }
+
+  WitnessResult<WitnessReceipt> ResolveTimedOutCommit(const WitnessPermit& permit,
+      const w::StrictCommit& commit,platform::MonoNanos deadline,
+      const std::atomic_bool& cancelled) noexcept override{
+    std::function<void()> before;
+    {
+      std::lock_guard lock(mutex_);
+      ++resolve_calls_;last_resolve_deadline_=deadline.value;
+      last_resolve_cancelled_=cancelled.load();
+      before=std::move(before_next_resolve_);
+    }
+    if(before)before();
+    const auto fingerprint=w::RequestFingerprint(commit.request);
+    const auto* expected=std::get_if<w::Digest>(&fingerprint);
+    if(permit.token==0||!expected||permit.fingerprint!=*expected)
+      return WitnessFailure{w::Error::FingerprintConflict,contract::Commitment::Possible};
+    const auto proof=machine_.ResolveTimedOutCommit(commit);
+    const auto* ack=std::get_if<w::DurableAck>(&proof);
+    if(!ack)return WitnessFailure{std::get<w::Error>(proof),contract::Commitment::Possible};
+    const auto& id=ack->identity();
+    return WitnessReceipt{id.binding,id.tenant_id,id.version,id.request_fingerprint,
+        id.payload_hash,ack->journal_index(),ack->record_hash()};
   }
 
   WitnessResult<WitnessQuery> QueryAck(const w::StrictCommit& commit,
@@ -249,6 +280,21 @@ class DirectWitness final : public IStateWitness {
     std::lock_guard lock(mutex_);
     lose_next_ack_ = true;
   }
+  void TimeoutNextAck(platform::LinuxProcessReason reason) noexcept{
+    std::lock_guard lock(mutex_);timeout_next_ack_=reason;
+  }
+  void BeforeNextResolve(std::function<void()> hook){
+    std::lock_guard lock(mutex_);before_next_resolve_=std::move(hook);
+  }
+  int resolve_calls() const noexcept{
+    std::lock_guard lock(mutex_);return resolve_calls_;
+  }
+  std::uint64_t resolve_deadline() const noexcept{
+    std::lock_guard lock(mutex_);return last_resolve_deadline_;
+  }
+  bool resolve_cancelled() const noexcept{
+    std::lock_guard lock(mutex_);return last_resolve_cancelled_;
+  }
   void FailNextValidateWithDraining() noexcept {
     std::lock_guard lock(mutex_);
     fail_next_validate_draining_ = true;
@@ -277,6 +323,11 @@ class DirectWitness final : public IStateWitness {
   std::uint64_t next_token_{1};
   std::function<void()> after_next_ack_;
   std::function<void()> before_next_commit_,after_next_validate_;
+  std::function<void()> before_next_resolve_;
+  std::optional<platform::LinuxProcessReason> timeout_next_ack_;
+  std::uint64_t last_resolve_deadline_{};
+  bool last_resolve_cancelled_{};
+  int resolve_calls_{};
   std::uint64_t last_commit_deadline_{},last_abort_deadline_{},last_validate_deadline_{};
   bool last_commit_cancelled_{},last_abort_cancelled_{},last_validate_cancelled_{};
   bool lose_next_validate_{false},fail_next_abort_{false};
@@ -1014,6 +1065,70 @@ void TestSameTenantRemainsReservedDuringOwnedCompletion() {
   CHECK(!fixture.engine->draining());
 }
 
+void TestTimeoutAccountingResolutionNeverReturnsAdmission() {
+  Fixture fixture;
+  if(!fixture.engine)return;
+  std::atomic_bool cancelled{false};
+  fixture.witness_port->TimeoutNextAck(platform::LinuxProcessReason::DeadlineExpired);
+  fixture.witness_port->AfterNextAck([&]{fixture.clock.now.store(25'000'100ULL);});
+  bool same_tenant_blocked=false;
+  fixture.witness_port->BeforeNextResolve([&]{
+    const auto nested=fixture.engine->CheckTrusted(Request("tenant-a","read",72),
+        platform::MonoNanos{50'000'100ULL},cancelled);
+    const auto* error=std::get_if<ServiceError>(&nested);
+    same_tenant_blocked=error&&error->category==contract::ErrorCategory::Capacity&&
+        error->commitment==contract::Commitment::NotCommitted;
+    fixture.clock.now.store(25'000'101ULL);
+  });
+  const auto result=fixture.engine->CheckTrusted(Request("tenant-a","read",71),
+      platform::MonoNanos{50'000'100ULL},cancelled);
+  CHECK(std::holds_alternative<ServiceError>(result));
+  if(const auto* error=std::get_if<ServiceError>(&result)){
+    CHECK(error->code==contract::ErrorCode::DeadlineExceeded);
+    CHECK(error->commitment==contract::Commitment::Committed);
+  }
+  CHECK(same_tenant_blocked);
+  CHECK(!fixture.engine->draining());
+  CHECK(fixture.witness_port->commit_calls()==1&&fixture.witness_port->resolve_calls()==1);
+  CHECK(fixture.witness_port->commit_deadline()==20'000'100ULL);
+  CHECK(fixture.witness_port->resolve_deadline()==45'000'100ULL);
+  CHECK(!fixture.witness_port->resolve_cancelled());
+  const auto image=fixture.witness_state->ExpectedImage("tenant-a");
+  if(const auto* value=std::get_if<w::BucketImage>(&image))
+    CHECK(value->version==1&&value->balance_subunits==1'000'000'000ULL);
+  else CHECK(false);
+  const auto next=fixture.engine->CheckTrusted(Request("tenant-a","read",73),
+      platform::MonoNanos{50'000'100ULL},cancelled);
+  CHECK(std::holds_alternative<StrictDecision>(next));
+  if(const auto* decision=std::get_if<StrictDecision>(&next))CHECK(decision->version==2);
+  CHECK(fixture.witness_port->commit_calls()==2&&fixture.witness_port->resolve_calls()==1);
+}
+
+void TestTimeoutResolutionCannotRelabelIdentityOrRenewItsBudget() {
+  for(const bool identity_failure:{false,true}){
+    Fixture fixture;
+    if(!fixture.engine)continue;
+    std::atomic_bool cancelled{false};
+    fixture.witness_port->TimeoutNextAck(identity_failure?
+        platform::LinuxProcessReason::PidReused:platform::LinuxProcessReason::DeadlineExpired);
+    fixture.witness_port->AfterNextAck([&]{fixture.clock.now.store(20'000'100ULL);});
+    fixture.witness_port->BeforeNextResolve([&]{fixture.clock.now.store(40'000'100ULL);});
+    const auto result=fixture.engine->CheckTrusted(Request("tenant-a","read",74),
+        platform::MonoNanos{50'000'100ULL},cancelled);
+    CHECK(std::holds_alternative<ServiceError>(result));
+    CHECK(fixture.engine->draining());
+    CHECK(fixture.witness_port->commit_calls()==1);
+    CHECK(fixture.witness_port->resolve_calls()==(identity_failure?0:1));
+    CHECK(fixture.engine->drain_status().reason==(identity_failure?
+        AuthorityDrainReason::WitnessCommitFailure:AuthorityDrainReason::TimeoutResolutionFailure));
+    if(identity_failure){
+      const auto diagnostic=fixture.engine->drain_status();
+      CHECK(diagnostic.witness_failure&&diagnostic.witness_failure->process_failure_reason==
+          platform::LinuxProcessReason::PidReused);
+    }
+  }
+}
+
 void TestDrainDiagnosticPublicationIsCoherent() {
   Fixture fixture;
   if (!fixture.engine) return;
@@ -1070,6 +1185,8 @@ int main() {
   TestCompletionOverflowAndCleanupFailureRemainFailClosed();
   TestInternalCompletionDeadlineIsNotRenewed();
   TestSameTenantRemainsReservedDuringOwnedCompletion();
+  TestTimeoutAccountingResolutionNeverReturnsAdmission();
+  TestTimeoutResolutionCannotRelabelIdentityOrRenewItsBudget();
   TestDrainDiagnosticPublicationIsCoherent();
   if (failures != 0) std::cerr << failures << " authority engine checks failed\n";
   return failures == 0 ? 0 : 1;

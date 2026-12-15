@@ -491,6 +491,9 @@ namespace rateguard::runtime {
             authority_drain["before_send_250us"]=static_cast<unsigned>(drain.witness_failure->before_send_250us);
             authority_drain["response_250us"]=static_cast<unsigned>(drain.witness_failure->response_250us);
             authority_drain["after_response_250us"]=static_cast<unsigned>(drain.witness_failure->after_response_250us);
+            if(drain.witness_failure->process_failure_reason)
+              authority_drain["witness_process_failure_reason"]=
+                  static_cast<unsigned>(*drain.witness_failure->process_failure_reason);
           }
         }
         nlohmann::json witness_drain = nullptr;

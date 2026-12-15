@@ -147,6 +147,7 @@ class JournalWitnessAdapter final : public auth::IStateWitness {
     commit_deadline=deadline.value;
     commit_cancelled=cancelled.load();
     observed_commit_ns=commit.commit_ns;
+    attempted_commit=commit;
     if(reentrant_engine) {
       const std::atomic_bool nested_cancelled{false};
       const auto nested=reentrant_engine->CheckTrusted({"tenant-a","read",Fill<16>(0xef)},deadline,nested_cancelled);
@@ -158,8 +159,16 @@ class JournalWitnessAdapter final : public auth::IStateWitness {
     if (found == reservations_.end())
       return auth::WitnessFailure{w::Error::StateMismatch, contract::Commitment::NotCommitted};
     auto result = machine_.Commit(found->second, commit, deadline);
-    if (auto* error = std::get_if<w::Error>(&result))
+    if (auto* error = std::get_if<w::Error>(&result)) {
+      if(timeout_masks_remote_error&&timed_out_probe_reason) {
+        if(clock_hook&&after_ack_time)clock_hook->Set(after_ack_time);
+        auth::WitnessFailure failure{w::Error::TimedOut,contract::Commitment::Possible,
+            auth::WitnessFailureStage::AfterResponseIdentity};
+        failure.process_failure_reason=timed_out_probe_reason;
+        return failure;
+      }
       return auth::WitnessFailure{*error, contract::Commitment::Possible};
+    }
     const auto& ack = std::get<w::DurableAck>(result);
     auth::WitnessReceipt receipt{commit.request.binding, commit.request.tenant_id,
         commit.request.version, ack.identity().request_fingerprint, ack.payload_hash(),
@@ -170,6 +179,12 @@ class JournalWitnessAdapter final : public auth::IStateWitness {
     if(clock_hook&&after_ack_time)clock_hook->Set(after_ack_time);
     if(cancel_after_ack&&caller_cancel)caller_cancel->store(true);
     if(unhealthy_after_ack&&clock_hook)clock_hook->healthy.store(false);
+    if(timed_out_probe_reason) {
+      auth::WitnessFailure failure{w::Error::TimedOut,contract::Commitment::Possible,
+          auth::WitnessFailureStage::AfterResponseIdentity};
+      failure.process_failure_reason=timed_out_probe_reason;
+      return failure;
+    }
     if(fail_after_ack)return auth::WitnessFailure{*fail_after_ack,contract::Commitment::Possible};
     if (lose_next_commit_ack.exchange(false))
       return auth::WitnessFailure{w::Error::TimedOut, contract::Commitment::Possible};
@@ -195,6 +210,39 @@ class JournalWitnessAdapter final : public auth::IStateWitness {
         ack.identity().version, ack.identity().request_fingerprint, ack.payload_hash(),
         ack.journal_index(), ack.record_hash()};
     return auth::WitnessQuery{auth::WitnessQueryState::Durable, receipt};
+  }
+
+  auth::WitnessResult<auth::WitnessReceipt> ResolveTimedOutCommit(
+      const auth::WitnessPermit& permit,const w::StrictCommit& commit,
+      plat::MonoNanos deadline,const std::atomic_bool& cancelled) noexcept override {
+    ++resolve_calls;
+    resolve_deadline=deadline.value;
+    resolve_cancelled=cancelled.load();
+    if(!SameRequest(permit.request,commit.request))
+      return auth::WitnessFailure{w::Error::FingerprintConflict,contract::Commitment::Possible};
+    if(reentrant_engine) {
+      const std::atomic_bool nested_cancelled{false};
+      const auto nested=reentrant_engine->CheckTrusted({"tenant-a","read",Fill<16>(0xee)},deadline,nested_cancelled);
+      const auto* error=std::get_if<contract::ServiceError>(&nested);
+      resolve_same_tenant_blocked=error&&error->category==contract::ErrorCategory::Capacity&&
+          error->commitment==contract::Commitment::NotCommitted;
+    }
+    if(clock_hook&&resolve_time)clock_hook->Set(resolve_time);
+    if(cancel_during_resolve&&caller_cancel)caller_cancel->store(true);
+    if(drain_during_resolve)(void)drain_during_resolve->BeginDrain(Fill<16>(0xad),sup::DrainCause::Requested);
+    if(fail_resolve)return auth::WitnessFailure{w::Error::IoFailure,contract::Commitment::Possible};
+    // This is deliberately NOT QueryAck. The production state machine must
+    // establish its exact live post-image; a bare durable storage ACK is weaker.
+    auto result=machine_.ResolveTimedOutCommit(commit);
+    if(const auto* error=std::get_if<w::Error>(&result))
+      return auth::WitnessFailure{*error,contract::Commitment::Possible};
+    const auto& ack=std::get<w::DurableAck>(result);
+    auth::WitnessReceipt receipt{commit.request.binding,commit.request.tenant_id,
+        commit.request.version,ack.identity().request_fingerprint,ack.payload_hash(),
+        ack.journal_index(),ack.record_hash()};
+    if(corrupt_resolution_receipt)++receipt.version;
+    if(unhealthy_after_resolve&&clock_hook)clock_hook->healthy.store(false);
+    return receipt;
   }
 
   auth::WitnessResult<std::monostate> Abort(
@@ -226,9 +274,15 @@ class JournalWitnessAdapter final : public auth::IStateWitness {
   bool unhealthy_after_ack{},fail_abort{},same_tenant_blocked{},mismatched_receipt{},exact_ack_offered{};
   auth::AuthorityEngine* reentrant_engine{};
   std::optional<w::Error> fail_after_ack;
+  sup::EpochGate* drain_during_resolve{};
+  std::optional<plat::LinuxProcessReason> timed_out_probe_reason;
+  std::optional<w::StrictCommit> attempted_commit;
+  std::uint64_t resolve_deadline{},resolve_time{};
+  bool resolve_cancelled{},resolve_same_tenant_blocked{},cancel_during_resolve{};
+  bool fail_resolve{},corrupt_resolution_receipt{},unhealthy_after_resolve{},timeout_masks_remote_error{};
   std::atomic_bool lose_next_commit_ack{false};
   std::atomic_bool lose_next_validate_response{false};
-  std::size_t validate_calls{}, commit_calls{}, query_calls{}, abort_calls{};
+  std::size_t validate_calls{}, commit_calls{}, query_calls{}, abort_calls{},resolve_calls{};
  private:
   w::WitnessStateMachine& machine_;
   std::uint64_t next_token_{1};
@@ -253,7 +307,7 @@ class EngineFixture final {
   std::optional<ev::EventRecorder> recorder;
   bool ready{};
 
-  EngineFixture() {
+  explicit EngineFixture(w::IJournalIo* journal_io=nullptr) {
     if (temp.path().empty()) { CHECK(false); return; }
     auto loaded = pol::PolicyLoader::Load(PolicyJson());
     auto* policy_value = std::get_if<std::shared_ptr<const pol::PolicySnapshot>>(&loaded);
@@ -282,7 +336,7 @@ class EngineFixture final {
     const bool made = ::mkdirat(*fd, name->c_str(), 0700) == 0;
     (void)::close(*fd);
     if (!made) { CHECK(false); return; }
-    auto writer_result = w::JournalWriter::CreateNew(*owner, *seed, clock);
+    auto writer_result = w::JournalWriter::CreateNew(*owner, *seed, clock,journal_io);
     auto* writer = std::get_if<std::unique_ptr<w::JournalWriter>>(&writer_result);
     if (!writer) { CHECK(false); return; }
     auto machine_result = w::WitnessStateMachine::Create(*seed, std::move(*writer));
@@ -703,6 +757,131 @@ void TestResponseClockAndAuthorizationStillFenceKnownDurableState() {
   }
 }
 
+void TestClassifiedTimeoutResolvesRealAppliedStateButNeverOriginalAllow() {
+  for(const bool cancel_during_cleanup:{false,true}) {
+    EngineFixture f;
+    CHECK(f.ready);
+    if(!f.ready)continue;
+    std::atomic_bool cancelled{false};
+    f.witness->clock_hook=&f.clock;f.witness->caller_cancel=&cancelled;
+    f.witness->timed_out_probe_reason=plat::LinuxProcessReason::DeadlineExpired;
+    f.witness->after_ack_time=20'000'100;
+    f.witness->resolve_time=20'000'101;
+    f.witness->cancel_during_resolve=cancel_during_cleanup;
+    f.witness->reentrant_engine=f.engine.get();
+    const auto result=f.engine->CheckTrusted(Request(18,"write"),plat::MonoNanos{50'000'100},cancelled);
+    CHECK(std::holds_alternative<contract::ServiceError>(result));
+    if(const auto* error=std::get_if<contract::ServiceError>(&result))
+      CHECK(error->commitment==contract::Commitment::Committed);
+    CHECK(f.clock.now.load()<50'000'100); // Even a still-timely caller cannot receive ALLOW.
+    CHECK(f.witness->commit_calls==1&&f.witness->resolve_calls==1&&f.witness->query_calls==0);
+    CHECK(f.witness->commit_deadline==20'000'100&&f.witness->resolve_deadline==40'000'100);
+    CHECK(!f.witness->resolve_cancelled&&f.witness->resolve_same_tenant_blocked);
+    CHECK(!f.engine->draining()&&f.gate->phase()==sup::EpochPhase::Active);
+    CHECK(f.witness->attempted_commit.has_value());
+    if(!f.witness->attempted_commit)continue;
+    const auto original=*f.witness->attempted_commit;
+    const auto durable=f.machine->QueryAck(original);
+    CHECK(durable.state==w::AckQueryState::Durable&&durable.ack&&durable.ack->journal_index()==1);
+    const auto image=f.machine->ExpectedImage("tenant-a");
+    CHECK(std::holds_alternative<w::BucketImage>(image));
+    if(const auto* state=std::get_if<w::BucketImage>(&image))
+      CHECK(state->version==1&&state->balance_subunits==0&&state->last_refill_ns==100);
+    // A later NEW attempt sees the retained debit. There was no Commit retry,
+    // refill reset, original ALLOW or transport QueryAck fallback.
+    f.witness->timed_out_probe_reason.reset();f.witness->after_ack_time=0;
+    f.witness->reentrant_engine=nullptr;cancelled.store(false);
+    const auto next=f.engine->CheckTrusted(Request(19,"read"),plat::MonoNanos{50'000'100},cancelled);
+    CHECK(std::holds_alternative<auth::StrictDecision>(next));
+    if(const auto* decision=std::get_if<auth::StrictDecision>(&next))
+      CHECK(decision->outcome==contract::DecisionOutcome::Limited&&decision->version==2);
+    CHECK(f.witness->commit_calls==2&&f.witness->resolve_calls==1&&f.witness->query_calls==0);
+    const auto latest=f.machine->QueryAck(*f.witness->attempted_commit);
+    CHECK(latest.state==w::AckQueryState::Durable&&latest.ack&&latest.ack->journal_index()==2);
+    // Old durable evidence is not live continuity after a different version.
+    CHECK(std::holds_alternative<w::Error>(f.machine->ResolveTimedOutCommit(original)));
+  }
+}
+
+void TestOnlyActualDeadlineExpiredMayEnterResolution() {
+  for(const auto reason:{plat::LinuxProcessReason::None,plat::LinuxProcessReason::PidReused,
+      plat::LinuxProcessReason::ProcUnavailable,plat::LinuxProcessReason::PermissionDenied,
+      plat::LinuxProcessReason::BootMismatch,plat::LinuxProcessReason::TimeNamespaceMismatch,
+      plat::LinuxProcessReason::ClockIdentityMismatch,plat::LinuxProcessReason::Cancelled}) {
+    EngineFixture f;
+    CHECK(f.ready);
+    if(!f.ready)continue;
+    const std::atomic_bool cancelled{false};
+    f.witness->clock_hook=&f.clock;f.witness->after_ack_time=20'000'100;
+    // Deliberately keep the coarse TimedOut code/stage identical. The exact
+    // typed process reason, not elapsed time or stage10, decides eligibility.
+    f.witness->timed_out_probe_reason=reason;
+    const auto result=f.engine->CheckTrusted(Request(20,"write"),plat::MonoNanos{50'000'100},cancelled);
+    CHECK(std::holds_alternative<contract::ServiceError>(result));
+    CHECK(f.engine->draining()&&f.gate->phase()==sup::EpochPhase::Draining);
+    CHECK(f.witness->resolve_calls==0&&f.witness->query_calls==0&&f.witness->commit_calls==1);
+  }
+}
+
+class FailAfterDurableWrite final : public w::IJournalIo {
+ public:
+  bool FailAt(w::JournalIoPoint point) noexcept override {
+    return point==w::JournalIoPoint::AfterRecordSyncBeforeAck;
+  }
+};
+
+void TestDurableAccountingWithoutAppliedHealthyImageCannotResolve() {
+  FailAfterDurableWrite fault;
+  EngineFixture f(&fault);
+  CHECK(f.ready);
+  if(!f.ready)return;
+  const std::atomic_bool cancelled{false};
+  f.witness->clock_hook=&f.clock;f.witness->after_ack_time=20'000'100;
+  f.witness->timed_out_probe_reason=plat::LinuxProcessReason::DeadlineExpired;
+  // A caller's post-response proof can time out before it reads the remote
+  // storage error. The independent live-state proof must reject that case.
+  f.witness->timeout_masks_remote_error=true;
+  const auto result=f.engine->CheckTrusted(Request(21,"write"),plat::MonoNanos{50'000'100},cancelled);
+  CHECK(std::holds_alternative<contract::ServiceError>(result));
+  CHECK(f.witness->commit_calls==1&&f.witness->resolve_calls==1&&f.witness->query_calls==0);
+  CHECK(f.engine->draining()&&f.gate->phase()==sup::EpochPhase::Draining);
+  CHECK(f.machine->draining()&&f.witness->attempted_commit);
+  if(!f.witness->attempted_commit)return;
+  const auto accounting=f.machine->QueryAck(*f.witness->attempted_commit);
+  CHECK(accounting.state==w::AckQueryState::Durable&&accounting.ack&&accounting.ack->journal_index()==1);
+  const auto image=f.machine->ExpectedImage("tenant-a");
+  CHECK(std::holds_alternative<w::BucketImage>(image));
+  if(const auto* state=std::get_if<w::BucketImage>(&image))CHECK(state->version==0);
+  CHECK(std::holds_alternative<w::Error>(f.machine->ResolveTimedOutCommit(*f.witness->attempted_commit)));
+  const auto next=f.engine->CheckTrusted(Request(22,"read"),plat::MonoNanos{50'000'100},cancelled);
+  CHECK(std::holds_alternative<contract::ServiceError>(next));
+  CHECK(f.witness->commit_calls==1&&f.witness->resolve_calls==1);
+}
+
+void TestResolutionHasOneFixedBudgetAndNeverHealsFaults() {
+  for(unsigned fault=0;fault<6;++fault) {
+    EngineFixture f;
+    CHECK(f.ready);
+    if(!f.ready)continue;
+    const std::atomic_bool cancelled{false};
+    f.witness->clock_hook=&f.clock;f.witness->after_ack_time=20'000'100;
+    f.witness->timed_out_probe_reason=plat::LinuxProcessReason::DeadlineExpired;
+    if(fault==0)f.witness->fail_resolve=true;
+    if(fault==1)f.witness->corrupt_resolution_receipt=true;
+    if(fault==2)f.witness->unhealthy_after_resolve=true;
+    if(fault==3)f.witness->resolve_time=40'000'100; // Equality is expired, no renewal.
+    if(fault==4)f.witness->after_ack_time=std::numeric_limits<std::uint64_t>::max()-10'000'000;
+    if(fault==5)f.witness->drain_during_resolve=f.gate.get();
+    const auto result=f.engine->CheckTrusted(Request(23,"write"),plat::MonoNanos{50'000'100},cancelled);
+    CHECK(std::holds_alternative<contract::ServiceError>(result));
+    CHECK(f.engine->draining()&&f.gate->phase()==sup::EpochPhase::Draining);
+    CHECK(f.witness->commit_calls==1&&f.witness->query_calls==0);
+    CHECK(f.witness->resolve_calls==(fault==4?0U:1U));
+    if(fault!=4)CHECK(f.witness->resolve_deadline==40'000'100);
+    CHECK(f.engine->drain_status().reason!=auth::AuthorityDrainReason::None);
+  }
+}
+
 void TestCleanupFailureAndDeadlineOverflowCannotChargeOrResume() {
   for(const bool overflow:{false,true}) {
     EngineFixture f;
@@ -737,6 +916,10 @@ int main() {
   TestResponseWorkCannotRetroactivelyExpireVerifiedPersistence();
   TestCompletionExpiryPrecedesResponseHookAndStillDrains();
   TestResponseClockAndAuthorizationStillFenceKnownDurableState();
+  TestClassifiedTimeoutResolvesRealAppliedStateButNeverOriginalAllow();
+  TestOnlyActualDeadlineExpiredMayEnterResolution();
+  TestDurableAccountingWithoutAppliedHealthyImageCannotResolve();
+  TestResolutionHasOneFixedBudgetAndNeverHealsFaults();
   if (failures) std::cerr << failures << " independent strict authority checks failed\n";
   return failures ? 1 : 0;
 }

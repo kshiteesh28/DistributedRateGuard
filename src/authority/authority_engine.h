@@ -68,7 +68,7 @@ enum class AuthorityDrainReason : std::uint8_t {
   CommitNotApplied, WitnessCommitFailure, ReceiptMismatch, AfterAckEventFailure,
   AfterAckCancelled, AfterAckClockFailure, AfterAckDeadline, AfterAckGateClosed,
   ReconcileReceiptMissing, ReconcileReceiptMismatch, ReconcileUnexpectedReceipt,
-  Unclassified, StateUnavailable, AfterAckEligibilityFailure,
+  Unclassified, StateUnavailable, AfterAckEligibilityFailure, TimeoutResolutionFailure,
 };
 struct AuthorityDrainStatus final {
   AuthorityDrainReason reason{AuthorityDrainReason::None};
