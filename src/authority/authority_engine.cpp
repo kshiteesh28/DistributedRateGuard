@@ -976,18 +976,19 @@ AuthorityDrainStatus AuthorityEngine::drain_status() const noexcept {
   const auto state = state_;
   if (!state) return {AuthorityDrainReason::StateUnavailable, std::nullopt};
   const auto record = state->drain_record.load(std::memory_order_acquire);
-  AuthorityDrainStatus status{static_cast<AuthorityDrainReason>(record & 0xff), std::nullopt};
-  if ((record & (std::uint64_t{1} << 40)) != 0) {
-    status.witness_failure = WitnessFailure{
-        static_cast<witness::Error>((record >> 8) & 0xff),
-        static_cast<Commitment>((record >> 24) & 0xff),
-        static_cast<WitnessFailureStage>((record >> 32) & 0xff),
-        static_cast<std::uint8_t>((record >> 41) & 0x7f),
-        static_cast<std::uint8_t>((record >> 48) & 0x7f),
-        static_cast<std::uint8_t>((record >> 55) & 0x7f)};
+  AuthorityDrainStatus status{};
+  status.reason=static_cast<AuthorityDrainReason>(record&0xff);
+  if((record&(std::uint64_t{1}<<40))!=0){
+    auto& failure=status.witness_failure.emplace();
+    failure.code=static_cast<witness::Error>((record>>8)&0xff);
+    failure.commitment=static_cast<Commitment>((record>>24)&0xff);
+    failure.stage=static_cast<WitnessFailureStage>((record>>32)&0xff);
+    failure.before_send_250us=static_cast<std::uint8_t>((record>>41)&0x7f);
+    failure.response_250us=static_cast<std::uint8_t>((record>>48)&0x7f);
+    failure.after_response_250us=static_cast<std::uint8_t>((record>>55)&0x7f);
     const auto encoded_reason=static_cast<std::uint8_t>((record>>16)&0xff);
-    if(encoded_reason!=0)status.witness_failure->process_failure_reason=
-        static_cast<platform::LinuxProcessReason>(encoded_reason-1);
+    if(encoded_reason!=0)failure.process_failure_reason.emplace(
+        static_cast<platform::LinuxProcessReason>(encoded_reason-1));
   }
   return status;
 }
