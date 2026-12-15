@@ -121,8 +121,10 @@ struct LocalWitnessClient::State {
       out.failure.response_250us=out.sent?bucket(sent_at,response_observed?response_at:ended):0;
       out.failure.after_response_250us=response_observed?bucket(response_at,ended):0;
     };
-    const auto fail=[&](witness_v1::Error e,v1::contract::Commitment c){
+    const auto fail=[&](witness_v1::Error e,v1::contract::Commitment c,
+                        std::optional<platform::LinuxProcessReason> reason=std::nullopt){
       out.failure={e,c,stage};record_timing();
+      out.failure.process_failure_reason=reason;
     };
 #if !defined(__linux__)
     (void)opcode;(void)payload;(void)deadline;(void)cancel;fail(witness_v1::Error::IoFailure,v1::contract::Commitment::NotCommitted);return out;
@@ -176,6 +178,15 @@ struct LocalWitnessClient::State {
     response_at=DiagnosticClock::now();response_observed=true;
     stage=WitnessFailureStage::AfterResponseIdentity;
     const auto server_check=probe->Check(config.expected_server.process,deadline,cancel);const auto* checked=std::get_if<platform::LinuxProcessObservation>(&server_check);
+    if(!cancel.load(std::memory_order_acquire)){
+      if(const auto* failure=std::get_if<platform::LinuxProcessProbeFailure>(&server_check)){
+        fail(failure->reason==platform::LinuxProcessReason::DeadlineExpired?
+                 witness_v1::Error::TimedOut:witness_v1::Error::OwnershipFailure,
+             out.sent&&opcode==Opcode::Commit?v1::contract::Commitment::Possible:
+                 v1::contract::Commitment::NotCommitted,failure->reason);
+        return out;
+      }
+    }
     if(cancel.load(std::memory_order_acquire)||!checked||checked->disposition!=platform::LinuxProcessDisposition::LiveIdentityMatched||
        !ClockMatches(*clock,config.expected_server.process.clock_identity)||
        (stage=WitnessFailureStage::AfterResponseDeadline,!DeadlineValid(*clock,deadline))){
@@ -235,6 +246,26 @@ WitnessResult<WitnessReceipt> LocalWitnessClient::Commit(const WitnessPermit& pe
   std::vector<std::uint8_t> payload;try{payload.reserve(8+body->size());for(int shift=56;shift>=0;shift-=8)payload.push_back(static_cast<std::uint8_t>(permit.token>>shift));payload.insert(payload.end(),body->begin(),body->end());}
   catch(...){return WitnessFailure{witness_v1::Error::AllocationFailure,v1::contract::Commitment::NotCommitted,WitnessFailureStage::Preflight};}
   auto rpc=state_->Call(supervisor::witness_ipc_v1::Opcode::Commit,std::move(payload),deadline,cancel);if(!rpc.response)return rpc.failure;
+  auto decoded=supervisor::witness_ipc_v1::DecodeReceipt(rpc.response->payload);auto* receipt=std::get_if<WitnessReceipt>(&decoded);
+  const auto ph=witness_v1::PayloadHash(commit);const auto* payload_hash=std::get_if<witness_v1::Digest>(&ph);
+  if(!receipt||!payload_hash||receipt->binding!=commit.request.binding||receipt->tenant_id!=commit.request.tenant_id||
+     receipt->version!=commit.request.version||receipt->fingerprint!=*fingerprint||receipt->payload_hash!=*payload_hash||receipt->journal_index==0)
+    return WitnessFailure{witness_v1::Error::InvalidRecord,rpc.sent?v1::contract::Commitment::Possible:v1::contract::Commitment::NotCommitted,WitnessFailureStage::DecodeResponse};
+  return std::move(*receipt);
+}
+
+// Opcode5 success is a live continuity proof, distinct from QueryAck accounting.
+WitnessResult<WitnessReceipt> LocalWitnessClient::ResolveTimedOutCommit(const WitnessPermit& permit,const witness_v1::StrictCommit& commit,
+    platform::MonoNanos deadline,const std::atomic_bool& cancel)noexcept{
+  if(!state_||permit.token==0||permit.request.binding!=state_->config.binding||!SameRequest(permit.request,commit.request))
+    return WitnessFailure{witness_v1::Error::InvalidRequest,v1::contract::Commitment::NotCommitted,WitnessFailureStage::Preflight};
+  auto fp=witness_v1::RequestFingerprint(commit.request);const auto* fingerprint=std::get_if<witness_v1::Digest>(&fp);
+  if(!fingerprint||*fingerprint!=permit.fingerprint)return WitnessFailure{witness_v1::Error::FingerprintConflict,v1::contract::Commitment::NotCommitted,WitnessFailureStage::Preflight};
+  auto encoded=supervisor::witness_ipc_v1::EncodeStrictCommit(commit);auto* body=std::get_if<std::vector<std::uint8_t>>(&encoded);
+  if(!body)return WitnessFailure{witness_v1::Error::InvalidRequest,v1::contract::Commitment::NotCommitted,WitnessFailureStage::Preflight};
+  std::vector<std::uint8_t> payload;try{payload.reserve(8+body->size());for(int shift=56;shift>=0;shift-=8)payload.push_back(static_cast<std::uint8_t>(permit.token>>shift));payload.insert(payload.end(),body->begin(),body->end());}
+  catch(...){return WitnessFailure{witness_v1::Error::AllocationFailure,v1::contract::Commitment::NotCommitted,WitnessFailureStage::Preflight};}
+  auto rpc=state_->Call(supervisor::witness_ipc_v1::Opcode::ResolveTimedOutCommit,std::move(payload),deadline,cancel);if(!rpc.response)return rpc.failure;
   auto decoded=supervisor::witness_ipc_v1::DecodeReceipt(rpc.response->payload);auto* receipt=std::get_if<WitnessReceipt>(&decoded);
   const auto ph=witness_v1::PayloadHash(commit);const auto* payload_hash=std::get_if<witness_v1::Digest>(&ph);
   if(!receipt||!payload_hash||receipt->binding!=commit.request.binding||receipt->tenant_id!=commit.request.tenant_id||

@@ -232,6 +232,23 @@ class DelaySecondProbe final : public plat::IRecordedProcessProbe {
   unsigned checks_{};
 };
 
+// Inject a typed post-response observation failure without changing socket
+// identity or sleeping. Classification must preserve its actual finite reason.
+class FailSecondProbe final : public plat::IRecordedProcessProbe {
+ public:
+  FailSecondProbe(plat::IRecordedProcessProbe& delegate,plat::LinuxProcessReason reason)
+      :delegate_(delegate),reason_(reason){}
+  plat::LinuxProcessProbeResult Check(const plat::RecordedLinuxProcess& recorded,
+      plat::MonoNanos deadline,const std::atomic_bool& cancel) noexcept override{
+    if(++calls_==2)return plat::LinuxProcessProbeFailure{reason_};
+    return delegate_.Check(recorded,deadline,cancel);
+  }
+ private:
+  plat::IRecordedProcessProbe& delegate_;
+  plat::LinuxProcessReason reason_;
+  unsigned calls_{};
+};
+
 void ChildAuthority(int go_fd, int ready_fd, int client_go_fd, int result_fd,
                     int handoff_fd, const std::string& socket_path,
                     const plat::ClockIdentity& identity, const sup::RegisteredWitnessPeer& server_peer,
@@ -330,6 +347,22 @@ void ChildAuthority(int go_fd, int ready_fd, int client_go_fd, int result_fd,
   }
   // The ordinary client below recovers the exact retained Validate permit and
   // aborts it; no late response grants admission or releases a reservation.
+  for(const auto reason:{plat::LinuxProcessReason::DeadlineExpired,plat::LinuxProcessReason::PidReused}){
+    FailSecondProbe injected(**probe_ptr,reason);
+    auto typed_result=auth::LocalWitnessClient::Create(
+        auth::LocalWitnessClientConfig{socket_path,server_peer,binding},**clock_ptr,injected);
+    auto* typed=std::get_if<std::unique_ptr<auth::LocalWitnessClient>>(&typed_result);
+    const auto typed_deadline=deadline();
+    if(!typed||!*typed||!typed_deadline){const char e='E';(void)WriteExact(result_fd,&e,1);_exit(72);}
+    const auto result=(*typed)->Validate(legitimate,before,*typed_deadline,cancel);
+    const auto* failure=std::get_if<auth::WitnessFailure>(&result);
+    if(!failure||failure->process_failure_reason!=reason||
+       failure->stage!=auth::WitnessFailureStage::AfterResponseIdentity||
+       failure->code!=(reason==plat::LinuxProcessReason::DeadlineExpired?w::Error::TimedOut:w::Error::OwnershipFailure)||
+       failure->commitment!=rateguard::v1::contract::Commitment::NotCommitted){
+      const char e='E';(void)WriteExact(result_fd,&e,1);_exit(73);
+    }
+  }
   auth::LocalWitnessClientConfig config{socket_path, server_peer, binding};
   auto client_result = auth::LocalWitnessClient::Create(std::move(config), **clock_ptr, **probe_ptr);
   auto* client = std::get_if<std::unique_ptr<auth::LocalWitnessClient>>(&client_result);
@@ -403,6 +436,22 @@ void ChildAuthority(int go_fd, int ready_fd, int client_go_fd, int result_fd,
       !query_value->receipt || query_value->receipt->record_hash != receipt1->record_hash ||
       query_value->receipt->journal_index != receipt1->journal_index) {
     const char e='E'; (void)WriteExact(result_fd,&e,1); _exit(59);
+  }
+  auto invalid_permit=*replacement_permit;
+  invalid_permit.token^=0x80U;
+  const auto invalid_deadline=deadline();
+  if(!invalid_deadline){const char e='E';(void)WriteExact(result_fd,&e,1);_exit(74);}
+  const auto invalid_proof=(*client)->ResolveTimedOutCommit(invalid_permit,commit,*invalid_deadline,cancel);
+  if(!std::holds_alternative<auth::WitnessFailure>(invalid_proof)){
+    const char e='E';(void)WriteExact(result_fd,&e,1);_exit(75);
+  }
+  const auto resolve_deadline=deadline();
+  if(!resolve_deadline){const char e='E';(void)WriteExact(result_fd,&e,1);_exit(76);}
+  const auto resolved=(*client)->ResolveTimedOutCommit(*replacement_permit,commit,*resolve_deadline,cancel);
+  const auto* continuity=std::get_if<auth::WitnessReceipt>(&resolved);
+  if(!continuity||continuity->journal_index!=receipt1->journal_index||
+     continuity->record_hash!=receipt1->record_hash||continuity->payload_hash!=receipt1->payload_hash){
+    const char e='E';(void)WriteExact(result_fd,&e,1);_exit(77);
   }
   const char success='S'; (void)WriteExact(result_fd,&success,1);
   _exit(0);

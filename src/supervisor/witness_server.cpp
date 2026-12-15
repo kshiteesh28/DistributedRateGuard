@@ -390,6 +390,46 @@ add_failure(witness_v1::Error::TimedOut,v1::contract::Commitment::NotCommitted);
             else result.state=query.state==AckQueryState::NotFound?authority::WitnessQueryState::NotFound:authority::WitnessQueryState::Unknown;
             auto enc=EncodeQuery(result);if(auto*b=std::get_if<std::vector<std::uint8_t>>(&enc)){response_payload.push_back(0);response_payload.insert(response_payload.end(),b->begin(),b->end());}else add_failure(witness_v1::Error::EncodingFailure,v1::contract::Commitment::Possible);break;
           }
+          case Opcode::ResolveTimedOutCommit:{
+            if(packet->payload.size()<8+kBindingWireBytes){
+              add_failure(witness_v1::Error::InvalidRequest,v1::contract::Commitment::Possible);break;
+            }
+            std::uint64_t token=0;
+            for(std::size_t i=0;i<8;++i)token=(token<<8)|packet->payload[i];
+            const auto decoded_commit=DecodeStrictCommit(
+                std::span<const std::uint8_t>(packet->payload).subspan(8),s->machine->header().binding);
+            const auto* commit=std::get_if<witness_v1::StrictCommit>(&decoded_commit);
+            if(!commit||token==0){add_failure(witness_v1::Error::InvalidRequest,v1::contract::Commitment::Possible);break;}
+            // Preserve the existing permit->state lock order. No I/O or RPC is
+            // performed under this lock; the state proof only reads live data.
+            std::lock_guard lock(s->mutex);
+            const auto it=s->permits.find(token);
+            if(it==s->permits.end()||!it->second.committed||it->second.committing||
+               !it->second.commit||!it->second.receipt||
+               !SameRequest(it->second.permit.request,commit->request)||
+               !SameCommit(*it->second.commit,*commit)||it->second.before!=commit->before){
+              add_failure(witness_v1::Error::StateMismatch,v1::contract::Commitment::Possible);break;
+            }
+            const auto proof=s->machine->ResolveTimedOutCommit(*commit);
+            const auto* ack=std::get_if<DurableAck>(&proof);
+            if(!ack){add_failure(std::get<witness_v1::Error>(proof),v1::contract::Commitment::Possible);break;}
+            const auto receipt=ReceiptFromAck(*ack);
+            const auto& retained=*it->second.receipt;
+            if(receipt.binding!=retained.binding||receipt.tenant_id!=retained.tenant_id||
+               receipt.version!=retained.version||receipt.fingerprint!=retained.fingerprint||
+               receipt.payload_hash!=retained.payload_hash||receipt.journal_index!=retained.journal_index||
+               receipt.record_hash!=retained.record_hash){
+              add_failure(witness_v1::Error::StateMismatch,v1::contract::Commitment::Possible);break;
+            }
+            auto encoded_receipt=EncodeReceipt(receipt);
+            if(s->machine->draining()||check_stop()){
+              add_failure(witness_v1::Error::Draining,v1::contract::Commitment::Possible);break;
+            }
+            if(const auto* bytes=std::get_if<std::vector<std::uint8_t>>(&encoded_receipt)){
+              response_payload.push_back(0);response_payload.insert(response_payload.end(),bytes->begin(),bytes->end());
+            }else add_failure(witness_v1::Error::AllocationFailure,v1::contract::Commitment::Possible);
+            break;
+          }
           case Opcode::Abort:{
             if(packet->payload.size()!=40){add_failure(witness_v1::Error::InvalidRequest,v1::contract::Commitment::NotCommitted);break;}
             std::uint64_t token=0;for(std::size_t i=0;i<8;++i)token=(token<<8)|packet->payload[i];witness_v1::Digest fp{};std::copy_n(packet->payload.begin()+8,32,fp.begin());std::optional<Reservation> reservation;
@@ -462,3 +502,4 @@ WitnessServerError WitnessServer::Stop(platform::MonoNanos deadline,const std::a
 bool WitnessServer::running()const noexcept{return state_&&state_->is_running.load();}
 
 }  // namespace rateguard::supervisor
+

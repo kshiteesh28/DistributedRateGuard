@@ -20,7 +20,11 @@ inline constexpr std::uint16_t kVersion = 1;
 inline constexpr std::size_t kMaxPacketBytes = 16U * 1024U;
 inline constexpr std::uint64_t kMaxCallNanos = 20'000'000ULL;
 
-enum class Opcode : std::uint16_t { Validate = 1, Commit = 2, QueryAck = 3, Abort = 4 };
+enum class Opcode : std::uint16_t {
+  Validate=1,Commit=2,QueryAck=3,Abort=4,
+  // Read-only exact live-state continuity proof, never an accounting-only ACK.
+  ResolveTimedOutCommit=5,
+};
 enum class WireError : std::uint8_t {
   TooShort, TooLarge, BadMagic, UnsupportedVersion, UnknownOpcode,
   InvalidLength, InvalidValue, TrailingBytes, AllocationFailure,
