@@ -56,13 +56,52 @@ GUEST_REASONS = {'unclassified','supervisor_registration_missing','supervisor_ex
     'credential_digest_invalid','credential_probe_operation_must_be_unknown'}
 
 
+
+def credential_diagnostic(command):
+    """Finite failure-only evidence; never export raw native output or keys."""
+    result = native_failure_summary(command)
+    raw = command.get('stdout')
+    if type(raw) is str and len(raw) <= 4096:
+        try:
+            proof = json.loads(raw)
+        except (ValueError, TypeError, RecursionError):
+            proof = None
+        if type(proof) is dict and proof.get('scope') == 'owned_epoch_trust_rotation':
+            if proof.get('reason') == 'probe_input_or_dependency':
+                result['input_or_dependency_failed'] = True
+            for key in ('positive_before_code','positive_after_code','fatal_certificate_alert'):
+                if type(proof.get(key)) is int and 0 <= proof[key] <= 255:
+                    result[key] = proof[key]
+            for key in ('old_chain_valid','old_key_matches','roots_differ','negative_server_chain',
+                        'negative_server_pin_uri','old_certificate_sent','negative_h2'):
+                if type(proof.get(key)) is bool:
+                    result[key] = proof[key]
+    return result
+
+
+def valid_credential_diagnostic(value):
+    if type(value) is not dict:
+        return False
+    bools = {'timed_out','native_exit_known','stdout_truncated','input_or_dependency_failed',
+             'old_chain_valid','old_key_matches','roots_differ','negative_server_chain',
+             'negative_server_pin_uri','old_certificate_sent','negative_h2'}
+    codes = {'positive_before_code','positive_after_code','fatal_certificate_alert'}
+    return bool(value) and all(
+        (type(v) is bool if k in bools else
+         type(v) is int and (-128 <= v <= 255 if k == 'return_code' else 0 <= v <= 255)
+         if k in codes | {'return_code'} else False)
+        for k,v in value.items())
+
+
 def valid_guest_failure(value):
-    if type(value) is not dict or set(value) != {'action','phase','error_kind','reason','native'}:
+    if type(value) is not dict or set(value) not in ({'action','phase','error_kind','reason','native'}, {'action','phase','error_kind','reason','native','credential_probe'}):
         return False
     if not all(type(value[key]) is str for key in ('action','phase','error_kind','reason')):
         return False
     if (value['action'] not in ('preflight','initial','postboot','recover') or value['phase'] not in GUEST_PHASES or
             value['error_kind'] not in GUEST_ERROR_KINDS or value['reason'] not in GUEST_REASONS):
+        return False
+    if 'credential_probe' in value and not valid_credential_diagnostic(value['credential_probe']):
         return False
     native = value['native']
     if type(native) is not dict or not set(native) <= {'return_code','native_exit_known','timed_out','stdout_truncated'}:
@@ -99,7 +138,7 @@ READINESS_STAGES = {'Prepare','Ready','EnableAdapters','ForwardedBarrier','GateA
 READINESS_PARTICIPANTS = {'authority','witness'} | {f'{role}{slot:02d}' for role in ('replica','adapter') for slot in range(8)}
 # Finite source-owned labels from runtime/diagnostic_code.h. No exception text.
 READINESS_CODES = set("""
-none output_setup recorder_stopped admission_measurement_missing confirmed_forwarded_capacity offer_cancelled
+none output_setup recorder_stopped admission_measurement_missing offer_cancelled
 observation_output_failed output_finish unexpected_workload_failure trace_admission_measurement
 control_process_not_live control_peer_credentials control_peer_uid control_peer_pid absolute_runtime_root
 activate_phase activation_binding activation_process_proof adapter adapter_replica_binding admission_service
@@ -146,7 +185,7 @@ upstream_address upstream_uri usage wall_clock_untrusted witness witness_client 
 witness_genesis witness_journal witness_server witness_start witness_state workload_failed workload_start
 workload_trace_file
 """.split())
-AUTHORITY_DRAIN_REASONS = ('None', 'EventPublicationFailure', 'VersionExhausted', 'EventReservationFailure', 'RequestFingerprintFailure', 'ValidateUnresolved', 'ValidateRejected', 'PermitMismatch', 'EligibilityAbortFailure', 'AllocationAbortFailure', 'StateImageMismatch', 'BucketMathIntegrityFailure', 'StateHashFailure', 'PayloadHashFailure', 'FingerprintFailure', 'PermitFingerprintMismatch', 'PrecommitAbortFailure', 'CommitNotApplied', 'WitnessCommitFailure', 'ReceiptMismatch', 'AfterAckEventFailure', 'AfterAckCancelled', 'AfterAckClockFailure', 'AfterAckDeadline', 'AfterAckGateClosed', 'ReconcileReceiptMissing', 'ReconcileReceiptMismatch', 'ReconcileUnexpectedReceipt', 'Unclassified', 'StateUnavailable', 'AfterAckEligibilityFailure', 'TimeoutResolutionFailure')
+AUTHORITY_DRAIN_REASONS = ('None', 'EventPublicationFailure', 'VersionExhausted', 'EventReservationFailure', 'RequestFingerprintFailure', 'ValidateUnresolved', 'ValidateRejected', 'PermitMismatch', 'EligibilityAbortFailure', 'AllocationAbortFailure', 'StateImageMismatch', 'BucketMathIntegrityFailure', 'StateHashFailure', 'PayloadHashFailure', 'FingerprintFailure', 'PermitFingerprintMismatch', 'PrecommitAbortFailure', 'CommitNotApplied', 'WitnessCommitFailure', 'ReceiptMismatch', 'AfterAckEventFailure', 'AfterAckCancelled', 'AfterAckClockFailure', 'AfterAckDeadline', 'AfterAckGateClosed', 'ReconcileReceiptMissing', 'ReconcileReceiptMismatch', 'ReconcileUnexpectedReceipt', 'Unclassified', 'StateUnavailable')
 READINESS_HEALTH = {'clock_healthy','wall_healthy','recorder_stopped','witness_healthy','engine_draining',
                     'workload_failed','connection_attempted','connection_prepared'}
 
@@ -243,10 +282,14 @@ def valid_recovery_diagnostic(value):
 def guest_failure(action, progress, error):
     kind = type(error).__name__
     reason = str(error)
-    return dict(action=action, phase=progress.get('phase') if progress.get('phase') in GUEST_PHASES else 'facts',
+    result = dict(action=action, phase=progress.get('phase') if progress.get('phase') in GUEST_PHASES else 'facts',
                 error_kind=kind if kind in GUEST_ERROR_KINDS else 'UnexpectedError',
                 reason=reason if reason in GUEST_REASONS else 'unclassified',
                 native=native_failure_summary(progress.get('native')))
+    probe = getattr(error, 'credential_probe', None)
+    if valid_credential_diagnostic(probe):
+        result['credential_probe'] = probe
+    return result
 
 
 def rotation_trace(rows):
@@ -314,9 +357,11 @@ def rotation_probe(runtime, faults, engine, build, output, initial, plan, root, 
     started = time.monotonic_ns()
     command = runtime.checker_capture([str(build/TOOL_FILES['credential_rotation']), '--config', str(config_path)], timeout=10)
     finished = time.monotonic_ns()
-    need(type(command.get('return_code')) is int and command['return_code'] == 0 and command.get('timed_out') is False and
-         command.get('stdout_truncated') is False and type(command.get('stdout')) is str and
-         len(command['stdout']) <= 4096, 'credential_probe_command_incomplete')
+    if not (type(command.get('return_code')) is int and command['return_code'] == 0 and command.get('timed_out') is False and
+            command.get('stdout_truncated') is False and type(command.get('stdout')) is str and len(command['stdout']) <= 4096):
+        error = FixtureError('credential_probe_command_incomplete')
+        error.credential_probe = credential_diagnostic(command)
+        raise error
     proof = json.loads(command['stdout'])
     verify_credential_probe(proof, old_policy['trust_root_sha256'], policy['trust_root_sha256'], replica['local_uri'])
     need(started <= proof['started_ns'] <= proof['finished_ns'] <= finished and finished-started <= 10_000_000_000,

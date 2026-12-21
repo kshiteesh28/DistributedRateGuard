@@ -23,6 +23,26 @@ spec.loader.exec_module(vm)
 
 
 class VMRebootTests(unittest.TestCase):
+    def test_failed_credential_command_exports_only_finite_evidence(self):
+        command = dict(return_code=1,timed_out=False,stdout_truncated=False,
+            stdout=json.dumps(dict(scope='owned_epoch_trust_rotation',positive_before_code=14,
+                old_certificate_sent=False, private_key='DO_NOT_EXPORT', reason='/private/path')))
+        proof = vm.credential_diagnostic(command)
+        self.assertTrue(vm.valid_credential_diagnostic(proof))
+        self.assertEqual(proof,dict(return_code=1,timed_out=False,stdout_truncated=False,
+            positive_before_code=14,old_certificate_sent=False))
+        error = vm.FixtureError('credential_probe_command_incomplete')
+        error.credential_probe=proof
+        failure=vm.guest_failure('recover',dict(phase='trust_rotation'),error)
+        self.assertTrue(vm.valid_guest_failure(failure))
+        self.assertEqual(failure['credential_probe'],proof)
+        self.assertNotIn('DO_NOT_EXPORT',json.dumps(failure))
+        for bad in ({'positive_before_code':True},{'positive_before_code':256},
+                    {'private_key':'DO_NOT_EXPORT'},{'old_chain_valid':1},{}):
+            self.assertFalse(vm.valid_credential_diagnostic(bad))
+        self.assertEqual(vm.credential_diagnostic(dict(stdout='x'*4097)),{})
+
+
     def failure(self):
         return dict(action='recover',phase='old_supervisor',error_kind='RunnerError',
                     reason='supervisor_registration_missing',native={})
