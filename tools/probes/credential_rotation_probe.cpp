@@ -168,7 +168,7 @@ struct TlsObservation { int fatal_alert{}; bool certificate_sent{}; };
 int NoPassword(char*, int, int, void*) { return 0; }
 void Info(const SSL* ssl, int where, int value) {
   auto* observed = static_cast<TlsObservation*>(SSL_get_app_data(ssl));
-  if (observed && (where & SSL_CB_READ_ALERT) && ((value >> 8) & 0xff) == SSL3_AL_FATAL)
+  if (observed && ((where & SSL_CB_READ_ALERT) == SSL_CB_READ_ALERT) && ((value >> 8) & 0xff) == SSL3_AL_FATAL)
     observed->fatal_alert = value & 0xff;
 }
 void Message(int write, int, int content, const void* bytes, std::size_t length, SSL*, void* argument) {

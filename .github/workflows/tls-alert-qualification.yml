@@ -1,0 +1,46 @@
+name: tls-alert-qualification
+on:
+  push:
+    branches: [diagnostics/tls-alert-qualification]
+permissions:
+  contents: read
+jobs:
+  tls-alert:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: lukka/get-cmake@56d043d188c3612951d8755da8f4b709ec951ad6
+        with:
+          cmakeVersion: 3.31.6
+          ninjaVersion: 1.11.1
+      - name: Install exact qualified SDK inputs
+        run: |
+          sudo apt-get update -qq
+          python3 - <<'PYSDK'
+          import json,subprocess
+          lock=json.load(open('build-lock.json'))
+          subprocess.run(['sudo','apt-get','install','--yes',*[k+'='+v for k,v in lock['dependencies']['package_versions'].items()]],check=True)
+          PYSDK
+      - name: Build and run exact-SDK normal TLS controls
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DRATEGUARD_FETCH_GRPC=OFF -DRATEGUARD_REQUIRE_PRODUCT_CONTRACTS=ON -DRATEGUARD_TLS_ALERT_DIAGNOSTIC=ON
+          cmake --build build --parallel 2 --target rateguard_tls_alert_qualification rateguard_credential_rotation_contract_tests
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^rateguard[.](tls_alert_qualification|credential_rotation_contract)$' -V
+      - name: Build and run ASan UBSan TLS controls
+        run: |
+          cmake -S . -B build-san -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DRATEGUARD_FETCH_GRPC=OFF -DRATEGUARD_REQUIRE_PRODUCT_CONTRACTS=ON -DRATEGUARD_TLS_ALERT_DIAGNOSTIC=ON -DRATEGUARD_SANITIZE_SECURITY=ON
+          cmake --build build-san --parallel 2 --target rateguard_tls_alert_qualification rateguard_credential_rotation_contract_tests
+          ctest --test-dir build-san --output-on-failure --no-tests=error -R '^rateguard[.](tls_alert_qualification|credential_rotation_contract)$' -V
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ always() }}
+        with:
+          name: tls-alert-qualification-${{ github.run_id }}
+          path: |
+            build/Testing/Temporary/LastTest.log
+            build-san/Testing/Temporary/LastTest.log
+          retention-days: 7
+          if-no-files-found: error
