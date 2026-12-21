@@ -89,6 +89,25 @@ class AuthenticatedPeer final {
   std::shared_ptr<const Payload> payload_;
 };
 
+// RPC-owned, single-threaded memo of immutable certificate bytes validated in
+// this exact registry. It caches no time, authorization, or admission decision.
+// Noncopyable: construct one per RPC and destroy it after all eligibility checks.
+class RpcPeerCertificateMemo final {
+ public:
+  RpcPeerCertificateMemo() = default;
+  RpcPeerCertificateMemo(const RpcPeerCertificateMemo&) = delete;
+  RpcPeerCertificateMemo& operator=(const RpcPeerCertificateMemo&) = delete;
+ private:
+  friend class PeerAuthenticator;
+  struct ValidatedLeaf final {
+    std::shared_ptr<const CertificateRegistry> registry;
+    std::string uri;
+    std::string pem;
+    PeerRole role;
+  };
+  std::shared_ptr<const ValidatedLeaf> leaf_;
+};
+
 class PeerAuthenticator final {
  public:
   PeerAuthenticator(std::shared_ptr<const CertificateRegistry> registry,
@@ -96,7 +115,8 @@ class PeerAuthenticator final {
       : registry_(std::move(registry)), trusted_clock_(trusted_clock) {}
 
   [[nodiscard]] std::variant<AuthenticatedPeer, PeerAuthFailure> Authenticate(
-      const grpc::AuthContext& auth_context) const noexcept;
+      const grpc::AuthContext& auth_context,
+      RpcPeerCertificateMemo* rpc_memo = nullptr) const noexcept;
 
  private:
   std::shared_ptr<const CertificateRegistry> registry_;

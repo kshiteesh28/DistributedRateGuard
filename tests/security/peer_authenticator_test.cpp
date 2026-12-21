@@ -19,6 +19,8 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <thread>
+#include <array>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -375,6 +377,73 @@ void TestFreshValidityAndClockFailures(const std::string& path) {
         "invalid trusted-wall-clock tuple fails closed");
 }
 
+
+void TestRpcMemoFreshChecks(const std::string& path) {
+  static_assert(!std::is_copy_constructible_v<sec::RpcPeerCertificateMemo>);
+  Fixture fixture(path);
+  Check(fixture.registry && fixture.adapter, "RPC memo fixture available");
+  if (!fixture.registry || !fixture.adapter) return;
+  const auto& id = *fixture.adapter;
+  const auto* record = fixture.registry->Find(id.registered.uri);
+  if (!record) { Check(false, "RPC memo record"); return; }
+  auto context = Context(id.registered.uri, id.certificate_pem);
+  const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+  TestClock clock({now, 0});
+  sec::PeerAuthenticator auth(fixture.registry, clock);
+  sec::RpcPeerCertificateMemo memo;
+  for (int i=0;i<3;++i)
+    Check(std::holds_alternative<sec::AuthenticatedPeer>(auth.Authenticate(context,&memo)),
+          "same RPC leaf remains authenticated");
+  Check(clock.calls==3, "memo never caches trusted time");
+  clock.Set(record->validity.not_after);
+  auto expired=auth.Authenticate(context,&memo);
+  Check(std::holds_alternative<sec::PeerAuthFailure>(expired) &&
+        std::get<sec::PeerAuthFailure>(expired).reason==sec::PeerAuthFailureReason::CertificateExpired,
+        "memo cannot bypass expiry between boundaries");
+  clock.Set({now,0});clock.SetHealthy(false);
+  auto untrusted=auth.Authenticate(context,&memo);
+  Check(std::holds_alternative<sec::PeerAuthFailure>(untrusted) &&
+        std::get<sec::PeerAuthFailure>(untrusted).reason==sec::PeerAuthFailureReason::ClockUntrusted,
+        "memo cannot bypass trust loss");
+  clock.SetHealthy(true);
+  const auto& other=fixture.pki.Issue(sec::PeerRole::kAdapter,id.registered.uri);
+  for (const auto& changed : std::array<TestAuthContext,4>{
+      Context(id.registered.uri,other.certificate_pem),
+      Context("spiffe://rateguard.local/adapter/unknown",id.certificate_pem),
+      Context(id.registered.uri,id.certificate_pem+"trailing"),
+      Context(id.registered.uri,id.certificate_pem,"ssl")}) {
+    Check(std::holds_alternative<sec::PeerAuthFailure>(auth.Authenticate(changed,&memo)),
+          "memo cannot bypass changed identity/leaf/transport");
+  }
+  auto ambiguous=Context(id.registered.uri,id.certificate_pem);
+  ambiguous.Add(GRPC_X509_PEM_CERT_PROPERTY_NAME,id.certificate_pem);
+  Check(std::holds_alternative<sec::PeerAuthFailure>(auth.Authenticate(ambiguous,&memo)),
+        "memo still rejects ambiguous certificate");
+  auto equivalent=Context(id.registered.uri," \n"+id.certificate_pem);
+  Check(std::holds_alternative<sec::AuthenticatedPeer>(auth.Authenticate(equivalent,&memo)),
+        "changed equivalent PEM fully validates");
+  Check(std::holds_alternative<sec::AuthenticatedPeer>(auth.Authenticate(context,&memo)),
+        "failed or changed context cannot poison original immutable memo");
+
+  std::array<bool,2> ok{false,false};
+  auto worker=[&](std::size_t index){
+    TestClock local_clock({now,0});
+    sec::PeerAuthenticator local_auth(fixture.registry,local_clock);
+    sec::RpcPeerCertificateMemo local_memo;
+    auto local_context=Context(id.registered.uri,id.certificate_pem);
+    bool passed=true;
+    for(int i=0;i<8;++i)passed = passed &&
+        std::holds_alternative<sec::AuthenticatedPeer>(local_auth.Authenticate(local_context,&local_memo));
+    ok[index]=passed&&local_clock.calls==8;
+  };
+  std::thread first(worker,0);std::thread second(worker,1);
+  first.join();second.join();
+  Check(ok[0]&&ok[1], "concurrent RPCs own independent bounded memo and fresh clocks");
+}
+
+#include "peer_authenticator_memo_independent.inc"
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -385,6 +454,8 @@ int main(int argc, char** argv) {
   TestAuthenticatedPrincipalAndLifetime(argv[1]);
   TestRejectedTransportIdentityAndPem(argv[1]);
   TestFreshValidityAndClockFailures(argv[1]);
+  TestRpcMemoFreshChecks(argv[1]);
+  TestMemoIndependentFailures(argv[1]);
   if (failures != 0) {
     std::cerr << failures << " peer-authenticator checks failed\n";
     return 1;
