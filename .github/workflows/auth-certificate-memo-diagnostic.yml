@@ -33,7 +33,7 @@ jobs:
             if [ "$rg_build" = build-sanitized ]; then rg_sanitize=ON; fi
             cmake -S . -B "$rg_build" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DRATEGUARD_FETCH_GRPC=OFF -DRATEGUARD_REQUIRE_PRODUCT_CONTRACTS=ON -DRATEGUARD_SANITIZE_SECURITY="$rg_sanitize" -DRATEGUARD_SANITIZE_RPC="$rg_sanitize"
             cmake --build "$rg_build" --parallel 2 --target rateguard_peer_authenticator_tests rateguard_authorization_tests rateguard_peer_authorization_rpc_tests rateguard_peer_authorization_pair_mutant rateguard_peer_authenticator_pin_mutant rateguard_strict_services_independent_tests -- -k 0
-            ctest --test-dir "$rg_build" --output-on-failure --no-tests=error -R '^rateguard[.](peer_authenticator|authorization|peer_authorization_rpc|peer_authorization_mutation|strict_services_independent)$'
+            ctest --test-dir "$rg_build" --output-on-failure --no-tests=error -R '^rateguard[.](peer_authenticator|authorization|peer_authorization_rpc|peer_authorization_mutation|peer_authorization_harness|strict_services_independent)$'
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ always() }}
