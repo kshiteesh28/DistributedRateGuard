@@ -657,6 +657,12 @@ def evaluate(manifest, history_paths, journal_path, reader_path=None, observatio
         require(all(e['timestamp_ns'] >= row[1]['timestamp_ns'] for e in row.values()), "event before offer")
         for left, right in ((2, 3), (3, 4), (4, 5), (5, 6)):
             if left in row and right in row:
+                # Stage4 UNAVAILABLE includes the adapter's own transport or
+                # deadline failure, not receipt of the replica's Stage3 result.
+                # It may precede even a late successful replica response. Known
+                # ALLOW/LIMITED receipts still require the full causal chain.
+                if (left, right) == (3, 4) and row[4]['outcome'] == 5:
+                    continue
                 require(row[left]['timestamp_ns'] <= row[right]['timestamp_ns'], "stage timestamp reversal")
         if response and response['outcome'] in (1, 2):
             require(decision and response['outcome'] == decision['outcome'], "response without matching commit")

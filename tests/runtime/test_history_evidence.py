@@ -230,6 +230,66 @@ class HistoryEvidenceTests(unittest.TestCase):
                     with self.assertRaises(check.EvidenceError):check.evaluate(manifest,histories,journal)
                 else:self.assertEqual(check.evaluate(manifest,histories,journal)['verdict'],'UNKNOWN')
 
+    def test_independent_adapter_failure_may_precede_replica_response(self):
+        # Complete independent encodings: a local adapter error is not delivery
+        # of the replica result. Both committed ALLOW and LIMITED stay charged.
+        for replica_outcome in (1, 2, 7):
+            def race(manifest, events):
+                manifest['healthy_strict'] = False
+                ordinal = 2 if replica_outcome == 2 else 0
+                aid = manifest['attempts'][ordinal]['attempt_id']
+                for event in events[3]:
+                    if event['attempt_id'] == aid:
+                        event.update(outcome=replica_outcome, timestamp_ns=110)
+                for event in events[4]:
+                    if event['attempt_id'] == aid and event['stage'] == 4:
+                        event.update(outcome=5, timestamp_ns=104)
+                for owner in (4, 5):
+                    events[owner] = [e for e in events[owner] if not
+                        (e['attempt_id'] == aid and e['stage'] in (5, 6))]
+                    for sequence, event in enumerate(events[owner], 1):
+                        event['sequence'] = sequence
+            with self.subTest(replica_outcome=replica_outcome), tempfile.TemporaryDirectory() as path:
+                result = check.evaluate(*fixtures.fixture(Path(path), race))
+                self.assertEqual(result['verdict'], 'PASS')
+                self.assertEqual(result['commits'], 3)
+                self.assertEqual(result['counts']['terminal_errors'], 1)
+                self.assertEqual(result['model_hash'], result['actual_hash'])
+                self.assertEqual(result['performance_acceptance'], 'NOT_EVALUATED')
+
+    def test_known_receipt_cannot_precede_matching_replica_response(self):
+        for ordinal in (0, 2):
+            def reverse(manifest, events):
+                aid = manifest['attempts'][ordinal]['attempt_id']
+                for event in events[3]:
+                    if event['attempt_id'] == aid:
+                        event['timestamp_ns'] = 105
+            with self.subTest(ordinal=ordinal), tempfile.TemporaryDirectory() as path:
+                with self.assertRaisesRegex(check.EvidenceError, 'stage timestamp reversal'):
+                    check.evaluate(*fixtures.fixture(Path(path), reverse))
+
+    def test_adapter_error_exception_does_not_relax_commit_response_order(self):
+        def reverse(manifest, events):
+            manifest['healthy_strict'] = False
+            aid = manifest['attempts'][2]['attempt_id']
+            next(e for e in events[3] if e['attempt_id'] == aid)['timestamp_ns'] = 99
+            next(e for e in events[4] if e['attempt_id'] == aid)['outcome'] = 5
+            # Keep offer before every event, isolating the commit/response edge.
+            next(e for e in events[1] if e['attempt_id'] == aid)['timestamp_ns'] = 90
+        with tempfile.TemporaryDirectory() as path:
+            with self.assertRaisesRegex(check.EvidenceError, 'stage timestamp reversal'):
+                check.evaluate(*fixtures.fixture(Path(path), reverse))
+
+    def test_adapter_error_exception_never_relaxes_original_commit_deadline(self):
+        def late(manifest, events):
+            manifest['healthy_strict'] = False
+            manifest['attempts'][2]['deadline_ns'] = 100
+            aid = manifest['attempts'][2]['attempt_id']
+            next(e for e in events[4] if e['attempt_id'] == aid)['outcome'] = 5
+        with tempfile.TemporaryDirectory() as path:
+            with self.assertRaisesRegex(check.EvidenceError, 'debit after caller deadline'):
+                check.evaluate(*fixtures.fixture(Path(path), late))
+
     def test_checksum_and_rehashed_double_debit_remain_hard_failures(self):
         def double_debit(manifest, events):
             row = dict(events[2][0]); row['sequence'] = 4; events[2].append(row)
