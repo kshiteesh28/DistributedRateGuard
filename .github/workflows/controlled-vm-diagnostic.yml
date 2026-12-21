@@ -1,0 +1,63 @@
+name: controlled-vm-contract-diagnostic
+on:
+  push:
+    branches: [diagnostics/vm-current-evidence]
+permissions:
+  contents: read
+jobs:
+  controlled-vm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: lukka/get-cmake@56d043d188c3612951d8755da8f4b709ec951ad6
+        with:
+          cmakeVersion: 3.31.6
+          ninjaVersion: 1.11.1
+      - name: Install exact qualified SDK inputs
+        run: |
+          sudo apt-get update -qq
+          python3 - <<'PYSDK'
+          import json,subprocess
+          lock=json.load(open('build-lock.json'))
+          subprocess.run(['sudo','apt-get','install','--yes',*[k+'='+v for k,v in lock['dependencies']['package_versions'].items()]],check=True)
+          PYSDK
+      - name: Build diagnostic binaries and relevant tests only
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DRATEGUARD_FETCH_GRPC=OFF -DRATEGUARD_REQUIRE_PRODUCT_CONTRACTS=ON
+          cmake --build build --parallel 2 --target rateguard_supervisor rateguard_role rateguard_authority_role rateguard_replica_role rateguard_adapter_role rateguard_witness_role rateguard_recovery_inspect rateguard_history_inspect rateguard_clock_linux_smoke rateguard_credential_rotation_probe rateguard_authority_engine_tests rateguard_strict_witness_independent_tests rateguard_witness_ipc_independent_tests rateguard_witness_ipc_linux_independent_tests rateguard_forwarded_barrier_tests rateguard_credential_rotation_contract_tests -- -k 0
+      - name: Run affected normal contract tests
+        run: ctest --test-dir build --output-on-failure --no-tests=error -R '^rateguard[.](authority_engine|strict_witness_independent|witness_ipc(_linux)?_independent|forwarded_barrier|credential_rotation_contract)$'
+      - name: Package exact-source runtime image
+        run: python3 tools/runtime/build_image.py --build-dir "$(realpath build)" --output "$GITHUB_WORKSPACE/build/runtime-image.json"
+      - name: Install exact owned-VM host tools
+        run: |
+          sudo apt-get update -qq
+          python3 - <<'PYHOST'
+          import json,subprocess
+          lock=json.load(open('tools/runtime/vm-fixture-lock.json'))
+          subprocess.run(['sudo','apt-get','install','--yes',*[k+'='+v for k,v in lock['host_packages'].items()]],check=True)
+          PYHOST
+      - name: Observe controlled reboot and fenced credential rotation
+        run: python3 tools/runtime/vm_ci.py --source-root "$GITHUB_WORKSPACE" --build-dir "$GITHUB_WORKSPACE/build" --image-manifest "$GITHUB_WORKSPACE/build/runtime-image.json" --work-dir "/tmp/rgvm-ci-${{ github.run_id }}" --output-dir "$GITHUB_WORKSPACE/build/vm-contract" --download --deadline-seconds 1200 --boot-timeout 600
+      - name: Print bounded public VM result only
+        if: ${{ always() }}
+        run: |
+          python3 - <<'PYRESULT'
+          import json,pathlib
+          p=pathlib.Path('build/vm-contract/controlled-vm-ci-result.json')
+          if p.is_file():
+              assert p.stat().st_size<=1024*1024
+              print(json.dumps({'diagnostic_only':True,'scope':'controlled_vm_contract','release_acceptance':'NOT_EVALUATED','evidence':json.loads(p.read_text())},sort_keys=True))
+          else:
+              print(json.dumps({'diagnostic_only':True,'status':'UNKNOWN','reason':'public_vm_result_missing','release_acceptance':'NOT_EVALUATED'}))
+          PYRESULT
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ always() }}
+        with:
+          name: vm-contract-${{ github.run_id }}
+          path: |
+            build/vm-contract/controlled-vm-ci-result.json
+            build/Testing/Temporary/LastTest.log
+          retention-days: 7
+          if-no-files-found: error

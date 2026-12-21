@@ -48,16 +48,61 @@ GUEST_REASONS = {'unclassified','supervisor_registration_missing','supervisor_ex
     'old_supervisor_registration_identity_mismatch','diagnostic_cleanup_requires_same_root_explicit_recovery',
     'prior_supervisor_not_proven_removed','runtime_root_outside_private_parent','unix_socket_path_bound',
     'supervisor_exited_before_active','active_marker_timeout','native_manifest_phase','native_manifest_binding',
-    'supervisor_pipe_timeout','launch_journal_cap','native_close_sidecar_cap','supervisor_remove_unknown_no_retry'}
+    'supervisor_pipe_timeout','launch_journal_cap','native_close_sidecar_cap','supervisor_remove_unknown_no_retry',
+    'credential_probe_command_incomplete','credential_probe_not_qualified','credential_active_configuration_binding',
+    'credential_probe_operation_must_be_unknown','credential_probe_clock_binding','credential_probe_mutated_quota_or_peer_file',
+    'credential_probe_participant_changed','credential_probe_not_before_smoke_traffic'}
+
+
+def credential_diagnostic(command):
+    """Finite failure-only evidence; never export raw native output or keys."""
+    result = native_failure_summary(command)
+    raw = command.get('stdout')
+    if type(raw) is str and len(raw) <= 4096:
+        try:
+            proof = json.loads(raw)
+        except (ValueError, TypeError, RecursionError):
+            proof = None
+        if type(proof) is dict and proof.get('scope') == 'owned_epoch_trust_rotation':
+            if proof.get('reason') == 'probe_input_or_dependency':
+                result['input_or_dependency_failed'] = True
+            for key in ('positive_before_code','positive_after_code','fatal_certificate_alert'):
+                if type(proof.get(key)) is int and 0 <= proof[key] <= 255:
+                    result[key] = proof[key]
+            for key in ('old_chain_valid','old_key_matches','roots_differ','negative_server_chain',
+                        'negative_server_pin_uri','old_certificate_sent','negative_h2'):
+                if type(proof.get(key)) is bool:
+                    result[key] = proof[key]
+    return result
+
+
+def valid_credential_diagnostic(value):
+    if type(value) is not dict:
+        return False
+    bools = {'timed_out','native_exit_known','stdout_truncated','input_or_dependency_failed',
+             'old_chain_valid','old_key_matches','roots_differ','negative_server_chain',
+             'negative_server_pin_uri','old_certificate_sent','negative_h2'}
+    codes = {'positive_before_code','positive_after_code','fatal_certificate_alert'}
+    return bool(value) and all(
+        (type(v) is bool if k in bools else
+         type(v) is int and (-128 <= v <= 255 if k == 'return_code' else 0 <= v <= 255)
+         if k in codes | {'return_code'} else False)
+        for k,v in value.items())
+
 
 
 def valid_guest_failure(value):
-    if type(value) is not dict or set(value) != {'action','phase','error_kind','reason','native'}:
+    if type(value) is not dict or not {'action','phase','error_kind','reason','native'} <= set(value) or not set(value) <= {'action','phase','error_kind','reason','native','credential_probe','supervisor'}:
         return False
     if not all(type(value[key]) is str for key in ('action','phase','error_kind','reason')):
         return False
     if (value['action'] not in ('preflight','initial','postboot','recover') or value['phase'] not in GUEST_PHASES or
             value['error_kind'] not in GUEST_ERROR_KINDS or value['reason'] not in GUEST_REASONS):
+        return False
+    if 'credential_probe' in value and not valid_credential_diagnostic(value['credential_probe']):
+        return False
+    if 'supervisor' in value and (type(value['supervisor']) is not dict or value['supervisor'].get('failure') is not None or
+                                  not valid_recovery_diagnostic(value['supervisor'])):
         return False
     native = value['native']
     if type(native) is not dict or not set(native) <= {'return_code','native_exit_known','timed_out','stdout_truncated'}:
@@ -74,13 +119,144 @@ def native_failure_summary(result):
                 if key == 'return_code' else type(result[key]) is bool)}
 
 
+# Exact source-owned supervisor errors and LaunchError ordinal order. These are
+# diagnostic observations only and never supply launch/closure acceptance.
+SUPERVISOR_ERRORS = {'unobserved','conflicting','launch_unavailable','workload_failed',
+    'recovery_blocked_unknown_or_unfenced','drain_blocked_unknown_or_unfenced',
+    'runtime_owner_failed','host_anchor_open_failed','host_anchor_create_failed',
+    'clock_qualification_failed','process_probe_failed','docker_qualification_failed',
+    'launch_journal_failed','runtime_config_mount_missing','runtime_config_replace',
+    'runtime_config_sync','runtime_config_directory_sync','runtime_config_temp',
+    'runtime_config_bound','trace_incomplete','run_timeout_bound'}
+LAUNCH_ERRORS = ('InvalidPlan','InvalidState','Busy','OwnerLost','StorageFailure','StorageUncertain',
+    'CorruptJournal','RecoveryRequired','CapacityExceeded','CreateFailed','CreateUncertain','StartFailed',
+    'StartUncertain','IdentityUnavailable','ReadinessFailed','ManifestFailed','FenceUnknown','NotFound','AllocationFailure')
+
+
+
+READINESS_STAGES = {'Prepare','Ready','EnableAdapters','ForwardedBarrier','GateActivate'}
+READINESS_PARTICIPANTS = {'authority','witness'} | {f'{role}{slot:02d}' for role in ('replica','adapter') for slot in range(8)}
+# Finite source-owned labels from runtime/diagnostic_code.h. No exception text.
+READINESS_CODES = set("none output_setup recorder_stopped admission_measurement_missing confirmed_forwarded_capacity offer_cancelled observation_output_failed output_finish unexpected_workload_failure trace_admission_measurement control_process_not_live control_peer_credentials control_peer_uid control_peer_pid absolute_runtime_root activate_phase activation_binding activation_process_proof adapter adapter_replica_binding admission_service arrival_ns artifact_byte_limit attempt_id authority authority_client authority_engine authority_identity authority_incarnation authority_service boot_uuid boottime_offset_nanoseconds boottime_offset_seconds budget_bytes capacity certificate_aggregate certificate_registry checksum64 clock_binding clock_failed clock_id clock_identity clock_qualification_failed command complete config_artifact_budget config_binding config_json config_keys config_leaf config_leaves config_number config_participant config_role config_route config_routes config_size config_string config_type config_version containers control_bind control_command control_connect control_delegation control_directory control_endpoint control_error control_peer control_process control_read control_receive control_request control_response control_send control_size control_socket control_unauthorized cost_units create_operation_id create_private_directory deadline_duration_ns delegation_binding delegation_directory delegation_epoch delegation_fd delegation_identity delegation_linux delegation_owner delegation_peer delegation_phase destination digest docker_qualification_failed docker_transport_failed domain_id domain_mismatch drain_blocked_unknown_or_unfenced drain_phase duplicate_endpoint duplicate_option epoch_id epoch_path error_code event event_capacity event_plan file_changed file_open_failed file_read_failed finished gate_create generated header healthy history_byte_cap history_close history_create history_directory history_file history_path history_snapshot history_sync history_write host_anchor_clock host_anchor_create_failed host_anchor_deadline_overflow host_anchor_open_failed host_anchor_stat_failed image incarnation incomplete index initial_claim_failed invalid_clock_id invalid_clock_offsets invalid_decimal invalid_file_metadata invalid_file_path invalid_plan_json invalid_role invalid_signed_decimal journal_binding journal_file journal_header_invalid journal_header_read journal_open launch_error launch_identity_failed launch_journal_failed launch_plan_required launch_unavailable leaf_certificate_files linux_required listen_address local_certificate_file local_principal_binding local_uri manifest_digest manifest_file manifest_invalid max_journal_bytes measured monotonic_offset_nanoseconds monotonic_offset_seconds mount_bound namespace_device namespace_inode nonroot_supervisor_required observation_file observer_pidns_device observer_pidns_inode offered_capacity offered_publish opaque_context operation_id option_value ordinal outcome owner participant participant_id plan_key_missing plan_keys plan_roster_bound plan_schema plan_string planned_bytes policy_binding policy_digest policy_digest_binding policy_file policy_load prepare_manifest_phase prepare_phase private_key_file probe_binding process_probe_failed producer producer_attach published_count read_only_mounts readiness_stage ready_phase recovery_blocked_unknown_or_unfenced replica replica_binding replica_incarnation replica_index replica_slot reserved_count role root_certificate_file routes rpc_listen run_phase run_start run_timeout_bound runtime_config_bound runtime_config_directory_sync runtime_config_mount_missing runtime_config_replace runtime_config_sync runtime_config_temp runtime_error runtime_exception runtime_owner_failed sample_adapter schema_version seal_checksum64 sealed self_manifest_binding self_process_binding self_stat_bound self_stat_invalid sequence server_credentials server_credentials_binding slot_bound slot_id source stage start_ns state status stop_phase successor_requires_recovery supervisor_pid supervisor_start_ticks supervisor_uid tenant_id timestamp_ns trace_ambiguous_route trace_attempt trace_context trace_cost_or_capacity trace_empty_partition trace_incomplete trace_line trace_number trace_order trace_route trace_schema trace_slot trace_stopped trusted_context trusted_current_clock_plan_required type unknown_option unsafe_private_directory upstream_address upstream_uri usage wall_clock_untrusted witness witness_client witness_delegation_required witness_genesis witness_journal witness_server witness_start witness_state workload_failed workload_start workload_trace_file".split())
+AUTHORITY_DRAIN_REASONS = tuple(["None","EventPublicationFailure","VersionExhausted","EventReservationFailure","RequestFingerprintFailure","ValidateUnresolved","ValidateRejected","PermitMismatch","EligibilityAbortFailure","AllocationAbortFailure","StateImageMismatch","BucketMathIntegrityFailure","StateHashFailure","PayloadHashFailure","FingerprintFailure","PermitFingerprintMismatch","PrecommitAbortFailure","CommitNotApplied","WitnessCommitFailure","ReceiptMismatch","AfterAckEventFailure","AfterAckCancelled","AfterAckClockFailure","AfterAckDeadline","AfterAckGateClosed","ReconcileReceiptMissing","ReconcileReceiptMismatch","ReconcileUnexpectedReceipt","Unclassified","StateUnavailable","AfterAckEligibilityFailure","TimeoutResolutionFailure"])
+READINESS_HEALTH = {'clock_healthy','wall_healthy','recorder_stopped','witness_healthy','engine_draining',
+                    'workload_failed','connection_attempted','connection_prepared'}
+
+
+def readiness_diagnostic(value):
+    if type(value) is not dict:
+        return None
+    result = {}
+    if type(value.get('readiness_stage')) is str and value['readiness_stage'] in READINESS_STAGES:
+        result['readiness_stage'] = value['readiness_stage']
+    if type(value.get('control_error')) is str and value['control_error'] in READINESS_CODES:
+        result['control_error'] = value['control_error']
+    if not result:
+        return None
+    for key in ('error_code','failure_code','failure_detail'):
+        if type(value.get(key)) is str and value[key] in READINESS_CODES:
+            result[key] = value[key]
+    if type(value.get('participant')) is str and value['participant'] in READINESS_PARTICIPANTS:
+        result['participant'] = value['participant']
+    for key in ('role','native_reason','native_disposition'):
+        if type(value.get(key)) is int and 0 <= value[key] <= (3 if key == 'role' else 255):
+            result[key] = value[key]
+    for key in ('healthy','finished'):
+        if type(value.get(key)) is bool:
+            result[key] = value[key]
+    health = value.get('health_flags')
+    if type(health) is dict:
+        clean = {key:health[key] for key in READINESS_HEALTH if type(health.get(key)) is bool}
+        if clean:
+            result['health_flags'] = clean
+    authority = value.get('authority_drain')
+    if type(authority) is dict:
+        clean = {}
+        code = authority.get('reason_code')
+        if type(code) is int and 0 <= code < len(AUTHORITY_DRAIN_REASONS) and authority.get('reason') == AUTHORITY_DRAIN_REASONS[code]:
+            clean.update(reason_code=code,reason=AUTHORITY_DRAIN_REASONS[code])
+        if type(authority.get('witness_failure_present')) is bool:
+            clean['witness_failure_present'] = authority['witness_failure_present']
+        for key in ('witness_error','witness_commitment','witness_stage','before_send_250us','response_250us','after_response_250us'):
+            if type(authority.get(key)) is int and 0 <= authority[key] <= 255:
+                clean[key] = authority[key]
+        if clean:
+            result['authority_drain'] = clean
+    witness = value.get('witness_drain')
+    if type(witness) is dict:
+        clean = {key:witness[key] for key in ('stage','error') if type(witness.get(key)) is int and 0 <= witness[key] <= 255}
+        if clean:
+            result['witness_drain'] = clean
+    return result
+
+
+def valid_readiness_diagnostics(value):
+    return (type(value) is list and len(value) <= 8 and
+            all(type(item) is dict and item == readiness_diagnostic(item) for item in value))
+
+
+def recovery_diagnostic(result, failure=None):
+    errors, launches = set(), set()
+    readiness = []
+    raw = result.get('stderr') if type(result) is dict else None
+    if type(raw) is str and len(raw) <= 4096:
+        for line in raw.splitlines()[:64]:
+            if line.startswith('supervisor: '):
+                code = line[len('supervisor: '):]
+                if code in SUPERVISOR_ERRORS - {'unobserved','conflicting'}:
+                    errors.add(code)
+                continue
+            try:
+                value = json.loads(line)
+            except (ValueError,TypeError,RecursionError):
+                continue
+            if (type(value) is dict and set(value) == {'launch_error'} and type(value['launch_error']) is int and
+                    0 <= value['launch_error'] < len(LAUNCH_ERRORS)):
+                launches.add(LAUNCH_ERRORS[value['launch_error']])
+            observed = readiness_diagnostic(value)
+            if observed is not None and observed not in readiness and len(readiness) < 8:
+                readiness.append(observed)
+    def single(values):
+        return next(iter(values)) if len(values) == 1 else 'conflicting' if values else 'unobserved'
+    return dict(native=native_failure_summary(result), failure=failure if valid_guest_failure(failure) else None,
+                supervisor_error=single(errors), launch_error=single(launches), readiness=readiness)
+
+
+def valid_recovery_diagnostic(value):
+    return (type(value) is dict and set(value) == {'native','failure','supervisor_error','launch_error','readiness'} and
+        valid_readiness_diagnostics(value['readiness']) and
+        type(value['supervisor_error']) is str and value['supervisor_error'] in SUPERVISOR_ERRORS and
+        type(value['launch_error']) is str and value['launch_error'] in (*LAUNCH_ERRORS,'unobserved','conflicting') and
+        (value['failure'] is None or valid_guest_failure(value['failure'])) and
+        type(value['native']) is dict and value['native'] == native_failure_summary(value['native']) and
+        all(type(v) is int if k == 'return_code' else type(v) is bool for k,v in value['native'].items()))
+
+
 def guest_failure(action, progress, error):
     kind = type(error).__name__
     reason = str(error)
-    return dict(action=action, phase=progress.get('phase') if progress.get('phase') in GUEST_PHASES else 'facts',
+    result = dict(action=action, phase=progress.get('phase') if progress.get('phase') in GUEST_PHASES else 'facts',
                 error_kind=kind if kind in GUEST_ERROR_KINDS else 'UnexpectedError',
                 reason=reason if reason in GUEST_REASONS else 'unclassified',
                 native=native_failure_summary(progress.get('native')))
+    for key, validator in (('credential_probe',valid_credential_diagnostic), ('supervisor',valid_recovery_diagnostic)):
+        proof = getattr(error,key,None)
+        if validator(proof):
+            result[key] = proof
+    return result
+
+
+def wait_active_with_diagnostic(child, epoch, progress):
+    try:
+        return child.wait_active(epoch)
+    except Exception as error:
+        try:
+            result = child.finish(timeout=5)
+            progress['native'] = native_failure_summary(result)
+            error.supervisor = recovery_diagnostic(result)
+        except Exception:
+            pass  # Diagnostics must not replace the original failure.
+        raise
 
 
 def rotation_trace(rows):
@@ -148,9 +324,11 @@ def rotation_probe(runtime, faults, engine, build, output, initial, plan, root, 
     started = time.monotonic_ns()
     command = runtime.checker_capture([str(build/TOOL_FILES['credential_rotation']), '--config', str(config_path)], timeout=10)
     finished = time.monotonic_ns()
-    need(type(command.get('return_code')) is int and command['return_code'] == 0 and command.get('timed_out') is False and
-         command.get('stdout_truncated') is False and type(command.get('stdout')) is str and
-         len(command['stdout']) <= 4096, 'credential_probe_command_incomplete')
+    if not (type(command.get('return_code')) is int and command['return_code'] == 0 and command.get('timed_out') is False and
+            command.get('stdout_truncated') is False and type(command.get('stdout')) is str and len(command['stdout']) <= 4096):
+        error = FixtureError('credential_probe_command_incomplete')
+        error.credential_probe = credential_diagnostic(command)
+        raise error
     proof = json.loads(command['stdout'])
     verify_credential_probe(proof, old_policy['trust_root_sha256'], policy['trust_root_sha256'], replica['local_uri'])
     need(started <= proof['started_ns'] <= proof['finished_ns'] <= finished and finished-started <= 10_000_000_000,
@@ -600,7 +778,7 @@ def guest_main(action, config, progress=None):
     child = faults.Supervisor(supervisor_argv, runner=runner)
     if action == 'initial':
         progress['phase'] = 'initial_active'
-        child.wait_active(plan['epoch_id'])
+        wait_active_with_diagnostic(child, plan['epoch_id'], progress)
         native = faults.read_manifest(root / ('epoch-' + plan['epoch_id']) / 'manifest-store/manifest.json', plan, 'ACTIVE')
         ids = faults.freeze_containers(engine, plan, native)
         snapshot = dict(facts=facts, anchors=anchors(root), runtime_root=str(root), container_ids=ids,
@@ -623,18 +801,21 @@ def guest_main(action, config, progress=None):
         return 1
     try:
         progress['phase'] = 'successor_active'
-        child.wait_active(plan['epoch_id'])
+        wait_active_with_diagnostic(child, plan['epoch_id'], progress)
         progress['phase'] = 'trust_rotation'
         current['trust_rotation'] = rotation_probe(runtime, faults, engine, build, output,
             artifacts/'initial', plan, root, child, facts)
     except runtime.DriverError as error:
         current['recovery_active_error'] = str(error)
+        current['recovery_failure'] = guest_failure('recover', progress, error)
     except Exception as error:
+        current['recovery_failure'] = guest_failure('recover', progress, error)
         current['trust_rotation'] = dict(verdict='UNKNOWN', reason='credential_probe_incomplete', error_type=type(error).__name__)
     progress['phase'] = 'supervisor_finish'
     result = child.finish(timeout=180)
     progress['native'] = native_failure_summary(result)
     persist(output / 'supervisor-result.json', result)
+    current['recovery_diagnostic'] = recovery_diagnostic(result,current.get('recovery_failure'))
     current['recovery_return_code'] = result['return_code']
     current['recovery_native_exit_known'] = result.get('native_exit_known') is True
     if result.get('native_exit_known') is True and result['return_code'] == 0 and not result['stdout_truncated'] and not result['timed_out']:
@@ -854,8 +1035,11 @@ def assess(before, after, config, reset):
         if not before['facts'].get('tool_hashes', {}).get(name):
             gaps.append('image_bound_native_tool_missing:' + name)
     if gaps:
-        return dict(schema_version=1, verdict='UNKNOWN', scope='controlled_vm_reboot_lifecycle', blockers=gaps,
+        result = dict(schema_version=1, verdict='UNKNOWN', scope='controlled_vm_reboot_lifecycle', blockers=gaps,
                     admission_history_verdict='UNKNOWN', continuous_quota_bound='NOT_CLAIMED', cleanup_used=False)
+        if valid_recovery_diagnostic(after.get('recovery_diagnostic')):
+            result['recovery_diagnostic'] = after['recovery_diagnostic']
+        return result
     validate_pre_events(before)
     digest = verify_native_close(before, after)
     rotation = verify_trust_rotation(before, after)
