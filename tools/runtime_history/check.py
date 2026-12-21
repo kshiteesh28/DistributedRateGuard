@@ -678,7 +678,13 @@ def evaluate(manifest, history_paths, journal_path, reader_path=None, observatio
             require(received and received['outcome'] == 1 and row[5]['outcome'] == 1 and row[5]['timestamp_ns'] < number(attempt['deadline_ns']), "uncommitted/late forwarding")
         if 6 in row:
             require(5 in row and row[6]['outcome'] == 1, "completion without forwarding")
-        for stage, label in ((2, 'strict_decisions'), (3, 'responded'), (4, 'received'), (5, 'forwarded'), (6, 'completed')):
+        # A precommit authority error has a terminal Stage2 event but is not a
+        # validated quota decision. Only the reconciled journal contributes to
+        # the campaign's ALLOW/LIMITED decision denominator.
+        counts['strict_decisions'] += int(aid in committed)
+        counts['authority_terminal_events'] += int(decision is not None)
+        counts['authority_terminal_errors'] += int(decision is not None and decision['outcome'] not in (1, 2))
+        for stage, label in ((3, 'responded'), (4, 'received'), (5, 'forwarded'), (6, 'completed')):
             counts[label] += int(stage in row)
         if aid in committed and not received:
             counts['committed_unanswered'] += 1

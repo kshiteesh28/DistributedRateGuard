@@ -146,6 +146,36 @@ class EvidenceTests(unittest.TestCase):
                 bad=dict(good,**change)
                 with self.subTest(change=change),self.assertRaises(ValueError):c.aggregate([bad],SOURCE,IMAGE)
 
+    def test_complete_authority_error_events_do_not_count_as_decisions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d=Path(tmp);image=self.image(d);epoch=self.epoch(d/'epoch',image)
+            report=c.read(epoch/'history-report.json')
+            report.update(commits=9,validated_decisions=9,evaluated_outcomes={'ALLOW':9})
+            report['counts'].update(strict_decisions=9,authority_terminal_events=10,
+                authority_terminal_errors=1,forwarded=9,completed=9,terminal_errors=1)
+            tenant=list(c.correctness_trace(1,10))[-1]['tenant_id']
+            report['per_tenant'][tenant]['evaluated_versions']-=1
+            rows=[json.loads(line) for line in (epoch/'observations.ndjson').read_text().splitlines()]
+            rows[-1]['outcome']='UNAVAILABLE'
+            (epoch/'observations.ndjson').write_bytes(b''.join(c.canonical(row) for row in rows))
+            def install(value):
+                self.write(epoch/'history-report.json',value)
+                command=c.read(epoch/'history-command-result.json')
+                command['stdout']=json.dumps(value)
+                self.write(epoch/'history-command-result.json',command)
+            install(report)
+            qualified=c.qualify_epoch(epoch,SOURCE,image,1,10)
+            self.assertEqual((qualified['scheduled'],qualified['commits'],qualified['validated_decisions']),
+                (10,9,9))
+            self.assertEqual(qualified['outcomes'],{'ALLOW':9,'UNAVAILABLE':1})
+            self.assertEqual(c.aggregate([qualified],SOURCE,IMAGE,10)['verdict'],'UNKNOWN')
+            # Even a complete report cannot count the uncharged authority error
+            # as the tenth quota decision or change the million-decision target.
+            for forged in (8,10):
+                bad=deepcopy(report);bad['counts']['strict_decisions']=forged;install(bad)
+                with self.subTest(forged=forged),self.assertRaisesRegex(ValueError,'incomplete_decision_inventory'):
+                    c.qualify_epoch(epoch,SOURCE,image,1,10)
+
     def test_nondelivery_remains_counted_and_must_be_declared(self):
         with tempfile.TemporaryDirectory() as tmp:
             d=Path(tmp);image=self.image(d);epoch=self.epoch(d/'epoch',image)
