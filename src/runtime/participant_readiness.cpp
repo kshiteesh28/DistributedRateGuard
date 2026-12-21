@@ -128,7 +128,16 @@ namespace rateguard::runtime {
           }
         }
         );
-        if(!result.value("healthy",false))return false;
+        if(!result.value("healthy",false)){
+          nlohmann::json failure{{"readiness_stage","Prepare"},{"role",static_cast<unsigned>(p.role)},{"healthy",false}};
+          const auto flags=result.find("health_flags");
+          if(flags!=result.end()&&flags->is_object())for(const auto* key:{"clock_healthy","wall_healthy","recorder_stopped","witness_healthy","engine_draining","workload_failed"}){
+            const auto value=flags->find(key);
+            if(value!=flags->end()&&value->is_boolean())failure["health_flags"][key]=*value;
+          }
+          std::cerr<<failure.dump()<<'\n';
+          return false;
+        }
       }
       return true;
     }
@@ -197,7 +206,7 @@ namespace rateguard::runtime {
           if(drain!=result.end()&&drain->is_object()){
             const auto reason=drain->find("reason_code");
             if(reason!=drain->end()&&reason->is_number_unsigned()&&
-                reason->get<std::uint64_t>()<=static_cast<unsigned>(authority::AuthorityDrainReason::AfterAckEligibilityFailure)){
+                reason->get<std::uint64_t>()<=static_cast<unsigned>(authority::AuthorityDrainReason::TimeoutResolutionFailure)){
               const auto code=reason->get<unsigned>();
               diagnostic["authority_drain"]["reason_code"]=code;
               diagnostic["authority_drain"]["reason"]=authority::AuthorityDrainReasonName(
@@ -211,6 +220,10 @@ namespace rateguard::runtime {
               if(found!=drain->end()&&found->is_number_unsigned()&&found->get<std::uint64_t>()<=255)
                 diagnostic["authority_drain"][key]=*found;
             }
+            const auto process_reason=drain->find("witness_process_failure_reason");
+            if(process_reason!=drain->end()&&process_reason->is_number_unsigned()&&
+               process_reason->get<std::uint64_t>()<=static_cast<unsigned>(platform::LinuxProcessReason::AllocationFailure))
+              diagnostic["authority_drain"]["witness_process_failure_reason"]=*process_reason;
           }
           std::cerr<<diagnostic.dump()<<'\n';
           return false;
@@ -245,7 +258,10 @@ namespace rateguard::runtime {
         );
         if(result.value("state",std::string{
         }
-        )!="ACTIVE"||!result.value("healthy",false))return false;
+        )!="ACTIVE"||!result.value("healthy",false)){
+          std::cerr<<nlohmann::json{{"readiness_stage","EnableAdapters"},{"role",static_cast<unsigned>(p.role)},{"healthy",result.value("healthy",false)}}.dump()<<'\n';
+          return false;
+        }
       }
       return true;
     }

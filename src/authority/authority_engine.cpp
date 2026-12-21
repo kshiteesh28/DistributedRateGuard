@@ -187,12 +187,15 @@ void RecordEngineDrain(detail::AuthorityEngineState& state,AuthorityDrainReason 
   std::uint64_t record=static_cast<std::uint8_t>(reason);
   if(failure){
     record|=(std::uint64_t{1}<<40)|
-        ((static_cast<std::uint64_t>(failure->code)&0xffff)<<8)|
+        ((static_cast<std::uint64_t>(failure->code)&0xff)<<8)|
         ((static_cast<std::uint64_t>(failure->commitment)&0xff)<<24)|
         ((static_cast<std::uint64_t>(failure->stage)&0xff)<<32)|
         ((static_cast<std::uint64_t>(failure->before_send_250us)&0x7f)<<41)|
         ((static_cast<std::uint64_t>(failure->response_250us)&0x7f)<<48)|
         ((static_cast<std::uint64_t>(failure->after_response_250us)&0x7f)<<55);
+    if(failure->process_failure_reason&&
+       *failure->process_failure_reason<=platform::LinuxProcessReason::AllocationFailure)
+      record|=(static_cast<std::uint64_t>(*failure->process_failure_reason)+1U)<<16;
   }
   std::uint64_t expected=0;
   (void)state.drain_record.compare_exchange_strong(expected,record,std::memory_order_acq_rel,
@@ -767,15 +770,61 @@ AuthorityResult AuthorityEngine::CheckTrusted(
   auto witness_result = state->witness->Commit(permit,commit,finalization_deadline,
                                              finalization_cancelled);
   if (const auto* failure = std::get_if<WitnessFailure>(&witness_result)) {
-    LatchEngineDrain(*state,AuthorityDrainReason::WitnessCommitFailure,failure);
+    // A real typed process-probe deadline is different from an identity or
+    // integrity failure. One separate read-only accounting query may prove the
+    // already-applied live state; neither the Commit nor its budget is retried.
+    const bool timeout_only=failure->code==witness::Error::TimedOut&&
+        failure->commitment==Commitment::Possible&&
+        failure->stage==WitnessFailureStage::AfterResponseIdentity&&
+        failure->process_failure_reason==platform::LinuxProcessReason::DeadlineExpired;
+    std::optional<WitnessFailure> resolution_failure;
+    bool attempted_resolution=false;
+    if(timeout_only&&event_ok&&!state->draining.load(std::memory_order_acquire)&&
+       state->gate->phase()==supervisor::EpochPhase::Active){
+      const auto cleanup_deadline=CleanupDeadline(*state);
+      if(cleanup_deadline&&cleanup_deadline->value-kOwnedCompletionNanos>=commit.commit_ns){
+        attempted_resolution=true;
+        const std::atomic_bool accounting_cancelled{false};
+        auto proof=state->witness->ResolveTimedOutCommit(permit,commit,*cleanup_deadline,
+                                                       accounting_cancelled);
+        const auto* receipt=std::get_if<WitnessReceipt>(&proof);
+        if(receipt&&ReceiptMatches(*receipt,commit,fingerprint,payload_hash)){
+          bool resolved=false;
+          {
+            std::lock_guard lock(tenant.mutex);
+            if(tenant.busy&&tenant.uncertain_commit==commit_ptr&&
+               tenant.image==commit.after&&tenant.state_hash==commit.new_state_hash&&
+               !state->draining.load(std::memory_order_acquire)&&
+               state->gate->phase()==supervisor::EpochPhase::Active&&
+               CleanupCompletedInBudget(*state,*cleanup_deadline)){
+              tenant.uncertain_commit.reset();
+              tenant.busy=false;
+              resolved=true;
+            }
+          }
+          if(resolved){
+            lease.reset();
+            // Accounting resolution is never an admission response, even when
+            // the original caller's wider deadline remains in the future.
+            return DeadlineError(Commitment::Committed);
+          }
+          resolution_failure=WitnessFailure{witness::Error::DurabilityUncertain,Commitment::Possible};
+        }else if(const auto* rejected=std::get_if<WitnessFailure>(&proof))resolution_failure=*rejected;
+        else resolution_failure=WitnessFailure{witness::Error::StateMismatch,Commitment::Possible};
+      }
+    }
+    const auto reason=attempted_resolution?AuthorityDrainReason::TimeoutResolutionFailure:
+        AuthorityDrainReason::WitnessCommitFailure;
+    const auto* reported=resolution_failure?&*resolution_failure:failure;
+    LatchEngineDrain(*state,reason,reported);
     {
       std::lock_guard lock(tenant.mutex);
       tenant.busy = false;
     }
     lease.reset();
-    BeginEngineDrain(state, supervisor::DrainCause::AuthorityFailure,AuthorityDrainReason::WitnessCommitFailure,failure);
+    BeginEngineDrain(state,supervisor::DrainCause::AuthorityFailure,reason,reported);
     (void)event_ok;
-    return MapWitnessFailure(*failure, Commitment::Possible);
+    return MapWitnessFailure(*reported,Commitment::Possible);
   }
   const auto& receipt = std::get<WitnessReceipt>(witness_result);
   if (!ReceiptMatches(receipt, commit, fingerprint, payload_hash)) {
@@ -927,15 +976,19 @@ AuthorityDrainStatus AuthorityEngine::drain_status() const noexcept {
   const auto state = state_;
   if (!state) return {AuthorityDrainReason::StateUnavailable, std::nullopt};
   const auto record = state->drain_record.load(std::memory_order_acquire);
-  AuthorityDrainStatus status{static_cast<AuthorityDrainReason>(record & 0xff), std::nullopt};
-  if ((record & (std::uint64_t{1} << 40)) != 0) {
-    status.witness_failure = WitnessFailure{
-        static_cast<witness::Error>((record >> 8) & 0xffff),
-        static_cast<Commitment>((record >> 24) & 0xff),
-        static_cast<WitnessFailureStage>((record >> 32) & 0xff),
-        static_cast<std::uint8_t>((record >> 41) & 0x7f),
-        static_cast<std::uint8_t>((record >> 48) & 0x7f),
-        static_cast<std::uint8_t>((record >> 55) & 0x7f)};
+  AuthorityDrainStatus status{};
+  status.reason=static_cast<AuthorityDrainReason>(record&0xff);
+  if((record&(std::uint64_t{1}<<40))!=0){
+    auto& failure=status.witness_failure.emplace();
+    failure.code=static_cast<witness::Error>((record>>8)&0xff);
+    failure.commitment=static_cast<Commitment>((record>>24)&0xff);
+    failure.stage=static_cast<WitnessFailureStage>((record>>32)&0xff);
+    failure.before_send_250us=static_cast<std::uint8_t>((record>>41)&0x7f);
+    failure.response_250us=static_cast<std::uint8_t>((record>>48)&0x7f);
+    failure.after_response_250us=static_cast<std::uint8_t>((record>>55)&0x7f);
+    const auto encoded_reason=static_cast<std::uint8_t>((record>>16)&0xff);
+    if(encoded_reason!=0)failure.process_failure_reason.emplace(
+        static_cast<platform::LinuxProcessReason>(encoded_reason-1));
   }
   return status;
 }
@@ -968,6 +1021,7 @@ const char* AuthorityDrainReasonName(AuthorityDrainReason reason) noexcept {
     case AuthorityDrainReason::AfterAckDeadline: return "AfterAckDeadline";
     case AuthorityDrainReason::AfterAckGateClosed: return "AfterAckGateClosed";
     case AuthorityDrainReason::AfterAckEligibilityFailure: return "AfterAckEligibilityFailure";
+    case AuthorityDrainReason::TimeoutResolutionFailure: return "TimeoutResolutionFailure";
     case AuthorityDrainReason::ReconcileReceiptMissing: return "ReconcileReceiptMissing";
     case AuthorityDrainReason::ReconcileReceiptMismatch: return "ReconcileReceiptMismatch";
     case AuthorityDrainReason::ReconcileUnexpectedReceipt: return "ReconcileUnexpectedReceipt";
