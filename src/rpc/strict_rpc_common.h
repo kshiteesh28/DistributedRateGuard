@@ -21,11 +21,13 @@ inline constexpr std::uint64_t kMaxAuthorityWaitNanos = 20'000'000ULL;
 
 using DeadlineResult = std::variant<platform::MonoNanos, authority::ServiceError>;
 
-// Converts one gRPC system-clock deadline observation into the shared
-// monotonic clock. The result is capped at 20 ms and never extends the caller
-// deadline. The quota engine revalidates its clock at the commit point.
+// Conservatively converts the gRPC deadline, caps the authority wait at20ms,
+// and intersects it with the presence-validated original common-clock bound.
+// Transport rounding/conversion cannot move that immutable bound forward.
+// The quota engine still samples server time at the commit point.
 [[nodiscard]] DeadlineResult CaptureAuthorityDeadline(
-    const grpc::ServerContext& context, platform::IClock& monotonic_clock) noexcept;
+    const grpc::ServerContext& context, platform::IClock& monotonic_clock,
+    platform::MonoNanos original_caller_deadline) noexcept;
 
 [[nodiscard]] authority::ServiceError ToServiceError(
     const security::PeerAuthFailure& failure,

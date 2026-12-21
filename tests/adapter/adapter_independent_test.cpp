@@ -17,6 +17,8 @@ namespace sup = rateguard::supervisor;
 static_assert(!std::is_default_constructible_v<ad::TrustedRequestContext>);
 static_assert(!std::is_constructible_v<ad::TrustedRequestContext, std::string,
                                       std::string, std::uint64_t>);
+static_assert(!std::is_constructible_v<ad::AdmissionMeasurement,std::uint64_t,
+                                      std::uint64_t,ad::AdmissionTerminalOutcome>);
 
 class AdapterClock final : public rateguard::platform::IClock {
  public:
@@ -257,6 +259,12 @@ void TestRealAllowLimitedAndHistory(const std::string& path) {
               std::chrono::steady_clock::now() - started).count());
     CHECK(result.outcome == ad::AdapterOutcome::Forwarded);
     CHECK(result.http_status == 200 && result.backend_invoked);
+    CHECK(result.admission_measurement.has_value());
+    if(result.admission_measurement){
+      CHECK(result.admission_measurement->outcome() == ad::AdmissionTerminalOutcome::Allow);
+      CHECK(result.admission_measurement->receipt_ns() == 100);
+      CHECK(result.admission_measurement->terminal_ns() == 100);
+    }
     CHECK(backend.completed_count() == i + 1);
     CHECK(std::find(ids.begin(), ids.end(), result.attempt_id) == ids.end());
     ids.push_back(result.attempt_id);
@@ -265,6 +273,9 @@ void TestRealAllowLimitedAndHistory(const std::string& path) {
   CHECK(before_limited_balance == 0 && Version(fixture) == before + 3);
   const auto limited = Handle(*adapter, *context, backend);
   CHECK(limited.outcome == ad::AdapterOutcome::Limited && limited.http_status == 429);
+  CHECK(limited.admission_measurement.has_value());
+  if(limited.admission_measurement)
+    CHECK(limited.admission_measurement->outcome() == ad::AdmissionTerminalOutcome::Limited);
   CHECK(!limited.backend_invoked && backend.completed_count() == 3);
   CHECK(limited.retry_delay_ns == 666'666'667ULL);
   // LIMITED is a durable decision with its own version, but spends no quota.
@@ -331,6 +342,9 @@ void TestTrustedContexts(const std::string& path) {
   const auto before = Version(fixture);
   const auto result = Handle(*adapter, *foreign_context, backend);
   CHECK(!result.backend_invoked && result.http_status != 200);
+  CHECK(result.admission_measurement.has_value());
+  if(result.admission_measurement)
+    CHECK(result.admission_measurement->outcome() == ad::AdmissionTerminalOutcome::Forbidden);
   CHECK(backend.completed_count() == 0 && Version(fixture) == before);
 }
 
@@ -343,6 +357,47 @@ class FailingBackend final : public be::IProtectedBackend {
   }
   unsigned calls{0};
 };
+
+class AdvancingBackend final : public be::IProtectedBackend {
+ public:
+  AdvancingBackend(AdapterClock& clock,
+      std::optional<ev::EventRecorder::ProducerHandle>&& producer)
+      :clock_(clock), backend_(clock,std::move(producer)){}
+  be::BackendResult Forward(const ad::TrustedRequestContext& context,
+      const ev::AttemptId& id,rateguard::platform::MonoNanos deadline) noexcept override {
+    clock_.now.store(4'000'000'100ULL);
+    return backend_.Forward(context,id,deadline);
+  }
+ private:
+  AdapterClock& clock_;
+  be::CountingBackend backend_;
+};
+
+void TestAdmissionMeasurementExcludesBackend(const std::string& path) {
+  RpcFixture fixture(path,true);
+  if(!fixture.engine)return;
+  AuthorityNode authority(fixture);
+  AdmissionNode admission(fixture,authority);
+  if(!admission.server)return;
+  AdapterClock clock;
+  auto adapter=MakeAdapter(fixture,admission.port,clock);
+  auto context=Context(fixture);
+  if(!adapter||!context)return;
+  AdvancingBackend backend(clock,std::move(fixture.backend_producer));
+  const auto result=Handle(*adapter,*context,backend);
+  CHECK(result.outcome == ad::AdapterOutcome::Forwarded && result.backend_invoked);
+  CHECK(result.admission_measurement.has_value());
+  if(result.admission_measurement){
+    const auto& measured=*result.admission_measurement;
+    CHECK(measured.outcome() == ad::AdmissionTerminalOutcome::Allow);
+    CHECK(measured.receipt_ns() == 100 && measured.terminal_ns() == 100);
+    const auto received=Events(fixture,ev::Stage::Received);
+    const auto completed=Events(fixture,ev::Stage::Completed);
+    CHECK(received.size() == 1 && completed.size() == 1);
+    if(received.size() == 1)CHECK(received.front().timestamp_ns == measured.terminal_ns());
+    if(completed.size() == 1)CHECK(completed.front().timestamp_ns == 4'000'000'100ULL);
+  }
+}
 
 void TestBackendFailureNoRefundOrRetry(const std::string& path) {
   RpcFixture fixture(path, true);
@@ -361,11 +416,21 @@ void TestBackendFailureNoRefundOrRetry(const std::string& path) {
   const auto result = Handle(*adapter, *context, failure);
   CHECK(result.outcome == ad::AdapterOutcome::BackendFailure);
   CHECK(result.http_status == 502 && result.backend_invoked && failure.calls == 1);
+  CHECK(result.admission_measurement.has_value());
+  if(result.admission_measurement){
+    CHECK(result.admission_measurement->outcome() == ad::AdmissionTerminalOutcome::Allow);
+    CHECK(result.admission_measurement->terminal_ns() == 100);
+  }
   CHECK(Version(fixture) == before + 1);
   CHECK(initial_balance == 6'000'000'000ULL);
   CHECK(Balance(fixture) == initial_balance - 2'000'000'000ULL);
-  CHECK(Handle(*adapter, *context, backend).outcome == ad::AdapterOutcome::Forwarded);
-  CHECK(Handle(*adapter, *context, backend).outcome == ad::AdapterOutcome::Forwarded);
+  for(unsigned iteration=0;iteration<2;++iteration){
+    const auto started=std::chrono::steady_clock::now();
+    const auto forwarded=Handle(*adapter,*context,backend);
+    if(forwarded.outcome!=ad::AdapterOutcome::Forwarded)
+      DiagnoseAllowFailure(fixture,forwarded,iteration,std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-started).count());
+    CHECK(forwarded.outcome==ad::AdapterOutcome::Forwarded);
+  }
   const auto before_limited_balance = Balance(fixture);
   CHECK(before_limited_balance == 0 && Version(fixture) == before + 3);
   CHECK(Handle(*adapter, *context, backend).outcome == ad::AdapterOutcome::Limited);
@@ -390,8 +455,27 @@ void TestRealUnavailableNoForward(const std::string& path) {
   authority.Stop();
   const auto result = Handle(*adapter, *context, backend);
   CHECK(result.outcome == ad::AdapterOutcome::Unavailable && result.http_status == 503);
+  CHECK(result.admission_measurement.has_value());
+  if(result.admission_measurement)
+    CHECK(result.admission_measurement->outcome() == ad::AdmissionTerminalOutcome::Unavailable);
   CHECK(!result.backend_invoked && backend.completed_count() == 0);
   CHECK(Version(fixture) == before && Events(fixture, ev::Stage::Forwarded).empty());
+  const std::atomic_bool cancelled{true};
+  const auto cancelled_result=adapter->Handle(*context,ad::MonoDeadline{{1000}},
+      std::chrono::system_clock::now()+std::chrono::seconds(5),cancelled,backend);
+  CHECK(cancelled_result.outcome == ad::AdapterOutcome::Cancelled && !cancelled_result.backend_invoked);
+  CHECK(cancelled_result.admission_measurement.has_value());
+  if(cancelled_result.admission_measurement){
+    CHECK(cancelled_result.admission_measurement->outcome() == ad::AdmissionTerminalOutcome::Cancelled);
+    CHECK(cancelled_result.admission_measurement->receipt_ns() == 100 &&
+          cancelled_result.admission_measurement->terminal_ns() == 100);
+  }
+  const auto expired=Handle(*adapter,*context,backend,100);
+  CHECK(expired.outcome == ad::AdapterOutcome::DeadlineExceeded && !expired.backend_invoked);
+  CHECK(expired.admission_measurement.has_value());
+  if(expired.admission_measurement)
+    CHECK(expired.admission_measurement->outcome() == ad::AdmissionTerminalOutcome::DeadlineExceeded);
+  CHECK(Version(fixture) == before && backend.completed_count() == 0);
 }
 
 void TestLateAllowAndDrain(const std::string& path, bool drain) {
@@ -456,6 +540,8 @@ class NonAllowService final : public rg::AdmissionService::Service {
   grpc::Status CheckAdmission(grpc::ServerContext*, const rg::CheckAdmissionRequest* request,
                              rg::AdmissionDecision* response) override {
     ++calls;
+    has_original_deadline.store(request->has_caller_deadline_mono_ns());
+    original_deadline.store(request->caller_deadline_mono_ns());
     const auto delay = delay_ms.load(std::memory_order_acquire);
     if (delay != 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
     response->set_outcome(outcome.load(std::memory_order_acquire));
@@ -468,6 +554,8 @@ class NonAllowService final : public rg::AdmissionService::Service {
   std::atomic<rg::DecisionOutcome> outcome{rg::DECISION_OUTCOME_UNAVAILABLE};
   std::atomic<unsigned> delay_ms{0};
   std::atomic<unsigned> calls{0};
+  std::atomic_bool has_original_deadline{false};
+  std::atomic<std::uint64_t> original_deadline{0};
 };
 
 void TestPublicDeadlineDoesNotUseInternalAuthorityCap(const std::string& path) {
@@ -503,6 +591,8 @@ void TestPublicDeadlineDoesNotUseInternalAuthorityCap(const std::string& path) {
               std::chrono::steady_clock::now() - started).count());
     CHECK(result.outcome == ad::AdapterOutcome::Forwarded && result.http_status == 200);
     CHECK(result.backend_invoked && backend.completed_count() == 1 && service.calls == 1);
+    CHECK(service.has_original_deadline.load());
+    CHECK(service.original_deadline.load()==50'000'100ULL);
     CHECK(Events(fixture, ev::Stage::Forwarded).size() == 1);
     CHECK(Events(fixture, ev::Stage::Completed).size() == 1);
     CheckAdapterReservations(fixture, 2);
@@ -553,6 +643,7 @@ int main(int argc, char** argv) {
   TestConcurrentForwardAttempt();
   TestDrainSerializesWithForwardTransition(argv[1]);
   TestRealAllowLimitedAndHistory(argv[1]);
+  TestAdmissionMeasurementExcludesBackend(argv[1]);
   TestTrustedContexts(argv[1]);
   TestBackendFailureNoRefundOrRetry(argv[1]);
   TestRealUnavailableNoForward(argv[1]);
@@ -563,3 +654,4 @@ int main(int argc, char** argv) {
   TestPublicDeadlineDoesNotUseInternalAuthorityCap(argv[1]);
   return failures == 0 ? 0 : 1;
 }
+

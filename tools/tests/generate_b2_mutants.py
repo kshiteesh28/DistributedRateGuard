@@ -15,10 +15,10 @@ PAIR_GUARDS = (
                                request.tenant_id(), request.operation_id()))
       return Denied(Reason::UnauthorizedPair);""",
 )
-PIN_GUARD = """    if (presented_digest != registered->peer.leaf_der_sha256) {
-      return Failure(PeerAuthFailureReason::LeafPinMismatch,
-                     PeerAuthDisposition::Unauthenticated);
-    }"""
+PIN_GUARD = """      if (presented_digest != registered->peer.leaf_der_sha256) {
+        return Failure(PeerAuthFailureReason::LeafPinMismatch,
+                       PeerAuthDisposition::Unauthenticated);
+      }"""
 
 
 def replace_exact(source: str, anchor: str, replacement: str, count: int) -> str:
@@ -41,7 +41,7 @@ def main() -> int:
     for anchor in PAIR_GUARDS:
         pair_mutant = replace_exact(
             pair_mutant, anchor, "    // MUTATION: permission guard omitted", 1)
-    pin_mutant = replace_exact(auth, PIN_GUARD, "    // MUTATION: certificate pin comparison omitted", 1)
+    pin_mutant = replace_exact(auth, PIN_GUARD, "      // MUTATION: certificate pin comparison omitted", 1)
     (args.out_dir / "authorization_resolver_pair_mutant.cpp").write_text(
         pair_mutant, encoding="utf-8")
     (args.out_dir / "peer_authenticator_pin_mutant.cpp").write_text(

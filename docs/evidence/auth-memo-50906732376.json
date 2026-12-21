@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "scope": "Focused native component qualification only",
+  "source_commit": "ee450b56598d0b9fe0c7069403955d831f2f61bd",
+  "run": 50906732376,
+  "job": 157140725433,
+  "normal": {
+    "groups": 6,
+    "result": "PASS"
+  },
+  "asan_ubsan": {
+    "groups": 6,
+    "result": "PASS",
+    "leak_detection": true,
+    "halt_on_error": true
+  },
+  "groups": [
+    "peer_authenticator",
+    "authorization",
+    "peer_authorization_rpc",
+    "peer_authorization_mutation",
+    "peer_authorization_harness",
+    "strict_services_independent"
+  ],
+  "security": "Fresh context, identity, clock/certificate validity, authorization, cancellation and deadlines remain checked",
+  "performance": "NOT_MEASURED",
+  "runtime_capacity_acceptance": "NOT_EVALUATED",
+  "full_release_acceptance": "NOT_EVALUATED"
+}

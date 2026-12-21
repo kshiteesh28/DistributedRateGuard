@@ -174,7 +174,7 @@ class DirectWitness final : public rateguard::authority::IStateWitness {
   explicit DirectWitness(w::WitnessStateMachine& state) : state_(state) {}
   rateguard::authority::WitnessResult<rateguard::authority::WitnessPermit> Validate(
       const w::StrictRequest& request, const w::BucketImage& image,
-      rateguard::platform::MonoNanos, const std::atomic_bool&) noexcept override {
+      rateguard::platform::MonoNanos deadline, const std::atomic_bool&) noexcept override {
     auto reservation = state_.Validate(request, image);
     const auto* value = std::get_if<w::Reservation>(&reservation);
     if (value == nullptr) return rateguard::authority::WitnessFailure{
@@ -190,6 +190,7 @@ class DirectWitness final : public rateguard::authority::IStateWitness {
         token = next_token_++;
         reservations_.emplace(token, *value);
         ++validate_calls_;
+        last_validate_deadline_=deadline.value;
         callback = after_validate_;
       }
       if (callback) callback();
@@ -282,6 +283,10 @@ class DirectWitness final : public rateguard::authority::IStateWitness {
     std::lock_guard lock(mutex_);
     return validate_calls_;
   }
+  [[nodiscard]] std::uint64_t last_validate_deadline() const {
+    std::lock_guard lock(mutex_);
+    return last_validate_deadline_;
+  }
   [[nodiscard]] unsigned commit_calls() const {
     std::lock_guard lock(mutex_);
     return commit_calls_;
@@ -297,6 +302,7 @@ class DirectWitness final : public rateguard::authority::IStateWitness {
   std::uint64_t next_token_{1};
   std::function<void()> after_validate_;
   std::function<void()> after_commit_;
+  std::uint64_t last_validate_deadline_{};
   unsigned validate_calls_{0};
   unsigned commit_calls_{0};
   unsigned abort_calls_{0};
@@ -638,10 +644,13 @@ struct AdmissionNode final {
   std::unique_ptr<grpc::Server> server;
   int port{0};
 
-  AdmissionNode(RpcFixture& fixture, const AuthorityNode& authority_server) {
+  AdmissionNode(RpcFixture& fixture, const AuthorityNode& authority_server)
+      : AdmissionNode(fixture,authority_server.port) {}
+
+  AdmissionNode(RpcFixture& fixture,int authority_port) {
     sec::PinnedPeerClientConfig authority_config{
         sec::ClientCallPurpose::ReplicaToAuthority,
-        "127.0.0.1:" + std::to_string(authority_server.port),
+        "127.0.0.1:" + std::to_string(authority_port),
         fixture.replica->registered.uri, fixture.authority->registered.uri,
         fixture.pki.root_certificate_pem(), fixture.replica->certificate_pem,
         fixture.replica->private_key_pem};

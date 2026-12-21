@@ -362,7 +362,8 @@ grpc::Status AdmissionService::CheckAdmission(
   auto commit_permit = std::move(std::get<supervisor::CommitLease>(gate_permit));
   (void)commit_permit;
 
-  const auto deadline = rpc::CaptureAuthorityDeadline(*context, impl_->clock);
+  const platform::MonoNanos original_caller_deadline{request->caller_deadline_mono_ns()};
+  const auto deadline = rpc::CaptureAuthorityDeadline(*context,impl_->clock,original_caller_deadline);
   if (const auto* failure = std::get_if<ServiceError>(&deadline)) {
     const auto outcome = rpc::ApplicationDecisionOutcome(*failure);
     const auto event_outcome = outcome &&
@@ -380,7 +381,7 @@ grpc::Status AdmissionService::CheckAdmission(
 
   std::atomic_bool cancelled{context->IsCancelled()};
   const auto result = impl_->authority_client.Check(authorized,
-      std::get<platform::MonoNanos>(deadline), context->deadline(), cancelled);
+      std::get<platform::MonoNanos>(deadline),original_caller_deadline,context->deadline(),cancelled);
 
   events::Outcome event_outcome = EventOutcome(result);
   grpc::Status final_status = grpc::Status::OK;
@@ -389,8 +390,11 @@ grpc::Status AdmissionService::CheckAdmission(
   rateguard::v1::DecisionOutcome wire_outcome = rateguard::v1::DECISION_OUTCOME_UNAVAILABLE;
 
   if (const auto* service_error = std::get_if<ServiceError>(&result)) {
-    if (service_error->commitment == contract::Commitment::Possible)
-      impl_->event_history_incomplete.store(true, std::memory_order_release);
+    // Caller uncertainty is an observed terminal outcome, not a missing event.
+    // Publish it below; the independent checker must reconcile it with the
+    // complete authority history/journal. Missing evidence at any owner still
+    // invalidates the run, and actual response-publication failure seals this
+    // producer incomplete. An uncertain result never authorizes forwarding.
     final_status = StatusOrApplicationError(*service_error, *response);
     const auto outcome = rpc::ApplicationDecisionOutcome(*service_error);
     if (outcome) {

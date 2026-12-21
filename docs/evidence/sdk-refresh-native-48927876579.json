@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "scope": "partial_refreshed_sdk_native_observation",
+  "qualified": false,
+  "run_id": 48927876579,
+  "job_id": 150482790558,
+  "review_head": "b5c8d3ba9ea816ce271adb790472db9f28d209ca",
+  "tested_merge_commit": "0f5308aea6b68ed74ec38c7c6f9ffd7724e2c4c2",
+  "image_id": "sha256:89d45e54fd17738bc78445398b250afc072e27ef405f17e182e86ece81fb8643",
+  "observed_primary_package_versions": {
+    "libgrpc++-dev": "1.51.1-4.1build5",
+    "libgrpc-dev": "1.51.1-4.1build5",
+    "libprotobuf-dev": "3.21.12-8.2ubuntu0.4",
+    "protobuf-compiler": "3.21.12-8.2ubuntu0.4",
+    "protobuf-compiler-grpc": "1.51.1-4.1build5",
+    "libssl-dev": "3.0.13-0ubuntu3.18",
+    "zlib1g-dev": "1:1.3.dfsg-3.1ubuntu2.3",
+    "nlohmann-json3-dev": "3.11.3-1"
+  },
+  "observed_passes": {
+    "focused_normal_ctest_groups": 11,
+    "focused_sanitizer_ctest_groups": 11,
+    "witness_sanitizer_ctest_groups": 8,
+    "strict_smoke_complete_decisions": 20,
+    "strict_smoke_independent_history": "PASS",
+    "idle_role_kill_containment_cases": 3
+  },
+  "failed_check": {
+    "name": "Check one million actual strict commits independently",
+    "reason": "first epoch supervisor_failed / workload_failed",
+    "accepted_campaign_commits": 0,
+    "numerical_target_met": false
+  },
+  "not_run": [
+    "two complete independent clean builds and code-generation comparison",
+    "remaining full sanitizer lanes",
+    "final exact build-manifest verification",
+    "controlled disposable-VM reboot"
+  ],
+  "limitations": [
+    "Focused successes do not qualify the refreshed SDK lock or Release A.",
+    "Idle fault cases killed roles before workload start; admission safety evidence remains UNKNOWN.",
+    "Later proposed source changes need a fresh exact-source native run.",
+    "build-lock.json remains frozen_pending_verification with validated=false."
+  ]
+}

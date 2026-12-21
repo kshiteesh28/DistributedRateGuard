@@ -68,11 +68,25 @@ class NativeUnixHttpTransport final : public IUnixHttpTransport {
       UnixHttpMethod method, std::string_view target,
       platform::MonoNanos absolute_deadline,
       const std::atomic_bool& cancel_requested) noexcept override {
+    return Exchange(method, target, {}, false, absolute_deadline, cancel_requested);
+  }
+  UnixHttpResult RoundTripJson(UnixHttpMethod method, std::string_view target,
+      std::string_view body, platform::MonoNanos deadline,
+      const std::atomic_bool& cancel) noexcept override {
+    if (method != UnixHttpMethod::Post || body.empty() ||
+        body.size() > kUnixHttpMaxJsonRequestBodyBytes || body.find('\0') != std::string_view::npos)
+      return Failure(UnixHttpFailureReason::InvalidTarget);
+    return Exchange(method, target, body, true, deadline, cancel);
+  }
+ private:
+  UnixHttpResult Exchange(UnixHttpMethod method, std::string_view target,
+      std::string_view body, bool json, platform::MonoNanos absolute_deadline,
+      const std::atomic_bool& cancel_requested) noexcept {
     bool sent = false;
     try {
       if (!detail::IsValidOriginFormTarget(target))
         return Failure(UnixHttpFailureReason::InvalidTarget);
-      if (method != UnixHttpMethod::Get && method != UnixHttpMethod::Post)
+      if (method != UnixHttpMethod::Get && method != UnixHttpMethod::Post && method != UnixHttpMethod::Delete)
         return Failure(UnixHttpFailureReason::InvalidTarget);
 
       const auto initial_now = SafeNow(false);
@@ -148,11 +162,16 @@ class NativeUnixHttpTransport final : public IUnixHttpTransport {
       }
 
       std::string request;
-      request.reserve(target.size() + 128);
-      request.append(method == UnixHttpMethod::Get ? "GET " : "POST ");
+      request.reserve(target.size() + body.size() + 160);
+      request.append(method == UnixHttpMethod::Get ? "GET " : method == UnixHttpMethod::Post ? "POST " : "DELETE ");
       request.append(target);
-      request.append(" HTTP/1.1\r\nHost: docker\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
-      if (request.size() > kUnixHttpMaxRequestBytes)
+      request.append(" HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n");
+      if (json) request.append("Content-Type: application/json\r\n");
+      request.append("Content-Length: ");
+      request.append(std::to_string(body.size()));
+      request.append("\r\n\r\n");
+      request.append(body);
+      if (request.size() > kUnixHttpMaxRequestBytes + (json ? kUnixHttpMaxJsonRequestBodyBytes : 0))
         return Failure(UnixHttpFailureReason::InvalidTarget, sent);
 
       std::size_t written = 0;

@@ -37,7 +37,8 @@ ValidateCheckAdmissionRequest(const CheckAdmissionRequest& request,
                               std::string_view configured_operation,
                               std::string_view active_epoch_id,
                               std::string_view active_policy_digest) noexcept {
-  if (!contract::IsValidIdentifier(request.tenant_id()) ||
+  if (!request.has_caller_deadline_mono_ns() || request.caller_deadline_mono_ns()==0 ||
+      !contract::IsValidIdentifier(request.tenant_id()) ||
       !contract::IsValidIdentifier(request.operation_id()) ||
       !contract::HasExactWidth(request.attempt_id(), 16) ||
       !contract::HasExactWidth(request.epoch_id(), 16) ||

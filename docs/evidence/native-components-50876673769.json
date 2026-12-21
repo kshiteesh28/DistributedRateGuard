@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "scope": "Native component and runtime observations; Release A/B/C acceptance is not achieved",
+  "run_id": 50876673769,
+  "job_id": 157037648553,
+  "review_source": "c1d628805b0fd4a8f4e0711217040492729d1718",
+  "tested_merge_source": "ea1a84fbc055ca5a70216906f7900f28f97fa034",
+  "integration_source": "ba14c971f2c2754c743c4872696db0d55037fb13",
+  "workflow_conclusion": "failure",
+  "observed": {
+    "clean_builds": [
+      {
+        "test_groups": 102,
+        "result": "PASS"
+      },
+      {
+        "test_groups": 102,
+        "result": "PASS"
+      }
+    ],
+    "retained_sanitizer_lanes": "PASS",
+    "sdk_manifest_equality": "PASS",
+    "smoke": {
+      "offered": 20,
+      "validated_decisions": 20,
+      "forwarded": 20,
+      "completed": 20,
+      "history": "PASS"
+    },
+    "fault_containment": {
+      "post_confirmed_forwarding_targets": [
+        "authority",
+        "witness",
+        "replica00"
+      ],
+      "idle_targets": [
+        "authority",
+        "witness",
+        "replica00"
+      ],
+      "result": "PASS",
+      "admission_history": "UNKNOWN",
+      "lost_ack_window_acceptance": "NOT_EVALUATED"
+    },
+    "strict_first_epoch": {
+      "offered": 100000,
+      "received": 100000,
+      "validated_decisions": 360,
+      "authority_terminal_events_reported_under_old_strict_decisions_label": 1797,
+      "terminal_errors": 99990,
+      "timely_allow": 10,
+      "timely_limited": 0,
+      "forwarded": 10,
+      "completed": 10,
+      "history": "PASS",
+      "campaign": "FAIL",
+      "reason": "incomplete_decision_inventory"
+    },
+    "controlled_vm": {
+      "verdict": "UNKNOWN",
+      "blockers": [
+        "native_recovery_or_successor_not_closed",
+        "native_trust_rotation_unavailable"
+      ]
+    }
+  },
+  "limitations": [
+    "Passing component, smoke and containment checks do not imply full release safety or service qualification.",
+    "The current strict_decisions counter includes no-charge authority terminal errors; independently reviewed correction is pending.",
+    "The million-validated-decision gate and99% timely terminal gate remain unmet.",
+    "No performance benefit from an unqualified candidate is claimed."
+  ],
+  "final_pr_13": "KEEP_UNMERGED"
+}

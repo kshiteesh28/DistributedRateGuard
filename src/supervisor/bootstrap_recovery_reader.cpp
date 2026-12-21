@@ -1,4 +1,6 @@
 #include "supervisor/bootstrap_recovery_reader.h"
+#include "supervisor/host_boot_anchor.h"
+#include "supervisor/recovery_close.h"
 #include "supervisor/epoch_artifact_layout.h"
 
 #include "platform/file_io.h"
@@ -222,6 +224,22 @@ void ProcessBootstrapIntent(ScanContext& ctx, int root_fd, std::size_t epoch_ind
   for (const auto& entry : child_before.entries) {
     if (!entry.stat_ok) {
       AddEpochIssue(ctx, epoch_index, RecoveryIssueCode::InvalidIntentFile);
+      continue;
+    }
+    if (entry.name == kRecoveryCloseTemp) {
+      AddEpochIssue(ctx, epoch_index, RecoveryIssueCode::RecoveryCloseTemporaryPresent);
+      continue;
+    }
+    if (entry.name == kRecoveryCloseFile) {
+      if (!IsOwnedIntentFile(entry.st) || entry.st.st_size <= 0 ||
+          static_cast<std::uint64_t>(entry.st.st_size) > kMaxRecoveryCloseBytes) {
+        AddEpochIssue(ctx, epoch_index, RecoveryIssueCode::InvalidRecoveryClose);
+      } else if (static_cast<std::uint64_t>(entry.st.st_size) > kMaxRecoveryAggregateBytes - ctx.bytes_reserved) {
+        AddEpochIssue(ctx, epoch_index, RecoveryIssueCode::AggregateByteLimit);
+        ctx.stop = true;
+      } else {
+        ctx.bytes_reserved += static_cast<std::size_t>(entry.st.st_size);
+      }
       continue;
     }
     if (entry.name == kIntentFileName) found_intent = true;
@@ -820,6 +838,54 @@ BootstrapRecoveryReadResult BootstrapRecoveryReader::Read(
       if (ctx.stop) break;
       if (!entry.stat_ok) AddRootIssue(ctx, RecoveryIssueCode::RootEntryStatFailed);
       if (entry.name == kLockName || entry.name == kAnchorName) continue;
+      if (entry.name == kHostBootAnchorTemp) {
+        AddRootIssue(ctx, RecoveryIssueCode::HostBootAnchorTemporaryPresent);
+        continue;
+      }
+      if (entry.name == kHostBootAnchorFile) {
+        if (!entry.stat_ok || !std::holds_alternative<std::monostate>(HostBootAnchor::ValidateStored(owner)))
+          AddRootIssue(ctx, RecoveryIssueCode::InvalidHostBootAnchor);
+        continue;
+      }
+      if (entry.name == kLaunchJournalTemp) {
+        AddRootIssue(ctx, RecoveryIssueCode::LaunchJournalTemporaryPresent);
+        continue;
+      }
+      if (entry.name == kLaunchJournalFile) {
+        if (!entry.stat_ok || !IsOwnedIntentFile(entry.st) ||
+            static_cast<std::uint64_t>(entry.st.st_size) > kMaxLaunchJournalBytes) {
+          AddRootIssue(ctx, RecoveryIssueCode::InvalidLaunchJournal);
+          continue;
+        }
+        const auto size=static_cast<std::size_t>(entry.st.st_size);
+        if(size>kMaxRecoveryAggregateBytes-ctx.bytes_reserved) {
+          AddRootIssue(ctx,RecoveryIssueCode::AggregateByteLimit);ctx.stop=true;break;
+        }
+        ctx.bytes_reserved+=size;
+        UniqueFd journal(::openat(root.get(),kLaunchJournalFile,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC));
+        struct stat opened{},after{},path{};
+        std::string bytes;
+        if(journal.get()<0||::fstat(journal.get(),&opened)!=0||Identity(opened)!=Identity(entry.st)||
+           !ReadAll(journal.get(),bytes,size)) {
+          AddRootIssue(ctx,RecoveryIssueCode::InvalidLaunchJournal);continue;
+        }
+        auto decoded=DecodeLaunchJournalV1(bytes);
+        if(!std::holds_alternative<LaunchJournalSnapshot>(decoded)) {
+          AddRootIssue(ctx,RecoveryIssueCode::InvalidLaunchJournal);continue;
+        }
+        auto data=std::get<LaunchJournalSnapshot>(std::move(decoded));
+        if(data.domain!=owner.domain_id()) {AddRootIssue(ctx,RecoveryIssueCode::DomainMismatch);continue;}
+        std::size_t retained=0;for(const auto& epoch:data.epochs)retained+=epoch.records.size();
+        if(retained>kMaxRecoveryAggregateParticipants-ctx.participants_retained) {
+          AddRootIssue(ctx,RecoveryIssueCode::AggregateParticipantLimit);ctx.stop=true;break;
+        }
+        ctx.participants_retained+=retained;
+        snapshot->launch_journal=std::make_shared<const LaunchJournalSnapshot>(std::move(data));
+        if(::fstat(journal.get(),&after)!=0||::fstatat(root.get(),kLaunchJournalFile,&path,AT_SYMLINK_NOFOLLOW)!=0||
+           Identity(after)!=Identity(opened)||Identity(path)!=Identity(opened))
+          AddRootIssue(ctx,RecoveryIssueCode::LaunchJournalChanged);
+        continue;
+      }
       if (!entry.name.starts_with(kEpochDirectoryPrefix)) {
         AddRootIssue(ctx, RecoveryIssueCode::UnexpectedRootEntry);
         continue;
@@ -857,6 +923,24 @@ BootstrapRecoveryReadResult BootstrapRecoveryReader::Read(
     } else if (!found_any_epoch_dir || std::none_of(snapshot->epochs.begin(), snapshot->epochs.end(),
         [](const auto& epoch) { return epoch.inventory != nullptr; })) {
       AddRootIssue(ctx, RecoveryIssueCode::NoValidIntents);
+    }
+
+    // Root entry order is irrelevant: validate sidecars only after the full
+    // retained journal and inventories have been parsed.
+    for (std::size_t i = 0; i < snapshot->epochs.size() && !ctx.stop; ++i) {
+      const auto& diagnostic = snapshot->epochs[i];
+      const auto epoch = epoch_layout_v1::ParseEpochDirectoryName(diagnostic.directory_name);
+      if (!epoch) continue;
+      UniqueFd directory(openat(root.get(), diagnostic.directory_name.c_str(), O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC));
+      struct stat sidecar{};
+      if (directory.get() < 0) {
+        AddEpochIssue(ctx, i, RecoveryIssueCode::InvalidRecoveryClose);
+      } else if (fstatat(directory.get(), kRecoveryCloseFile, &sidecar, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!std::holds_alternative<RecoveryCloseRecord>(RecoveryCloseStore::Read(owner, *epoch)))
+          AddEpochIssue(ctx, i, RecoveryIssueCode::InvalidRecoveryClose);
+      } else if (errno != ENOENT) {
+        AddEpochIssue(ctx, i, RecoveryIssueCode::InvalidRecoveryClose);
+      }
     }
 
     // Compare the union of bootstrap and manifest targets across epochs.

@@ -38,6 +38,7 @@ struct AuthorityEngineState final {
   std::optional<events::EventRecorder::ProducerHandle> event_producer;
   std::vector<std::unique_ptr<TenantState>> tenants;
   std::atomic_bool draining{false};
+  std::atomic<std::uint64_t> drain_record{0};
 };
 
 }  // namespace detail
@@ -76,6 +77,10 @@ ServiceError CancelledError(Commitment commitment) noexcept {
 ServiceError InternalError(Commitment commitment) noexcept {
   return MakeError(ErrorCategory::Internal, ErrorCode::Internal, commitment);
 }
+bool CallerExpiry(const std::optional<ServiceError>& error) noexcept {
+  return error&&error->category==ErrorCategory::Deadline&&
+      (error->code==ErrorCode::DeadlineExceeded||error->code==ErrorCode::Cancelled);
+}
 
 bool ValidClockIdentity(const platform::ClockIdentity& id) noexcept {
   return !AllZero(id.boot_uuid) && id.namespace_device != 0 && id.namespace_inode != 0 &&
@@ -86,6 +91,7 @@ bool ValidClockIdentity(const platform::ClockIdentity& id) noexcept {
 struct ClockSample final {
   std::uint64_t now{};
 };
+constexpr std::uint64_t kOwnedCompletionNanos=20'000'000ULL;
 std::optional<ClockSample> ReadTrustedClock(platform::IClock& clock,
                                            const platform::ClockIdentity& expected) noexcept {
   try {
@@ -103,6 +109,33 @@ std::optional<ClockSample> ReadTrustedClock(platform::IClock& clock,
   } catch (...) {
     return std::nullopt;
   }
+}
+
+std::optional<platform::MonoNanos> CleanupDeadline(
+    const detail::AuthorityEngineState& state) noexcept {
+  const auto sample=ReadTrustedClock(*state.clock,state.expected_clock);
+  if(!sample||sample->now<state.header.genesis_ns||
+     sample->now>std::numeric_limits<std::uint64_t>::max()-kOwnedCompletionNanos)
+    return std::nullopt;
+  return platform::MonoNanos{sample->now+kOwnedCompletionNanos};
+}
+
+bool CleanupCompletedInBudget(const detail::AuthorityEngineState& state,
+                              platform::MonoNanos deadline) noexcept {
+  const auto sample=ReadTrustedClock(*state.clock,state.expected_clock);
+  return sample&&sample->now>=state.header.genesis_ns&&
+      sample->now>=deadline.value-kOwnedCompletionNanos&&sample->now<deadline.value;
+}
+
+WitnessResult<std::monostate> AbortAbandonedPermit(
+    const detail::AuthorityEngineState& state,const WitnessPermit& permit) noexcept {
+  const auto deadline=CleanupDeadline(state);
+  if(!deadline)return WitnessFailure{witness::Error::ClockUnavailable,Commitment::Possible};
+  const std::atomic_bool internal_cancelled{false};
+  auto result=state.witness->Abort(permit,*deadline,internal_cancelled);
+  if(std::holds_alternative<std::monostate>(result)&&!CleanupCompletedInBudget(state,*deadline))
+    return WitnessFailure{witness::Error::TimedOut,Commitment::Possible};
+  return result;
 }
 
 std::size_t FindTenant(const detail::AuthorityEngineState& state,
@@ -146,6 +179,35 @@ bool PublishEvent(events::EventRecorder::ProducerHandle& producer,
   return producer.Publish(std::move(reservation), event) == events::RecorderError::None;
 }
 
+void RecordEngineDrain(detail::AuthorityEngineState& state,AuthorityDrainReason reason,
+                      const WitnessFailure* failure=nullptr) noexcept {
+  // One CAS publishes reason + optional failure together. It never overwrites
+  // the first observation; the serving fence is set separately at its existing
+  // failure boundary. No witness wire or mutable tenant state is consulted.
+  std::uint64_t record=static_cast<std::uint8_t>(reason);
+  if(failure){
+    record|=(std::uint64_t{1}<<40)|
+        ((static_cast<std::uint64_t>(failure->code)&0xff)<<8)|
+        ((static_cast<std::uint64_t>(failure->commitment)&0xff)<<24)|
+        ((static_cast<std::uint64_t>(failure->stage)&0xff)<<32)|
+        ((static_cast<std::uint64_t>(failure->before_send_250us)&0x7f)<<41)|
+        ((static_cast<std::uint64_t>(failure->response_250us)&0x7f)<<48)|
+        ((static_cast<std::uint64_t>(failure->after_response_250us)&0x7f)<<55);
+    if(failure->process_failure_reason&&
+       *failure->process_failure_reason<=platform::LinuxProcessReason::AllocationFailure)
+      record|=(static_cast<std::uint64_t>(*failure->process_failure_reason)+1U)<<16;
+  }
+  std::uint64_t expected=0;
+  (void)state.drain_record.compare_exchange_strong(expected,record,std::memory_order_acq_rel,
+                                                   std::memory_order_acquire);
+}
+
+void LatchEngineDrain(detail::AuthorityEngineState& state,AuthorityDrainReason reason,
+                      const WitnessFailure* failure=nullptr) noexcept {
+  RecordEngineDrain(state,reason,failure);
+  state.draining.store(true,std::memory_order_release);
+}
+
 bool PublishPrecommitFailure(detail::AuthorityEngineState& state,
                             events::EventRecorder::EventReservation&& reservation,
                             const witness::Id16& attempt_id, std::uint64_t timestamp_ns,
@@ -153,7 +215,7 @@ bool PublishPrecommitFailure(detail::AuthorityEngineState& state,
   const bool ok = state.event_producer &&
       PublishEvent(*state.event_producer, std::move(reservation), attempt_id,
                    timestamp_ns, cost_units, outcome);
-  if (!ok) state.draining.store(true, std::memory_order_release);
+  if (!ok) LatchEngineDrain(state,AuthorityDrainReason::EventPublicationFailure);
   return ok;
 }
 
@@ -190,8 +252,10 @@ class ActiveCall final {
 };
 
 void BeginEngineDrain(const std::shared_ptr<detail::AuthorityEngineState>& state,
-                      supervisor::DrainCause cause) noexcept {
-  state->draining.store(true, std::memory_order_release);
+                      supervisor::DrainCause cause,
+                      AuthorityDrainReason reason,
+                      const WitnessFailure* failure=nullptr) noexcept {
+  LatchEngineDrain(*state,reason,failure);
   try {
     (void)state->gate->BeginDrain(state->drain_operation, cause);
   } catch (...) {
@@ -342,7 +406,7 @@ AuthorityResult AuthorityEngine::CheckTrusted(
     if (tenant.busy) return CapacityError(Commitment::NotCommitted);
     if (tenant.uncertain_commit) return DependencyError(Commitment::Possible);
     if (tenant.image.version == std::numeric_limits<std::uint64_t>::max()) {
-      state->draining.store(true, std::memory_order_release);
+      LatchEngineDrain(*state,AuthorityDrainReason::VersionExhausted);
       exhausted = true;
     } else {
       tenant.busy = true;
@@ -357,7 +421,7 @@ AuthorityResult AuthorityEngine::CheckTrusted(
     }
   }
   if (exhausted) {
-    BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure);
+    BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure,AuthorityDrainReason::VersionExhausted);
     return InternalError(Commitment::NotCommitted);
   }
   bool busy_owned = true;
@@ -380,9 +444,9 @@ AuthorityResult AuthorityEngine::CheckTrusted(
   auto reservation_result = state->event_producer->Reserve();
   if (const auto* recorder_error = std::get_if<events::RecorderError>(&reservation_result)) {
     (void)recorder_error;
-    state->draining.store(true, std::memory_order_release);
+    LatchEngineDrain(*state,AuthorityDrainReason::EventReservationFailure);
     release_busy(); lease.reset();
-    BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure);
+    BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure,AuthorityDrainReason::EventReservationFailure);
     return CapacityError(Commitment::NotCommitted);
   }
   auto event_reservation = std::get<events::EventRecorder::EventReservation>(
@@ -402,18 +466,19 @@ AuthorityResult AuthorityEngine::CheckTrusted(
         trusted_request.attempt_id, first_clock->now, operation->cost_units,
         events::Outcome::Error);
     release_busy(); lease.reset();
-    if (!event_ok) BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure);
+    if (!event_ok) BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure,AuthorityDrainReason::EventPublicationFailure);
     return MakeError(ErrorCategory::Capacity, ErrorCode::Unavailable,
                      Commitment::NotCommitted);
   }
   auto request_fp_result = witness::RequestFingerprint(strict_request);
   const auto* request_fp = std::get_if<witness::Digest>(&request_fp_result);
   if (request_fp == nullptr) {
+    RecordEngineDrain(*state,AuthorityDrainReason::RequestFingerprintFailure);
     (void)PublishPrecommitFailure(*state, std::move(event_reservation),
         trusted_request.attempt_id, first_clock->now, operation->cost_units,
         events::Outcome::Error);
     release_busy(); lease.reset();
-    BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure);
+    BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure,AuthorityDrainReason::RequestFingerprintFailure);
     return InternalError(Commitment::NotCommitted);
   }
   auto record_bound = witness::MaxEncodedRecordBytes(strict_request);
@@ -422,7 +487,7 @@ AuthorityResult AuthorityEngine::CheckTrusted(
         trusted_request.attempt_id, first_clock->now, operation->cost_units,
         events::Outcome::Invalid);
     release_busy(); lease.reset();
-    if (!event_ok) BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure);
+    if (!event_ok) BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure,AuthorityDrainReason::EventPublicationFailure);
     return InvalidError();
   }
   auto permit_response = state->witness->Validate(strict_request, before, absolute_deadline, cancelled);
@@ -432,38 +497,41 @@ AuthorityResult AuthorityEngine::CheckTrusted(
       // Validate is idempotent for the exact request+snapshot. A single bounded
       // identical call can recover a lost permit response so it can be aborted.
       bool resolved_and_aborted = false;
-      auto resolve_clock = ReadTrustedClock(*state->clock, state->expected_clock);
-      if (!cancelled.load(std::memory_order_acquire) && resolve_clock &&
-          resolve_clock->now < absolute_deadline.value) {
+      const auto cleanup_deadline=CleanupDeadline(*state);
+      const std::atomic_bool cleanup_cancelled{false};
+      if (cleanup_deadline) {
         auto resolved = state->witness->Validate(strict_request, before,
-                                                 absolute_deadline, cancelled);
+                                                 *cleanup_deadline, cleanup_cancelled);
         if (auto* recovered = std::get_if<WitnessPermit>(&resolved);
-            recovered != nullptr && SamePermit(*recovered, strict_request, *request_fp)) {
-          auto aborted = state->witness->Abort(*recovered, absolute_deadline, cancelled);
-          resolved_and_aborted = std::holds_alternative<std::monostate>(aborted);
+            recovered != nullptr && SamePermit(*recovered, strict_request, *request_fp)&&
+            CleanupCompletedInBudget(*state,*cleanup_deadline)) {
+          auto aborted = state->witness->Abort(*recovered, *cleanup_deadline, cleanup_cancelled);
+          resolved_and_aborted = std::holds_alternative<std::monostate>(aborted)&&
+              CleanupCompletedInBudget(*state,*cleanup_deadline);
         }
       }
+      if(!resolved_and_aborted)LatchEngineDrain(*state,AuthorityDrainReason::ValidateUnresolved,failure);
       const bool event_ok = PublishPrecommitFailure(*state, std::move(event_reservation),
           trusted_request.attempt_id, first_clock->now, operation->cost_units,
           events::Outcome::Unavailable);
       release_busy(); lease.reset();
       if (resolved_and_aborted && event_ok)
         return DependencyError(Commitment::NotCommitted);
-      BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure);
+      BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure,AuthorityDrainReason::ValidateUnresolved,failure);
       return DependencyError(Commitment::Possible);
     }
 
     const bool ordinary_rejection = failure->code == witness::Error::ResourceLimit ||
                                     failure->code == witness::Error::Busy;
     if (!ordinary_rejection || failure->commitment == Commitment::Possible)
-      state->draining.store(true, std::memory_order_release);
+      LatchEngineDrain(*state,AuthorityDrainReason::ValidateRejected,failure);
     const bool event_ok = PublishPrecommitFailure(*state, std::move(event_reservation),
         trusted_request.attempt_id, first_clock->now, operation->cost_units,
         ordinary_rejection ? events::Outcome::Overloaded : events::Outcome::Unavailable);
     release_busy(); lease.reset();
     if (!event_ok || !ordinary_rejection ||
         failure->commitment == Commitment::Possible) {
-      BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure);
+      BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure,AuthorityDrainReason::ValidateRejected,failure);
       return MapWitnessFailure(*failure,
           failure->commitment == Commitment::Possible ? Commitment::Possible
                                                        : Commitment::NotCommitted);
@@ -472,12 +540,13 @@ AuthorityResult AuthorityEngine::CheckTrusted(
   }
   WitnessPermit permit = std::move(std::get<WitnessPermit>(permit_response));
   if (!SamePermit(permit, strict_request, *request_fp)) {
-    auto aborted = state->witness->Abort(permit, absolute_deadline, cancelled);
+    LatchEngineDrain(*state,AuthorityDrainReason::PermitMismatch);
+    auto aborted = AbortAbandonedPermit(*state,permit);
     const bool event_ok = PublishPrecommitFailure(*state, std::move(event_reservation),
         trusted_request.attempt_id, first_clock->now, operation->cost_units,
         events::Outcome::Error);
     release_busy(); lease.reset();
-    BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure);
+    BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure,AuthorityDrainReason::PermitMismatch);
     (void)aborted;
     (void)event_ok;
     return InternalError(Commitment::NotCommitted);
@@ -486,14 +555,17 @@ AuthorityResult AuthorityEngine::CheckTrusted(
   if (eligibility != nullptr) {
     const auto eligibility_error = eligibility->Check();
     if (eligibility_error) {
-      const auto aborted = state->witness->Abort(permit, absolute_deadline, cancelled);
+      const auto aborted = AbortAbandonedPermit(*state,permit);
+      if (const auto* failure = std::get_if<WitnessFailure>(&aborted))
+        RecordEngineDrain(*state,AuthorityDrainReason::EligibilityAbortFailure,failure);
       const bool event_ok = PublishPrecommitFailure(*state, std::move(event_reservation),
           trusted_request.attempt_id, first_clock->now, operation->cost_units,
           events::Outcome::Unavailable);
       release_busy();
       lease.reset();
       if (!event_ok || std::holds_alternative<WitnessFailure>(aborted)) {
-        BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure);
+        BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure,AuthorityDrainReason::EligibilityAbortFailure,
+            std::get_if<WitnessFailure>(&aborted));
         return DependencyError(Commitment::Possible);
       }
       return *eligibility_error;
@@ -508,13 +580,16 @@ AuthorityResult AuthorityEngine::CheckTrusted(
     commit_ptr->after.tenant_id = before.tenant_id;
     commit_ptr->after.version = strict_request.version;
   } catch (...) {
-    auto aborted = state->witness->Abort(permit, absolute_deadline, cancelled);
+    auto aborted = AbortAbandonedPermit(*state,permit);
+    if (const auto* failure = std::get_if<WitnessFailure>(&aborted))
+      RecordEngineDrain(*state,AuthorityDrainReason::AllocationAbortFailure,failure);
     const bool event_ok = PublishPrecommitFailure(*state, std::move(event_reservation),
         trusted_request.attempt_id, first_clock->now, operation->cost_units,
         events::Outcome::Error);
     release_busy(); lease.reset();
     if (!event_ok || std::holds_alternative<WitnessFailure>(aborted))
-      BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure);
+      BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure,AuthorityDrainReason::AllocationAbortFailure,
+          std::get_if<WitnessFailure>(&aborted));
     return MakeError(ErrorCategory::Capacity, ErrorCode::Unavailable,
                      std::holds_alternative<WitnessFailure>(aborted)
                          ? Commitment::Possible : Commitment::NotCommitted);
@@ -528,12 +603,14 @@ AuthorityResult AuthorityEngine::CheckTrusted(
   bool has_precommit_error = false;
   bool precommit_integrity_failure = false;
   bool committed = false;
+  platform::MonoNanos finalization_deadline{};
+  const std::atomic_bool finalization_cancelled{false};
   {
     std::lock_guard lock(tenant.mutex);
     if (!tenant.busy || tenant.image != before || tenant.state_hash != previous_hash) {
       has_precommit_error = true;
       precommit_integrity_failure = true;
-      state->draining.store(true, std::memory_order_release);
+      LatchEngineDrain(*state,AuthorityDrainReason::StateImageMismatch);
       precommit_error = InternalError(Commitment::NotCommitted);
     } else if (state->finalizing_events.load(std::memory_order_acquire) ||
                state->draining.load(std::memory_order_acquire) ||
@@ -564,7 +641,7 @@ AuthorityResult AuthorityEngine::CheckTrusted(
           precommit_error = *error;
           precommit_integrity_failure = error->category == ErrorCategory::Internal;
           if (precommit_integrity_failure)
-            state->draining.store(true, std::memory_order_release);
+            LatchEngineDrain(*state,AuthorityDrainReason::BucketMathIntegrityFailure);
         } else {
           decision = std::get<BucketDecision>(math);
           commit.commit_ns = sample->now;
@@ -578,7 +655,7 @@ AuthorityResult AuthorityEngine::CheckTrusted(
             (void)e;
             has_precommit_error = true;
             precommit_integrity_failure = true;
-            state->draining.store(true, std::memory_order_release);
+            LatchEngineDrain(*state,AuthorityDrainReason::StateHashFailure);
             precommit_error = InternalError(Commitment::NotCommitted);
           } else {
             commit.new_state_hash = std::get<witness::Digest>(next_hash);
@@ -588,13 +665,13 @@ AuthorityResult AuthorityEngine::CheckTrusted(
               (void)e;
               has_precommit_error = true;
               precommit_integrity_failure = true;
-              state->draining.store(true, std::memory_order_release);
+              LatchEngineDrain(*state,AuthorityDrainReason::PayloadHashFailure);
               precommit_error = InternalError(Commitment::NotCommitted);
             } else if (const auto* e = std::get_if<witness::Error>(&fp)) {
               (void)e;
               has_precommit_error = true;
               precommit_integrity_failure = true;
-              state->draining.store(true, std::memory_order_release);
+              LatchEngineDrain(*state,AuthorityDrainReason::FingerprintFailure);
               precommit_error = InternalError(Commitment::NotCommitted);
             } else {
               fingerprint = std::get<witness::Digest>(fp);
@@ -602,7 +679,7 @@ AuthorityResult AuthorityEngine::CheckTrusted(
               if (fingerprint != permit.fingerprint || fingerprint != *request_fp) {
                 has_precommit_error = true;
                 precommit_integrity_failure = true;
-                state->draining.store(true, std::memory_order_release);
+                LatchEngineDrain(*state,AuthorityDrainReason::PermitFingerprintMismatch);
                 precommit_error = InternalError(Commitment::NotCommitted);
               } else if (cancelled.load(std::memory_order_acquire)) {
                 has_precommit_error = true;
@@ -625,7 +702,22 @@ AuthorityResult AuthorityEngine::CheckTrusted(
                   } else if (final_clock->now >= absolute_deadline.value) {
                     has_precommit_error = true;
                     precommit_error = DeadlineError(Commitment::NotCommitted);
+                  } else if(cancelled.load(std::memory_order_acquire)){
+                    has_precommit_error=true;
+                    precommit_error=CancelledError(Commitment::NotCommitted);
+                  } else if(state->draining.load(std::memory_order_acquire)||
+                            state->gate->phase()!=supervisor::EpochPhase::Active){
+                    has_precommit_error=true;
+                    precommit_error=DependencyError(Commitment::NotCommitted);
+                  } else if (final_clock->now>
+                             std::numeric_limits<std::uint64_t>::max()-kOwnedCompletionNanos) {
+                    has_precommit_error=true;
+                    precommit_error=CapacityError(Commitment::NotCommitted);
                   } else {
+                    // One fixed completion budget is established before any
+                    // quota mutation. Caller expiry cannot abandon this exact
+                    // transition, renew the budget or authorize a late result.
+                    finalization_deadline={final_clock->now+kOwnedCompletionNanos};
                     // The tenant ID storage is immutable after preload. Only
                     // primitive bucket fields change at the commit point. The
                     // selected commit_ns remains the earlier transition sample.
@@ -645,78 +737,176 @@ AuthorityResult AuthorityEngine::CheckTrusted(
     }
   }
   if (has_precommit_error) {
-    auto aborted = state->witness->Abort(permit, absolute_deadline, cancelled);
+    auto aborted = AbortAbandonedPermit(*state,permit);
+    if (const auto* failure = std::get_if<WitnessFailure>(&aborted))
+      RecordEngineDrain(*state,AuthorityDrainReason::PrecommitAbortFailure,failure);
     const bool event_ok = PublishPrecommitFailure(*state, std::move(event_reservation),
         trusted_request.attempt_id, first_clock->now, operation->cost_units,
         events::Outcome::Unavailable);
     release_busy(); lease.reset();
     if (!event_ok || precommit_integrity_failure ||
         std::holds_alternative<WitnessFailure>(aborted)) {
-      BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure);
+      BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure,AuthorityDrainReason::PrecommitAbortFailure,
+          std::get_if<WitnessFailure>(&aborted));
       return precommit_error.commitment == Commitment::NotCommitted
           ? precommit_error : DependencyError(Commitment::Possible);
     }
     return precommit_error;
   }
   if (!committed) {
+    RecordEngineDrain(*state,AuthorityDrainReason::CommitNotApplied);
     (void)PublishPrecommitFailure(*state, std::move(event_reservation),
         trusted_request.attempt_id, first_clock->now, operation->cost_units,
         events::Outcome::Error);
     release_busy(); lease.reset();
-    BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure);
+    BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure,AuthorityDrainReason::CommitNotApplied);
     return InternalError(Commitment::NotCommitted);
   }
 
   const bool event_ok = PublishEvent(*state->event_producer, std::move(event_reservation),
       trusted_request.attempt_id, commit.commit_ns, operation->cost_units,
       EventOutcome(commit.outcome));
-  if (!event_ok) state->draining.store(true, std::memory_order_release);
-  auto witness_result = state->witness->Commit(permit, commit, absolute_deadline, cancelled);
+  if (!event_ok) LatchEngineDrain(*state,AuthorityDrainReason::EventPublicationFailure);
+  auto witness_result = state->witness->Commit(permit,commit,finalization_deadline,
+                                             finalization_cancelled);
   if (const auto* failure = std::get_if<WitnessFailure>(&witness_result)) {
-    state->draining.store(true, std::memory_order_release);
+    // A real typed process-probe deadline is different from an identity or
+    // integrity failure. One separate read-only accounting query may prove the
+    // already-applied live state; neither the Commit nor its budget is retried.
+    const bool timeout_only=failure->code==witness::Error::TimedOut&&
+        failure->commitment==Commitment::Possible&&
+        failure->stage==WitnessFailureStage::AfterResponseIdentity&&
+        failure->process_failure_reason==platform::LinuxProcessReason::DeadlineExpired;
+    std::optional<WitnessFailure> resolution_failure;
+    bool attempted_resolution=false;
+    if(timeout_only&&event_ok&&!state->draining.load(std::memory_order_acquire)&&
+       state->gate->phase()==supervisor::EpochPhase::Active){
+      const auto cleanup_deadline=CleanupDeadline(*state);
+      if(cleanup_deadline&&cleanup_deadline->value-kOwnedCompletionNanos>=commit.commit_ns){
+        attempted_resolution=true;
+        const std::atomic_bool accounting_cancelled{false};
+        auto proof=state->witness->ResolveTimedOutCommit(permit,commit,*cleanup_deadline,
+                                                       accounting_cancelled);
+        const auto* receipt=std::get_if<WitnessReceipt>(&proof);
+        if(receipt&&ReceiptMatches(*receipt,commit,fingerprint,payload_hash)){
+          bool resolved=false;
+          {
+            std::lock_guard lock(tenant.mutex);
+            if(tenant.busy&&tenant.uncertain_commit==commit_ptr&&
+               tenant.image==commit.after&&tenant.state_hash==commit.new_state_hash&&
+               !state->draining.load(std::memory_order_acquire)&&
+               state->gate->phase()==supervisor::EpochPhase::Active&&
+               CleanupCompletedInBudget(*state,*cleanup_deadline)){
+              tenant.uncertain_commit.reset();
+              tenant.busy=false;
+              resolved=true;
+            }
+          }
+          if(resolved){
+            lease.reset();
+            // Accounting resolution is never an admission response, even when
+            // the original caller's wider deadline remains in the future.
+            return DeadlineError(Commitment::Committed);
+          }
+          resolution_failure=WitnessFailure{witness::Error::DurabilityUncertain,Commitment::Possible};
+        }else if(const auto* rejected=std::get_if<WitnessFailure>(&proof))resolution_failure=*rejected;
+        else resolution_failure=WitnessFailure{witness::Error::StateMismatch,Commitment::Possible};
+      }
+    }
+    const auto reason=attempted_resolution?AuthorityDrainReason::TimeoutResolutionFailure:
+        AuthorityDrainReason::WitnessCommitFailure;
+    const auto* reported=resolution_failure?&*resolution_failure:failure;
+    LatchEngineDrain(*state,reason,reported);
     {
       std::lock_guard lock(tenant.mutex);
       tenant.busy = false;
     }
     lease.reset();
-    BeginEngineDrain(state, supervisor::DrainCause::AuthorityFailure);
+    BeginEngineDrain(state,supervisor::DrainCause::AuthorityFailure,reason,reported);
     (void)event_ok;
-    return MapWitnessFailure(*failure, Commitment::Possible);
+    return MapWitnessFailure(*reported,Commitment::Possible);
   }
   const auto& receipt = std::get<WitnessReceipt>(witness_result);
   if (!ReceiptMatches(receipt, commit, fingerprint, payload_hash)) {
-    state->draining.store(true, std::memory_order_release);
+    LatchEngineDrain(*state,AuthorityDrainReason::ReceiptMismatch);
     {
       std::lock_guard lock(tenant.mutex);
       tenant.busy = false;
     }
     lease.reset();
-    BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure);
+    BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure,AuthorityDrainReason::ReceiptMismatch);
     return InternalError(Commitment::Possible);
   }
-  auto after_ack_clock = ReadTrustedClock(*state->clock, state->expected_clock);
-  if (!event_ok || cancelled.load(std::memory_order_acquire) || !after_ack_clock ||
-      after_ack_clock->now >= absolute_deadline.value ||
-      state->gate->phase() != supervisor::EpochPhase::Active) {
-    state->draining.store(true, std::memory_order_release);
+  // Persistence completion ends at an exact verified receipt and fresh clock
+  // sample. Caller-response authentication below cannot renew or retrospectively
+  // exhaust this already completed transaction's fixed internal budget.
+  const auto completion_clock=ReadTrustedClock(*state->clock,state->expected_clock);
+  if(!event_ok||!completion_clock||completion_clock->now<commit.commit_ns||
+     completion_clock->now>=finalization_deadline.value||
+     state->draining.load(std::memory_order_acquire)||
+     state->gate->phase()!=supervisor::EpochPhase::Active){
+    const auto reason=!event_ok?AuthorityDrainReason::AfterAckEventFailure:
+        !completion_clock||completion_clock->now<commit.commit_ns?
+            AuthorityDrainReason::AfterAckClockFailure:
+        completion_clock->now>=finalization_deadline.value?
+            AuthorityDrainReason::AfterAckDeadline:AuthorityDrainReason::AfterAckGateClosed;
+    LatchEngineDrain(*state,reason);
     {
       std::lock_guard lock(tenant.mutex);
       tenant.uncertain_commit.reset();
-      tenant.busy = false;
+      tenant.busy=false;
     }
     lease.reset();
-    BeginEngineDrain(state, supervisor::DrainCause::AuthorityFailure);
-    if (!after_ack_clock) return DependencyError(Commitment::Committed);
-    if (cancelled.load(std::memory_order_acquire)) return CancelledError(Commitment::Committed);
-    if (after_ack_clock->now >= absolute_deadline.value) return DeadlineError(Commitment::Committed);
+    BeginEngineDrain(state,supervisor::DrainCause::AuthorityFailure,reason);
+    if(!completion_clock)return DependencyError(Commitment::Committed);
+    if(completion_clock->now>=finalization_deadline.value)return DeadlineError(Commitment::Committed);
+    return InternalError(Commitment::Committed);
+  }
+
+  // Retain the tenant reservation and lease while checking the caller's current
+  // authorization and response deadline. The second clock must not roll back
+  // from verified completion; only the original caller budget governs timeliness
+  // here. A late/cancelled caller never receives a StrictDecision.
+  const auto after_ack_eligibility=eligibility?eligibility->Check():std::optional<ServiceError>{};
+  const auto response_clock=ReadTrustedClock(*state->clock,state->expected_clock);
+  if(!response_clock||response_clock->now<completion_clock->now||
+     (after_ack_eligibility&&!CallerExpiry(after_ack_eligibility))||
+     state->draining.load(std::memory_order_acquire)||
+     state->gate->phase()!=supervisor::EpochPhase::Active){
+    const auto reason=!response_clock||response_clock->now<completion_clock->now?
+        AuthorityDrainReason::AfterAckClockFailure:
+        after_ack_eligibility&&!CallerExpiry(after_ack_eligibility)?
+            AuthorityDrainReason::AfterAckEligibilityFailure:AuthorityDrainReason::AfterAckGateClosed;
+    LatchEngineDrain(*state,reason);
+    {
+      std::lock_guard lock(tenant.mutex);
+      tenant.uncertain_commit.reset();
+      tenant.busy=false;
+    }
+    lease.reset();
+    BeginEngineDrain(state,supervisor::DrainCause::AuthorityFailure,reason);
+    if(!response_clock||response_clock->now<completion_clock->now)
+      return DependencyError(Commitment::Committed);
+    if(after_ack_eligibility&&!CallerExpiry(after_ack_eligibility)){
+      auto rejected=*after_ack_eligibility;
+      rejected.commitment=Commitment::Committed;
+      return rejected;
+    }
     return InternalError(Commitment::Committed);
   }
   {
     std::lock_guard lock(tenant.mutex);
     tenant.uncertain_commit.reset();
-    tenant.busy = false;
+    tenant.busy=false;
   }
   lease.reset();
+  if(CallerExpiry(after_ack_eligibility)){
+    auto expired=*after_ack_eligibility;
+    expired.commitment=Commitment::Committed;
+    return expired;
+  }
+  if(cancelled.load(std::memory_order_acquire))return CancelledError(Commitment::Committed);
+  if(response_clock->now>=absolute_deadline.value)return DeadlineError(Commitment::Committed);
   return StrictDecision{commit.outcome == witness::Outcome::Allow
                             ? DecisionOutcome::Allow : DecisionOutcome::Limited,
                         commit.retry_ns, commit.request.version, commit.commit_ns,
@@ -750,7 +940,7 @@ ReconcileResult AuthorityEngine::Reconcile(
   WitnessQuery result = std::get<WitnessQuery>(std::move(query));
   if (result.state == WitnessQueryState::Durable) {
     if (!result.receipt) {
-      BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure);
+      BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure,AuthorityDrainReason::ReconcileReceiptMissing);
       return InternalError(Commitment::Possible);
     }
     auto fingerprint = witness::RequestFingerprint(commit->request);
@@ -759,13 +949,13 @@ ReconcileResult AuthorityEngine::Reconcile(
     const auto* ph = std::get_if<witness::Digest>(&payload_hash);
     if (fp == nullptr || ph == nullptr ||
         !ReceiptMatches(*result.receipt, *commit, *fp, *ph)) {
-      BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure);
+      BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure,AuthorityDrainReason::ReconcileReceiptMismatch);
       return InternalError(Commitment::Possible);
     }
     std::lock_guard lock(tenant.mutex);
     if (tenant.uncertain_commit == commit) tenant.uncertain_commit.reset();
   } else if (result.receipt) {
-    BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure);
+    BeginEngineDrain(state, supervisor::DrainCause::IntegrityFailure,AuthorityDrainReason::ReconcileUnexpectedReceipt);
     return InternalError(Commitment::Possible);
   }
   auto after = ReadTrustedClock(*state->clock, state->expected_clock);
@@ -780,6 +970,65 @@ ReconcileResult AuthorityEngine::Reconcile(
 
 bool AuthorityEngine::draining() const noexcept {
   return !state_ || state_->draining.load(std::memory_order_acquire);
+}
+
+AuthorityDrainStatus AuthorityEngine::drain_status() const noexcept {
+  const auto state = state_;
+  if (!state) return {AuthorityDrainReason::StateUnavailable, std::nullopt};
+  const auto record = state->drain_record.load(std::memory_order_acquire);
+  AuthorityDrainStatus status{};
+  status.reason=static_cast<AuthorityDrainReason>(record&0xff);
+  if((record&(std::uint64_t{1}<<40))!=0){
+    auto& failure=status.witness_failure.emplace();
+    failure.code=static_cast<witness::Error>((record>>8)&0xff);
+    failure.commitment=static_cast<Commitment>((record>>24)&0xff);
+    failure.stage=static_cast<WitnessFailureStage>((record>>32)&0xff);
+    failure.before_send_250us=static_cast<std::uint8_t>((record>>41)&0x7f);
+    failure.response_250us=static_cast<std::uint8_t>((record>>48)&0x7f);
+    failure.after_response_250us=static_cast<std::uint8_t>((record>>55)&0x7f);
+    const auto encoded_reason=static_cast<std::uint8_t>((record>>16)&0xff);
+    if(encoded_reason!=0)failure.process_failure_reason.emplace(
+        static_cast<platform::LinuxProcessReason>(encoded_reason-1));
+  }
+  return status;
+}
+
+const char* AuthorityDrainReasonName(AuthorityDrainReason reason) noexcept {
+  switch (reason) {
+    case AuthorityDrainReason::None: return "None";
+    case AuthorityDrainReason::EventPublicationFailure: return "EventPublicationFailure";
+    case AuthorityDrainReason::VersionExhausted: return "VersionExhausted";
+    case AuthorityDrainReason::EventReservationFailure: return "EventReservationFailure";
+    case AuthorityDrainReason::RequestFingerprintFailure: return "RequestFingerprintFailure";
+    case AuthorityDrainReason::ValidateUnresolved: return "ValidateUnresolved";
+    case AuthorityDrainReason::ValidateRejected: return "ValidateRejected";
+    case AuthorityDrainReason::PermitMismatch: return "PermitMismatch";
+    case AuthorityDrainReason::EligibilityAbortFailure: return "EligibilityAbortFailure";
+    case AuthorityDrainReason::AllocationAbortFailure: return "AllocationAbortFailure";
+    case AuthorityDrainReason::StateImageMismatch: return "StateImageMismatch";
+    case AuthorityDrainReason::BucketMathIntegrityFailure: return "BucketMathIntegrityFailure";
+    case AuthorityDrainReason::StateHashFailure: return "StateHashFailure";
+    case AuthorityDrainReason::PayloadHashFailure: return "PayloadHashFailure";
+    case AuthorityDrainReason::FingerprintFailure: return "FingerprintFailure";
+    case AuthorityDrainReason::PermitFingerprintMismatch: return "PermitFingerprintMismatch";
+    case AuthorityDrainReason::PrecommitAbortFailure: return "PrecommitAbortFailure";
+    case AuthorityDrainReason::CommitNotApplied: return "CommitNotApplied";
+    case AuthorityDrainReason::WitnessCommitFailure: return "WitnessCommitFailure";
+    case AuthorityDrainReason::ReceiptMismatch: return "ReceiptMismatch";
+    case AuthorityDrainReason::AfterAckEventFailure: return "AfterAckEventFailure";
+    case AuthorityDrainReason::AfterAckCancelled: return "AfterAckCancelled";
+    case AuthorityDrainReason::AfterAckClockFailure: return "AfterAckClockFailure";
+    case AuthorityDrainReason::AfterAckDeadline: return "AfterAckDeadline";
+    case AuthorityDrainReason::AfterAckGateClosed: return "AfterAckGateClosed";
+    case AuthorityDrainReason::AfterAckEligibilityFailure: return "AfterAckEligibilityFailure";
+    case AuthorityDrainReason::TimeoutResolutionFailure: return "TimeoutResolutionFailure";
+    case AuthorityDrainReason::ReconcileReceiptMissing: return "ReconcileReceiptMissing";
+    case AuthorityDrainReason::ReconcileReceiptMismatch: return "ReconcileReceiptMismatch";
+    case AuthorityDrainReason::ReconcileUnexpectedReceipt: return "ReconcileUnexpectedReceipt";
+    case AuthorityDrainReason::Unclassified: return "Unclassified";
+    case AuthorityDrainReason::StateUnavailable: return "StateUnavailable";
+  }
+  return "Unclassified";
 }
 
 bool AuthorityEngine::MatchesBinding(const policy::Id16& epoch_id,
@@ -820,3 +1069,4 @@ EventSealResult AuthorityEngine::SealEvents() noexcept {
 }
 
 }  // namespace rateguard::authority
+

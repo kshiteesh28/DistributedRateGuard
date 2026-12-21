@@ -34,6 +34,7 @@ bool ValidStrictRequestShape(const rateguard::v1::CheckAdmissionRequest& request
       !contract::IsValidIdentifier(request.tenant_id()) ||
       !contract::IsValidIdentifier(request.operation_id()) ||
       request.attempt_id().size() != 16 ||
+      !request.has_caller_deadline_mono_ns()||request.caller_deadline_mono_ns()==0||
       !std::any_of(request.attempt_id().begin(), request.attempt_id().end(),
           [](char value) { return static_cast<unsigned char>(value) != 0; }))
     return false;
@@ -94,9 +95,10 @@ class RpcCommitEligibility final : public ICommitEligibility {
                        const security::PeerAuthenticator& authenticator,
                        const security::AuthorizationResolver& resolver,
                        const AuthorizedOperation& initial,
-                       const rateguard::v1::CheckAdmissionRequest& request) noexcept
+                       const rateguard::v1::CheckAdmissionRequest& request,
+                       security::RpcPeerCertificateMemo& rpc_memo) noexcept
       : context_(context), authenticator_(authenticator), resolver_(resolver),
-        initial_(initial), request_(request) {}
+        initial_(initial), request_(request), rpc_memo_(rpc_memo) {}
 
   std::optional<ServiceError> Check() noexcept override {
     if (context_.IsCancelled())
@@ -116,7 +118,7 @@ class RpcCommitEligibility final : public ICommitEligibility {
                             contract::ErrorCode::Unauthenticated,
                             contract::RetryDisposition::Never,
                             contract::Commitment::NotCommitted};
-      auto authenticated = authenticator_.Authenticate(*context_auth);
+      auto authenticated = authenticator_.Authenticate(*context_auth, &rpc_memo_);
       if (auto* failure = std::get_if<security::PeerAuthFailure>(&authenticated))
         return rpc::ToServiceError(*failure);
       const auto& peer = std::get<security::AuthenticatedPeer>(authenticated);
@@ -154,6 +156,7 @@ class RpcCommitEligibility final : public ICommitEligibility {
   const security::AuthorizationResolver& resolver_;
   const AuthorizedOperation& initial_;
   const rateguard::v1::CheckAdmissionRequest& request_;
+  security::RpcPeerCertificateMemo& rpc_memo_;
 };
 
 grpc::Status FinishEngineError(const ServiceError& error,
@@ -284,7 +287,8 @@ grpc::Status AuthorityService::StrictCheck(
     return grpc::Status::OK;
   }
 
-  const auto deadline = rpc::CaptureAuthorityDeadline(*context, monotonic_clock_);
+  const auto deadline = rpc::CaptureAuthorityDeadline(*context,monotonic_clock_,
+      platform::MonoNanos{request->caller_deadline_mono_ns()});
   if (const auto* failure = std::get_if<ServiceError>(&deadline))
     return FinishEngineError(*failure, *response);
 
@@ -293,8 +297,9 @@ grpc::Status AuthorityService::StrictCheck(
     return {grpc::StatusCode::INVALID_ARGUMENT, "invalid request"};
   try {
     TrustedRequest trusted{authorized.tenant_id(), authorized.operation_id(), attempt};
+    security::RpcPeerCertificateMemo rpc_memo;
     RpcCommitEligibility eligibility(*context, authenticator_, resolver_,
-                                     authorized, *request);
+                                     authorized, *request, rpc_memo);
     std::atomic_bool cancelled{false};
     auto result = engine_.CheckTrusted(trusted,
         std::get<platform::MonoNanos>(deadline), cancelled, &eligibility);

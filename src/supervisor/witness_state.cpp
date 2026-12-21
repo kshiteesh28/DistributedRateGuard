@@ -522,6 +522,31 @@ AckQuery WitnessStateMachine::QueryAck(const StrictCommit& commit) const noexcep
   }
 }
 
+Result<DurableAck> WitnessStateMachine::ResolveTimedOutCommit(const StrictCommit& commit) const noexcept {
+  auto state=state_;
+  if(!state)return Error::Draining;
+  try{
+    std::lock_guard lock(state->mutex);
+    if(state->draining||state->writer->draining())return Error::Draining;
+    if(commit.request.binding!=state->header.binding)return Error::WrongEpochOrPolicy;
+    const auto index=FindTenant(*state,commit.request.tenant_id);
+    if(index==state->tenants.size())return Error::NotFound;
+    const auto& tenant=state->tenants[index];
+    if(tenant.append_in_flight||tenant.pending_commit||tenant.pending_nonce||
+       tenant.pending_proof||tenant.reserved_bytes!=0)return Error::Busy;
+    if(!tenant.last_commit||!SameCommit(*tenant.last_commit,commit)||
+       tenant.image!=commit.after||tenant.state_hash!=commit.new_state_hash)
+      return Error::StateMismatch;
+    const auto query=state->writer->QueryAck(commit);
+    if(query.state!=AckQueryState::Durable||!query.ack)return Error::DurabilityUncertain;
+    // Both latches are irreversible. Rechecking after the complete image and
+    // ACK comparison excludes a writer failure during this proof interval.
+    if(state->draining||state->writer->draining())return Error::Draining;
+    return *query.ack;
+  }catch(const std::bad_alloc&){return Error::AllocationFailure;}
+  catch(...){return Error::DurabilityUncertain;}
+}
+
 Result<BucketImage> WitnessStateMachine::ExpectedImage(std::string_view tenant_id) const noexcept {
   auto state = state_;
   if (!state) return Error::Draining;
@@ -542,6 +567,10 @@ bool WitnessStateMachine::draining() const noexcept {
   if (!state) return true;
   std::lock_guard lock(state->mutex);
   return state->draining || state->writer->draining();
+}
+
+std::optional<JournalDrainDiagnostic> WitnessStateMachine::journal_drain_diagnostic() const noexcept {
+  return state_?state_->writer->drain_diagnostic():std::nullopt;
 }
 
 const JournalHeader& WitnessStateMachine::header() const noexcept {

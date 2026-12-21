@@ -3,6 +3,7 @@
 #include "supervisor/epoch_artifact_layout.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -96,7 +97,7 @@ bool ClockMatches(platform::IClock& clock, const platform::ClockIdentity& expect
   } catch (...) { return false; }
 }
 
-bool OwnerValid(const RuntimeOwner& owner, const RuntimeDomainId& domain) noexcept {
+bool OwnerValid(const IWitnessArtifactOwner& owner, const RuntimeDomainId& domain) noexcept {
   if (owner.mode() != RuntimeOwnerMode::Fresh || owner.domain_id() != domain) return false;
   return std::holds_alternative<std::monostate>(owner.ValidateOwnership());
 }
@@ -176,16 +177,30 @@ bool ValidStrictCommit(const JournalHeader& header,
   } catch (...) { return false; }
 }
 
-bool RevalidatePaths(const RuntimeOwner& owner, int root_fd, int epoch_fd,
+bool RevalidatePaths(const IWitnessArtifactOwner& owner, int root_fd, int epoch_fd,
                      const std::string& epoch_name, int journal_fd,
                      const std::string& journal_name,
                      const RuntimeDomainId& domain,
+                     const PolicyDigest& policy_digest,
                      const StatIdentity& root_identity,
                      const StatIdentity& epoch_identity,
                      const StatIdentity& journal_identity) noexcept {
-  if (!OwnerValid(owner, domain)) return false;
+  if (owner.mode()!=RuntimeOwnerMode::Fresh || owner.domain_id()!=domain) return false;
   struct stat root_fd_stat{}, root_path_stat{}, epoch_fd_stat{}, epoch_path_stat{};
   struct stat journal_fd_stat{}, journal_path_stat{};
+  if(root_fd < 0) {
+    auto duplicate=owner.DuplicateVerifiedEpochFd(epoch_layout_v1::ParseEpochDirectoryName(epoch_name).value_or(EpochId{}),policy_digest);
+    auto* current=std::get_if<int>(&duplicate);
+    if(!current) return false;
+    const bool ok=::fstat(epoch_fd,&epoch_fd_stat)==0 && ::fstat(*current,&epoch_path_stat)==0 &&
+      ::fstat(journal_fd,&journal_fd_stat)==0 && ::fstatat(epoch_fd,journal_name.c_str(),&journal_path_stat,AT_SYMLINK_NOFOLLOW)==0 &&
+      SameIdentity(epoch_fd_stat,epoch_path_stat) && SameIdentity(epoch_fd_stat,epoch_identity) &&
+      SameIdentity(journal_fd_stat,journal_path_stat) && SameIdentity(journal_fd_stat,journal_identity) &&
+      IsPrivateDirectory(epoch_fd_stat) && IsPrivateJournal(journal_fd_stat);
+    ::close(*current);
+    return ok;
+  }
+  if (!OwnerValid(owner, domain)) return false;
   if (::fstat(root_fd, &root_fd_stat) != 0 || ::fstatat(root_fd, ".", &root_path_stat, AT_SYMLINK_NOFOLLOW) != 0 ||
       ::fstat(epoch_fd, &epoch_fd_stat) != 0 ||
       ::fstatat(root_fd, epoch_name.c_str(), &epoch_path_stat, AT_SYMLINK_NOFOLLOW) != 0 ||
@@ -252,7 +267,7 @@ struct JournalWriterState final {
       Digest record_hash) noexcept {
     return DurableAck(std::move(identity), index, record_hash);
   }
-  const RuntimeOwner* owner{};  // borrowed; owner must outlive the writer
+  const IWitnessArtifactOwner* owner{};  // borrowed; owner must outlive the writer
   platform::IClock* clock{};     // borrowed; clock must outlive the writer
   IJournalIo* test_io{};         // borrowed; test hook must outlive the writer
   JournalHeader header{};
@@ -273,6 +288,7 @@ struct JournalWriterState final {
   std::uint64_t next_index{1};
   Digest previous_record_hash{};
   std::atomic<bool> draining{false};
+  std::atomic<std::uint16_t> first_drain{0};
   std::atomic<bool> stopping{false};
   mutable std::mutex mutex;
   std::condition_variable work_cv;
@@ -285,6 +301,15 @@ struct JournalWriterState final {
 }  // namespace detail
 
 namespace {
+
+void RecordDrain(detail::JournalWriterState& state, Error error,
+                 JournalDrainStage stage) noexcept {
+  const auto encoded=static_cast<std::uint16_t>(
+      (static_cast<std::uint16_t>(stage)<<8U)|static_cast<std::uint16_t>(error));
+  std::uint16_t empty=0;
+  (void)state.first_drain.compare_exchange_strong(empty,encoded,
+      std::memory_order_release,std::memory_order_relaxed);
+}
 
 void Complete(const std::shared_ptr<detail::Pending>& pending, Result<DurableAck> result) noexcept {
   try {
@@ -308,7 +333,7 @@ void RemovePendingTenant(detail::JournalWriterState& state, std::string_view ten
     std::lock_guard lock(state.mutex);
     auto it = state.pending_tenants.find(tenant);
     if (it != state.pending_tenants.end()) state.pending_tenants.erase(it);
-  } catch (...) { state.draining.store(true, std::memory_order_release); }
+  } catch (...) { RecordDrain(state,Error::IoFailure,JournalDrainStage::Exception); state.draining.store(true, std::memory_order_release); }
 }
 
 void FailQueued(detail::JournalWriterState& state, Error error) noexcept {
@@ -321,6 +346,7 @@ void FailQueued(detail::JournalWriterState& state, Error error) noexcept {
     }
     for (const auto& pending : queued) Complete(pending, error);
   } catch (...) {
+    RecordDrain(state,Error::IoFailure,JournalDrainStage::Exception);
     state.draining.store(true, std::memory_order_release);
   }
 }
@@ -335,6 +361,7 @@ void WorkerLoop(std::shared_ptr<detail::JournalWriterState> state) noexcept {
       });
       if (state->stopping.load(std::memory_order_acquire)) {
         lock.unlock();
+        RecordDrain(*state,Error::Draining,JournalDrainStage::Stop);
         state->draining.store(true, std::memory_order_release);
         FailQueued(*state, Error::Draining);
         return;
@@ -342,38 +369,48 @@ void WorkerLoop(std::shared_ptr<detail::JournalWriterState> state) noexcept {
       pending = std::move(state->queue.front());
       state->queue.pop_front();
     } catch (...) {
+      RecordDrain(*state,Error::IoFailure,JournalDrainStage::Exception);
       state->draining.store(true, std::memory_order_release);
       FailQueued(*state, Error::IoFailure);
       return;
     }
 
     Error failure = Error::DurabilityUncertain;
+    auto failure_stage=JournalDrainStage::Validation;
     bool durable = false;
     std::optional<DurableAck> ack_result;
     try {
       if (state->draining.load(std::memory_order_acquire) || state->stopping.load(std::memory_order_acquire)) {
         failure = Error::Draining;
+        failure_stage=JournalDrainStage::Stop;
       } else if (!OwnerValid(*state->owner, state->header.binding.domain_id)) {
         failure = Error::OwnershipFailure;
+        failure_stage=JournalDrainStage::Owner;
       } else if (!ClockMatches(*state->clock, state->clock_identity)) {
         failure = Error::ClockUnavailable;
+        failure_stage=JournalDrainStage::Clock;
       } else {
         platform::MonoNanos now{};
         if (!ClockNow(*state->clock, now)) {
           failure = Error::ClockUnavailable;
+          failure_stage=JournalDrainStage::Clock;
         } else if (pending->commit.commit_ns < state->header.genesis_ns ||
                    pending->commit.commit_ns > now.value) {
           failure = Error::StateMismatch;
+          failure_stage=JournalDrainStage::CommitTime;
         } else if (now.value >= pending->deadline.value) {
           failure = Error::DurabilityUncertain;
+          failure_stage=JournalDrainStage::QueueDeadline;
         } else if (!RevalidatePaths(*state->owner, state->root_fd.get(), state->epoch_fd.get(),
                                     state->epoch_name, state->journal_fd.get(), state->journal_name,
-                                    state->header.binding.domain_id,
+                                    state->header.binding.domain_id, state->header.binding.policy_digest,
                                     state->root_identity, state->epoch_identity, state->journal_identity)) {
           failure = Error::OwnershipFailure;
+          failure_stage=JournalDrainStage::Paths;
         } else if (!ValidateJournalContents(state->journal_fd.get(), state->bytes_written,
                                             state->expected_header, state->last_record_bytes)) {
           failure = Error::DurabilityUncertain;
+          failure_stage=JournalDrainStage::Contents;
         } else {
           const auto fingerprint = RequestFingerprint(pending->commit.request);
           const auto* request_fp = std::get_if<Digest>(&fingerprint);
@@ -425,6 +462,7 @@ void WorkerLoop(std::shared_ptr<detail::JournalWriterState> state) noexcept {
               const auto* encoded = std::get_if<EncodedRecord>(&encoded_result);
               if (!encoded) {
                 failure = std::get<Error>(encoded_result);
+                failure_stage=JournalDrainStage::Encoding;
               } else if (encoded->bytes.empty() || encoded->bytes.size() > kMaxRecordBytes ||
                          encoded->bytes.size() > state->limits.max_journal_bytes - state->bytes_written ||
                          *payload_fp != encoded->payload_hash) {
@@ -450,22 +488,26 @@ void WorkerLoop(std::shared_ptr<detail::JournalWriterState> state) noexcept {
                   std::lock_guard lock(state->mutex);
                   const auto it = state->acknowledgments.find(pending->commit.request.tenant_id);
                   if (it != state->acknowledgments.end() && !it->second) state->acknowledgments.erase(it);
-                } catch (...) { state->draining.store(true, std::memory_order_release); }
+                } catch (...) { RecordDrain(*state,Error::IoFailure,JournalDrainStage::Exception); state->draining.store(true, std::memory_order_release); }
               };
               if (Fault(state->test_io, JournalIoPoint::BeforeRecordWrite)) {
                 clear_ack_slot();
                 failure = Error::IoFailure;
+                failure_stage=JournalDrainStage::Write;
               } else if (Fault(state->test_io, JournalIoPoint::PartialRecordWrite)) {
                 (void)WritePartialThenFail(state->journal_fd.get(), encoded->bytes.data(), encoded->bytes.size());
                 clear_ack_slot();
                 failure = Error::DurabilityUncertain;
+                failure_stage=JournalDrainStage::Write;
               } else if (!WriteExact(state->journal_fd.get(), encoded->bytes.data(), encoded->bytes.size())) {
                 clear_ack_slot();
                 failure = Error::DurabilityUncertain;
+                failure_stage=JournalDrainStage::Write;
               } else if (Fault(state->test_io, JournalIoPoint::BeforeRecordSync) ||
                          ::fsync(state->journal_fd.get()) != 0) {
                 clear_ack_slot();
                 failure = Error::DurabilityUncertain;
+                failure_stage=JournalDrainStage::Sync;
               } else {
                 durable = true;
                 state->bytes_written += static_cast<std::uint64_t>(encoded->bytes.size());
@@ -481,7 +523,7 @@ void WorkerLoop(std::shared_ptr<detail::JournalWriterState> state) noexcept {
                 platform::MonoNanos final_now{};
                 const bool paths_ok = RevalidatePaths(*state->owner, state->root_fd.get(), state->epoch_fd.get(),
                                     state->epoch_name, state->journal_fd.get(), state->journal_name,
-                                    state->header.binding.domain_id, state->root_identity, state->epoch_identity,
+                                    state->header.binding.domain_id, state->header.binding.policy_digest, state->root_identity, state->epoch_identity,
                                     state->journal_identity);
                 if (!paths_ok) {
                   std::lock_guard lock(state->mutex);
@@ -496,9 +538,12 @@ void WorkerLoop(std::shared_ptr<detail::JournalWriterState> state) noexcept {
                     final_now.value < pending->deadline.value &&
                     RevalidatePaths(*state->owner, state->root_fd.get(), state->epoch_fd.get(),
                                     state->epoch_name, state->journal_fd.get(), state->journal_name,
-                                    state->header.binding.domain_id, state->root_identity, state->epoch_identity,
+                                    state->header.binding.domain_id, state->header.binding.policy_digest, state->root_identity, state->epoch_identity,
                                     state->journal_identity);
                 if (!final_ok || Fault(state->test_io, JournalIoPoint::AfterRecordSyncBeforeAck)) {
+                  failure_stage=!paths_ok?JournalDrainStage::AfterSyncPaths:
+                      !final_ok?JournalDrainStage::AfterSyncChecks:JournalDrainStage::AfterSyncFault;
+                  RecordDrain(*state,Error::DurabilityUncertain,failure_stage);
                   state->draining.store(true, std::memory_order_release);
                   failure = Error::DurabilityUncertain;
                 } else {
@@ -512,11 +557,16 @@ void WorkerLoop(std::shared_ptr<detail::JournalWriterState> state) noexcept {
       }
     } catch (const std::bad_alloc&) {
       failure = durable ? Error::DurabilityUncertain : Error::AllocationFailure;
+      failure_stage=JournalDrainStage::Exception;
     } catch (...) {
       failure = durable ? Error::DurabilityUncertain : Error::IoFailure;
+      failure_stage=JournalDrainStage::Exception;
     }
 
-    if (!ack_result) state->draining.store(true, std::memory_order_release);
+    if (!ack_result) {
+      RecordDrain(*state,failure,failure_stage);
+      state->draining.store(true, std::memory_order_release);
+    }
     RemovePendingTenant(*state, pending->commit.request.tenant_id);
     if (ack_result) Complete(pending, *ack_result);
     else Complete(pending, failure);
@@ -534,7 +584,7 @@ JournalWriter::~JournalWriter() {
 }
 
 Result<std::unique_ptr<JournalWriter>> JournalWriter::CreateNew(
-    const RuntimeOwner& owner, const GenesisSeed& seed, platform::IClock& clock,
+    const IWitnessArtifactOwner& owner, const GenesisSeed& seed, platform::IClock& clock,
     IJournalIo* test_io, JournalWriterLimits limits) noexcept {
   bool journal_created = false;
   bool journal_synced = false;
@@ -542,7 +592,7 @@ Result<std::unique_ptr<JournalWriter>> JournalWriter::CreateNew(
   if (limits.max_journal_bytes < kFileHeaderBytes || limits.max_journal_bytes > kMaxJournalBytes ||
       limits.max_pending_records == 0 || limits.max_pending_records > kMaxPendingRecords)
     return Error::ResourceLimit;
-  if (owner.mode() != RuntimeOwnerMode::Fresh || !OwnerValid(owner, seed.binding().domain_id) ||
+  if (!owner.AllowsEpoch(seed.binding().epoch_id, seed.binding().policy_digest) || owner.mode() != RuntimeOwnerMode::Fresh || !OwnerValid(owner, seed.binding().domain_id) ||
       seed.binding().domain_id != owner.domain_id() || !seed.policy() ||
       seed.policy()->mode() != policy::Mode::Strict ||
       seed.policy()->epoch_id() != seed.binding().epoch_id ||
@@ -577,21 +627,25 @@ Result<std::unique_ptr<JournalWriter>> JournalWriter::CreateNew(
   auto writer = std::unique_ptr<JournalWriter>(new JournalWriter(state));
   state->worker = std::thread([state] { WorkerLoop(state); });
 
-  auto root_dup_result = owner.DuplicateRootFd();
+  auto* native_owner=dynamic_cast<const RuntimeOwner*>(&owner);
+  auto root_dup_result = native_owner ? native_owner->DuplicateRootFd() : DuplicateFdResult{RuntimeOwnerError::InvalidRoot};
   const auto* root_dup = std::get_if<int>(&root_dup_result);
-  if (!root_dup || *root_dup < 0) return Error::OwnershipFailure;
-  Fd root_fd(*root_dup);
+  if (native_owner && (!root_dup || *root_dup < 0)) return Error::OwnershipFailure;
+  Fd root_fd(root_dup ? *root_dup : -1);
   struct stat root_stat{};
-  if (::fstat(root_fd.get(), &root_stat) != 0 || !IsPrivateDirectory(root_stat)) return Error::InvalidDirectory;
+  if (native_owner && (::fstat(root_fd.get(), &root_stat) != 0 || !IsPrivateDirectory(root_stat))) return Error::InvalidDirectory;
   const StatIdentity original_root_identity = IdentityOf(root_stat);
 
-  const int epoch_raw = ::openat(root_fd.get(), epoch_name.c_str(),
-      O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+  auto delegated_epoch=owner.DuplicateEpochFd(seed.binding().epoch_id,seed.binding().policy_digest);
+  const auto* delegated_fd=std::get_if<int>(&delegated_epoch);
+  const int epoch_raw = native_owner ? ::openat(root_fd.get(), epoch_name.c_str(),
+      O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK) : (delegated_fd ? *delegated_fd : -1);
+  if(native_owner && delegated_fd) ::close(*delegated_fd);
   if (epoch_raw < 0) return errno == ENOENT ? Error::InvalidDirectory : Error::OwnershipFailure;
   Fd epoch_fd(epoch_raw);
   struct stat epoch_stat{}, epoch_path_stat{};
   if (::fstat(epoch_fd.get(), &epoch_stat) != 0 || !IsPrivateDirectory(epoch_stat) ||
-      ::fstatat(root_fd.get(), epoch_name.c_str(), &epoch_path_stat, AT_SYMLINK_NOFOLLOW) != 0 ||
+      (native_owner ? ::fstatat(root_fd.get(), epoch_name.c_str(), &epoch_path_stat, AT_SYMLINK_NOFOLLOW) : ::fstat(epoch_fd.get(),&epoch_path_stat)) != 0 ||
       !SameIdentity(epoch_stat, epoch_path_stat)) return Error::InvalidDirectory;
   const StatIdentity original_epoch_identity = IdentityOf(epoch_stat);
 
@@ -621,11 +675,11 @@ Result<std::unique_ptr<JournalWriter>> JournalWriter::CreateNew(
   platform::MonoNanos actual_now{};
   if (!OwnerValid(owner, seed.binding().domain_id) || !ClockMatches(clock, seed.clock_identity()) ||
       !ClockNow(clock, actual_now) || actual_now.value < seed.header().genesis_ns ||
-      ::fstat(root_fd.get(), &root_stat) != 0 || ::fstat(epoch_fd.get(), &epoch_stat) != 0 ||
+      (native_owner && ::fstat(root_fd.get(), &root_stat) != 0) || ::fstat(epoch_fd.get(), &epoch_stat) != 0 ||
       ::fstat(journal_fd.get(), &journal_stat) != 0 ||
-      ::fstatat(root_fd.get(), epoch_name.c_str(), &epoch_path_stat, AT_SYMLINK_NOFOLLOW) != 0 ||
+      (native_owner ? ::fstatat(root_fd.get(), epoch_name.c_str(), &epoch_path_stat, AT_SYMLINK_NOFOLLOW) : ::fstat(epoch_fd.get(),&epoch_path_stat)) != 0 ||
       ::fstatat(epoch_fd.get(), kJournalFileName, &journal_path_stat, AT_SYMLINK_NOFOLLOW) != 0 ||
-      !SameIdentity(root_stat, original_root_identity) || !SameIdentity(epoch_stat, original_epoch_identity) ||
+      (native_owner && !SameIdentity(root_stat, original_root_identity)) || !SameIdentity(epoch_stat, original_epoch_identity) ||
       !SameIdentity(journal_stat, original_journal_identity) ||
       !SameIdentity(epoch_stat, epoch_path_stat) || !SameIdentity(journal_stat, journal_path_stat))
     return Error::DurabilityUncertain;
@@ -650,19 +704,23 @@ Result<DurableAck> JournalWriter::AppendAndFlush(
   if (!MatchesStrictInput(state_->header, state_->policy_snapshot, commit)) return Error::InvalidRequest;
 
   if (!ClockMatches(*state_->clock, state_->clock_identity)) {
+    RecordDrain(*state_,Error::ClockUnavailable,JournalDrainStage::CallerClock);
     state_->draining.store(true, std::memory_order_release);
     return Error::ClockUnavailable;
   }
   platform::MonoNanos now{};
   if (!ClockNow(*state_->clock, now)) {
+    RecordDrain(*state_,Error::ClockUnavailable,JournalDrainStage::CallerClock);
     state_->draining.store(true, std::memory_order_release);
     return Error::ClockUnavailable;
   }
   if (commit.commit_ns < state_->header.genesis_ns || commit.commit_ns > now.value) {
+    RecordDrain(*state_,Error::StateMismatch,JournalDrainStage::CallerCommitTime);
     state_->draining.store(true, std::memory_order_release);
     return Error::StateMismatch;
   }
   if (deadline.value <= now.value) {
+    RecordDrain(*state_,Error::DurabilityUncertain,JournalDrainStage::CallerWait);
     state_->draining.store(true, std::memory_order_release);
     return Error::DurabilityUncertain;
   }
@@ -700,6 +758,7 @@ Result<DurableAck> JournalWriter::AppendAndFlush(
     }
     platform::MonoNanos current{};
     if (!ClockNow(*state_->clock, current) || current.value >= effective_deadline.value) {
+      RecordDrain(*state_,Error::DurabilityUncertain,JournalDrainStage::CallerWait);
       {
         std::lock_guard lock(pending->mutex);
         pending->caller_timed_out = true;
@@ -710,10 +769,16 @@ Result<DurableAck> JournalWriter::AppendAndFlush(
     }
   }
 } catch (const std::bad_alloc&) {
-  if (state_) state_->draining.store(true, std::memory_order_release);
+  if (state_) {
+    RecordDrain(*state_,Error::AllocationFailure,JournalDrainStage::Exception);
+    state_->draining.store(true, std::memory_order_release);
+  }
   return Error::AllocationFailure;
 } catch (...) {
-  if (state_) state_->draining.store(true, std::memory_order_release);
+  if (state_) {
+    RecordDrain(*state_,Error::IoFailure,JournalDrainStage::Exception);
+    state_->draining.store(true, std::memory_order_release);
+  }
   return Error::IoFailure;
 }
 
@@ -748,6 +813,14 @@ const JournalHeader& JournalWriter::header() const noexcept {
 
 bool JournalWriter::draining() const noexcept {
   return !state_ || state_->draining.load(std::memory_order_acquire);
+}
+
+std::optional<JournalDrainDiagnostic> JournalWriter::drain_diagnostic() const noexcept {
+  if(!state_)return std::nullopt;
+  const auto encoded=state_->first_drain.load(std::memory_order_acquire);
+  if(!encoded)return std::nullopt;
+  return JournalDrainDiagnostic{static_cast<JournalDrainStage>(encoded>>8U),
+      static_cast<Error>(encoded&0xffU)};
 }
 
 JournalWriterLimits JournalWriter::limits() const noexcept {

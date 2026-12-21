@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "generated_date": "2026-12-05",
+  "generated_date": "2026-12-21",
   "recheck_mutable_state": true,
   "objective": "Implement DistributedRateGuard releases A/B/C from the reviewed contracts, with independent acceptance evidence for every story.",
   "repository": {
@@ -11,11 +11,11 @@
     "documentation_snapshot_before_class_and_story_additions": "5a6c8a1b6bc2338bb601b91ee9b0f504ff5e86ad",
     "local_path_hint": "/Users/kshiteesh/Developer/rateguard",
     "local_checkout_verified": false,
-    "current_source_branch": "feature/distributed-rateguard",
+    "current_source_branch": "feature/complete-release-a",
     "last_review_branch": "docs/spec-contract-closure-v1",
     "local_checkout_note": "Observed path contains documentation only; no .git metadata, source tree, or build output was present.",
-    "implementation_branch": "feature/distributed-rateguard",
-    "implementation_base_branch": "main",
+    "implementation_branch": "feature/complete-release-a",
+    "implementation_base_branch": "feature/distributed-rateguard",
     "latest_component_base": "d75a2e909c7c389566606914bae9df62d6123f7c",
     "latest_component_source": "20c145d3dfe514b962299bdd97a4d0bc90768ef6",
     "latest_component_review_branch": "feature/RG-006-docker-epoch-lifecycle"
@@ -24,14 +24,14 @@
     "PRD": 8,
     "SRD": 5,
     "HLD": 5,
-    "LLD": 18
+    "LLD": 25
   },
   "state": {
-    "documents": "reviewed_specifications_revision_8_5_5_18",
+    "documents": "reviewed_specifications_revision_8_5_5_25",
     "implementation": "docker_epoch_binding_component_verified_full_lifecycle_pending",
     "benchmarks": "not_run",
     "model_checking": "not_run",
-    "note": "PR30 merged as69e0954464aec1b23eb7230fef0a38ad2a3ca313 after exact-source run47533335446, scoped independent QA and ten-document readback. Code/build/tests remain identical to source20c145d3dfe514b962299bdd97a4d0bc90768ef6. Native closure applies to one frozen four-role fixture; production launch/start coordination, full fencing/successor authority, manifest ACTIVE/service readiness and release acceptance remain open. Only finalPR13 is open; main is unchanged."
+    "note": "Two clean native builds passed102groups each and retained SAN/SDK checks on prior current source; runtime safety history passes but million-decision, responsiveness and VM gates remain open. Corrected decision counters preserve every denominator/target. RPC-owned certificate facts passed6normal+6SAN focused groups; performance benefit unmeasured. FinalPR13 remains unmerged."
   },
   "constraints": [
     "Single Docker Linux VM/shared verified CLOCK_MONOTONIC provenance.",
@@ -1089,13 +1089,47 @@
       "evidence": "docs/evidence/RG-006-J.md",
       "contract": "docs/contracts/docker-epoch-binding-v1.md",
       "verification_json": "docs/evidence/RG-006-J/verification.json"
-    }
+    },
+    "latest_completion_review": {
+      "review_branch": "feature/complete-release-a",
+      "candidate_source": "febcea91c304781c5066606a21e05dbd3bf6eb4b",
+      "native_run": 49602538735,
+      "normal_groups_passed": 12,
+      "sanitizer_groups_passed": 6,
+      "smoke_decisions": 20,
+      "smoke_history": "PASS",
+      "stress_offered_attempts": 100000,
+      "stress_native_exit": 0,
+      "stress_history": "FAIL: stage timestamp reversal",
+      "accepted_campaign_decisions": 0,
+      "million_attempt_gate": "NOT_MET",
+      "remaining_story_acceptance": "No new complete-story acceptance"
+    },
+    "retained_stage_order": {
+      "run": 50874788066,
+      "source": "febcea91c304781c5066606a21e05dbd3bf6eb4b",
+      "artifact": 16910707365,
+      "artifact_sha256": "00378c8ee4184031393fa5e7d15f7f5f815e4dff2adfb5c2f43595bf06b70038",
+      "offers": 100000,
+      "journal_transitions": 648,
+      "late_journal_commits": 0,
+      "reversed_attempts": 76479,
+      "scope": "diagnostic join only",
+      "corrected_inspection_run": 50876294252,
+      "corrected_history": "PASS",
+      "validated_decisions": 648,
+      "timely_terminal": 19,
+      "delivered": 100000,
+      "release_acceptance": "NOT_ACCEPTED"
+    },
+    "current_full_component_receipt": "docs/evidence/native-components-50876673769.json",
+    "certificate_memo": "docs/evidence/auth-memo-50906732376.json"
   },
   "next_actions": [
-    "Implement production durable Create/Start coordination and unknown-Create recovery using the existing inventory/controller components; a synthetic frozen fixture is not production launch proof.",
-    "Join outstanding starts and positively fence every old participant before successor authority; compose durable manifest ACTIVE and actual authenticated service readiness.",
-    "Complete runtime offered/committed/responded/forwarded/completed provenance and independent strict-oracle joins.",
-    "Run Release A million-attempt safety, seeded defects and numerical gates before B evaluation/C credits. Keep final PR13-to-main unmerged."
+    "Qualify corrected error-stage causal ordering; preserve successful ordering, original deadlines, conservation and complete evidence.",
+    "Run every retained full native check; diagnose remaining strict and VM failures.",
+    "Complete Release A evidence before B measurement and C implementation/assurance.",
+    "Leave final PR13 unmerged."
   ],
   "authorization": {
     "documentation_and_merge": "Explicitly authorized by user in this task.",
@@ -1166,8 +1200,8 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 18,
-          "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
+          "revision": 25,
+          "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/complete-release-a/docs/LLD.md"
         }
       ],
       "acceptance_criteria": [
@@ -1273,8 +1307,8 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 18,
-          "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
+          "revision": 25,
+          "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/complete-release-a/docs/LLD.md"
         }
       ],
       "acceptance_criteria": [
@@ -1368,8 +1402,8 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 18,
-          "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
+          "revision": 25,
+          "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/complete-release-a/docs/LLD.md"
         }
       ],
       "acceptance_criteria": [
@@ -1566,8 +1600,8 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 18,
-          "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
+          "revision": 25,
+          "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/complete-release-a/docs/LLD.md"
         }
       ],
       "acceptance_criteria": [
@@ -1821,8 +1855,8 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 18,
-          "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
+          "revision": 25,
+          "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/complete-release-a/docs/LLD.md"
         }
       ],
       "acceptance_criteria": [
@@ -1855,7 +1889,18 @@
       ],
       "first_action": "Finish runtime/supervisor event owner binding, stop propagation, private output lifecycle and persisted incomplete evidence; integrate RG006/RG007 and RG011A before full RG005/Release A acceptance.",
       "component_evidence": "docs/evidence/RG-005.md",
-      "inspector_evidence": "docs/evidence/RG-005-inspector.md"
+      "inspector_evidence": "docs/evidence/RG-005-inspector.md",
+      "review_implementation": {
+        "status": "pending_integrated_native_qualification",
+        "branch": "feature/complete-release-a",
+        "files": [
+          "tools/history/retention.py",
+          "docs/contracts/runtime-history-retention-v1.md"
+        ],
+        "notes": [
+          "Runtime registry startup cleanup and collector lifecycle are review implementation; finalized exact local exports expire after7days. Unfinalized crash records remain visibly INCOMPLETE and require verified recovery."
+        ]
+      }
     },
     {
       "id": "RG-006",
@@ -2072,8 +2117,8 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 18,
-          "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
+          "revision": 25,
+          "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/complete-release-a/docs/LLD.md"
         }
       ],
       "acceptance_criteria": [
@@ -2286,8 +2331,8 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 18,
-          "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
+          "revision": 25,
+          "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/complete-release-a/docs/LLD.md"
         }
       ],
       "acceptance_criteria": [
@@ -2431,8 +2476,8 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 18,
-          "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
+          "revision": 25,
+          "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/complete-release-a/docs/LLD.md"
         }
       ],
       "acceptance_criteria": [
@@ -2494,7 +2539,21 @@
       "component_evidence": "docs/evidence/RG-011-A.md",
       "component_tested_head": "b26d4fa4aa8e6e6a9126d83e1299217431594a5a",
       "component_merge_commit": "cd218968d9f28a0b95a4fc80f136656b6506ec03",
-      "component_pull_request_status": "merged_to_feature"
+      "component_pull_request_status": "merged_to_feature",
+      "review_implementation": {
+        "status": "pending_integrated_native_qualification",
+        "branch": "feature/complete-release-a",
+        "files": [
+          "tools/replay/replay.py",
+          "tests/evaluation/test_replay_complete.py",
+          "docs/contracts/offered-replay-v2.md",
+          "tools/runtime_history/check.py"
+        ],
+        "notes": [
+          "Schema2 CLI requires declared complete offered trace and both policies; compare identical initial state/trace, per-tenant cost/counts and first divergence. Synthetic replay never provides runtime provenance.",
+          "Runtime checker separately requires matching native clock/identity/roster and observation joins; incomplete evidence returns UNKNOWN/nonzero."
+        ]
+      }
     },
     {
       "id": "RG-008",
@@ -2598,8 +2657,8 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 18,
-          "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
+          "revision": 25,
+          "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/complete-release-a/docs/LLD.md"
         }
       ],
       "acceptance_criteria": [
@@ -2738,8 +2797,8 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 18,
-          "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
+          "revision": 25,
+          "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/complete-release-a/docs/LLD.md"
         }
       ],
       "acceptance_criteria": [
@@ -2787,6 +2846,18 @@
         "evidence": "docs/evidence/RG-009-A.md",
         "acceptance": "independent_QA_component_pass",
         "full_story_done": false
+      },
+      "review_implementation": {
+        "status": "pending_integrated_native_qualification",
+        "branch": "feature/complete-release-a",
+        "files": [
+          "src/adapter/sample_adapter.h",
+          "src/adapter/sample_adapter.cpp",
+          "tools/runtime_trace_runner.h"
+        ],
+        "notes": [
+          "Immutable first-terminal admission measurement is distinct from final forwarding/backend outcome; new native tests require exact-source compilation."
+        ]
       }
     },
     {
@@ -2857,8 +2928,8 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 18,
-          "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
+          "revision": 25,
+          "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/complete-release-a/docs/LLD.md"
         }
       ],
       "acceptance_criteria": [
@@ -2964,8 +3035,8 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 18,
-          "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
+          "revision": 25,
+          "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/complete-release-a/docs/LLD.md"
         }
       ],
       "acceptance_criteria": [
@@ -2999,7 +3070,20 @@
           "status": "not_run"
         }
       ],
-      "first_action": "Read the linked source contracts and confirm prerequisite stories have evidence before editing proposed files."
+      "first_action": "Read the linked source contracts and confirm prerequisite stories have evidence before editing proposed files.",
+      "review_implementation": {
+        "status": "pending_integrated_native_qualification",
+        "branch": "feature/complete-release-a",
+        "files": [
+          "tools/runtime/capacity_knee.py",
+          "tools/runtime/benchmark_campaign.py",
+          "docs/contracts/service-capacity-knee-v1.md"
+        ],
+        "notes": [
+          "Finite service-knee measurement uses factors1/2/4 and three90second runs each. N3 service may consume only independently recalculated same-source/image/host/instrumentation/schedule evidence; no Boolean override.",
+          "Actual knee, five-run performance/service and credit-efficiency measurements remain unperformed."
+        ]
+      }
     },
     {
       "id": "RG-013",
@@ -3063,8 +3147,8 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 18,
-          "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
+          "revision": 25,
+          "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/complete-release-a/docs/LLD.md"
         }
       ],
       "acceptance_criteria": [
@@ -3161,8 +3245,8 @@
         },
         {
           "path": "docs/LLD.md",
-          "revision": 18,
-          "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/LLD.md"
+          "revision": 25,
+          "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/complete-release-a/docs/LLD.md"
         }
       ],
       "acceptance_criteria": [
@@ -3229,5 +3313,5 @@
     "historical_actual_effort": "unknown_not_recorded",
     "url": "https://github.com/kshiteesh28/DistributedRateGuard/blob/feature/distributed-rateguard/docs/SCRUM-WORK-LOG.md"
   },
-  "generated_at_utc": "2026-12-05T15:12:00Z"
+  "generated_at_utc": "2026-12-14"
 }
