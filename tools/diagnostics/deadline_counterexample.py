@@ -136,6 +136,7 @@ def select(data, source_root):
             row = stages.get(aid, {})
             pairs = [[left, right] for left, right in ((2,3),(3,4),(4,5),(5,6))
                      if left in row and right in row and
+                     not ((left,right) == (3,4) and row[4]['outcome'] == 5) and
                      row[left]['timestamp_ns'] > row[right]['timestamp_ns']]
             if not pairs:
                 continue
