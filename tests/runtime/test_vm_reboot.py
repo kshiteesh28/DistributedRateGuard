@@ -4,6 +4,7 @@ import base64
 import contextlib
 import io
 import queue
+import re
 import hashlib
 import json
 import importlib.util
@@ -22,6 +23,149 @@ spec.loader.exec_module(vm)
 
 
 class VMRebootTests(unittest.TestCase):
+    def test_failed_credential_command_exports_only_finite_evidence(self):
+        command = dict(return_code=1,timed_out=False,stdout_truncated=False,
+            stdout=json.dumps(dict(scope='owned_epoch_trust_rotation',positive_before_code=14,
+                old_certificate_sent=False, private_key='DO_NOT_EXPORT', reason='/private/path')))
+        proof = vm.credential_diagnostic(command)
+        self.assertTrue(vm.valid_credential_diagnostic(proof))
+        self.assertEqual(proof,dict(return_code=1,timed_out=False,stdout_truncated=False,
+            positive_before_code=14,old_certificate_sent=False))
+        error = vm.FixtureError('credential_probe_command_incomplete')
+        error.credential_probe=proof
+        failure=vm.guest_failure('recover',dict(phase='trust_rotation'),error)
+        self.assertTrue(vm.valid_guest_failure(failure))
+        self.assertEqual(failure['credential_probe'],proof)
+        self.assertNotIn('DO_NOT_EXPORT',json.dumps(failure))
+        for bad in ({'positive_before_code':True},{'positive_before_code':256},
+                    {'private_key':'DO_NOT_EXPORT'},{'old_chain_valid':1},{}):
+            self.assertFalse(vm.valid_credential_diagnostic(bad))
+        self.assertEqual(vm.credential_diagnostic(dict(stdout='x'*4097)),{})
+
+
+    def test_recovery_partial_result_projects_exact_native_error_without_private_output(self):
+        raw = dict(return_code=1,native_exit_known=True,timed_out=False,stdout_truncated=False,
+                   stderr='{"launch_error":14}\nsupervisor: launch_unavailable\nPRIVATE_KEY /private/secret\n')
+        failure = {**self.failure(),'phase':'successor_active','reason':'supervisor_exited_before_active'}
+        proof = vm.recovery_diagnostic(raw,failure)
+        self.assertTrue(vm.valid_recovery_diagnostic(proof))
+        self.assertEqual(proof['native'],dict(return_code=1,native_exit_known=True,timed_out=False,stdout_truncated=False))
+        self.assertEqual(proof['launch_error'],'ReadinessFailed')
+        self.assertEqual(proof['supervisor_error'],'launch_unavailable')
+        self.assertEqual(proof['failure'],failure)
+        self.assertNotIn('PRIVATE',json.dumps(proof))
+        self.assertNotIn('/private',json.dumps(proof))
+
+    def test_readiness_failure_identifies_fixed_role_and_control_cause(self):
+        rejected=dict(control_error='control_process_not_live',participant='authority',native_reason=17,native_disposition=3)
+        failed=dict(readiness_stage='Prepare',error_code='control_response')
+        stderr='\n'.join(json.dumps(row) for row in (rejected,failed,dict(launch_error=14)))+'\nsupervisor: launch_unavailable'
+        proof=vm.recovery_diagnostic(dict(return_code=1,native_exit_known=True,stderr=stderr))
+        self.assertEqual(proof['readiness'],[rejected,failed])
+        self.assertTrue(vm.valid_recovery_diagnostic(proof))
+        self.assertEqual(proof['launch_error'],'ReadinessFailed')
+
+    def test_readiness_projection_preserves_typed_health_and_known_drain_only(self):
+        source=dict(readiness_stage='Ready',role=0,healthy=False,finished=False,
+                    health_flags=dict(clock_healthy=True,engine_draining=True,private='PRIVATE_KEY'),
+                    authority_drain=dict(reason_code=18,reason='WitnessCommitFailure',witness_failure_present=True,
+                         witness_error=17,witness_commitment=1,witness_stage=8,response_250us=46,private='PRIVATE_KEY'),
+                    witness_drain=dict(stage=1,error=2),failure_code='none',failure_detail='runtime_exception',
+                    stderr='PRIVATE_KEY',policy_digest='PRIVATE_KEY',trace_progress={'tenant':'PRIVATE_KEY'})
+        projection=vm.readiness_diagnostic(source)
+        self.assertEqual(projection['authority_drain']['reason'],'WitnessCommitFailure')
+        self.assertEqual(projection['health_flags'],dict(clock_healthy=True,engine_draining=True))
+        self.assertEqual(projection['witness_drain'],dict(stage=1,error=2))
+        self.assertNotIn('PRIVATE',json.dumps(projection))
+        self.assertTrue(vm.valid_readiness_diagnostics([projection]))
+        self.assertFalse(vm.valid_readiness_diagnostics([source]))
+
+    def test_readiness_public_contract_rejects_unregistered_labels_types_and_extra_fields(self):
+        good=dict(readiness_stage='Ready',role=0,healthy=False)
+        for key,value in (('readiness_stage','PRIVATE_KEY'),('role',True),('role',4),('healthy',0),
+                          ('participant','tenant_PRIVATE'),('control_error','PRIVATE_KEY'),
+                          ('error_code','PRIVATE_KEY'),('native_reason',256),
+                          ('health_flags',dict(clock_healthy=1)),
+                          ('authority_drain',dict(reason_code=18,reason='PRIVATE_KEY')),
+                          ('witness_drain',dict(stage=True)),('stderr','PRIVATE_KEY')):
+            with self.subTest(key=key,value=value):
+                self.assertFalse(vm.valid_readiness_diagnostics([{**good,key:value}]))
+        self.assertFalse(vm.valid_readiness_diagnostics([good]*9))
+        self.assertFalse(vm.valid_readiness_diagnostics({}))
+
+    def test_readiness_projection_is_deduplicated_and_bounded_to_first_eight_records(self):
+        rows=[dict(control_error='control_response',participant=f'replica{i:02d}') for i in range(8)]
+        rows.extend((rows[0],dict(control_error='control_response',participant='authority')))
+        proof=vm.recovery_diagnostic(dict(stderr='\n'.join(json.dumps(row) for row in rows)))
+        self.assertEqual(proof['readiness'],rows[:8])
+        self.assertTrue(vm.valid_recovery_diagnostic(proof))
+
+    def test_native_label_allowlists_match_source_owned_definitions(self):
+        labels=set(re.findall(r'"([A-Za-z0-9_]+)"',(ROOT/'src/runtime/diagnostic_code.h').read_text()))
+        self.assertEqual(vm.READINESS_CODES,labels)
+        header=(ROOT/'src/authority/authority_engine.h').read_text()
+        body=re.search(r'enum class AuthorityDrainReason[^\{]+\{([^}]+)',header,re.S).group(1)
+        self.assertEqual(vm.AUTHORITY_DRAIN_REASONS,tuple(re.findall(r'\b[A-Za-z][A-Za-z0-9]+\b',body)))
+
+    def test_native_projection_rejects_extra_keys_unknown_codes_and_conflicting_results(self):
+        for raw in ('{"launch_error":14,"secret":"PRIVATE_KEY"}',
+                    '{"launch_error":true}', '{"launch_error":19}',
+                    'supervisor: /private/secret', 'supervisor: PRIVATE_KEY',
+                    'x' * 4097):
+            with self.subTest(raw=raw[:40]):
+                proof=vm.recovery_diagnostic(dict(stderr=raw))
+                self.assertEqual(proof['launch_error'],'unobserved')
+                self.assertEqual(proof['supervisor_error'],'unobserved')
+                self.assertNotIn('PRIVATE',json.dumps(proof))
+        proof=vm.recovery_diagnostic(dict(stderr='{"launch_error":14}\n{"launch_error":16}\nsupervisor: launch_unavailable\nsupervisor: workload_failed'))
+        self.assertEqual(proof['launch_error'],'conflicting')
+        self.assertEqual(proof['supervisor_error'],'conflicting')
+
+    def test_native_projection_schema_is_finite_and_strictly_typed(self):
+        proof=vm.recovery_diagnostic(dict(return_code=1))
+        for key,value in (('native',dict(stderr='PRIVATE_KEY')),('native',dict(return_code=True)),
+                           ('native',dict(native_exit_known=1)),('supervisor_error','PRIVATE_KEY'),
+                           ('launch_error','PRIVATE_KEY'),('failure',dict(reason='PRIVATE_KEY')),
+                           ('supervisor_error',{}),('launch_error',[])):
+            with self.subTest(key=key,value=value):
+                self.assertFalse(vm.valid_recovery_diagnostic({**proof,key:value}))
+        self.assertFalse(vm.valid_recovery_diagnostic({**proof,'stderr':'PRIVATE_KEY'}))
+
+    def test_partial_recovery_diagnostic_cannot_turn_failed_native_run_into_acceptance(self):
+        before,after,fixture,reset=self.evidence()
+        after['recovery_return_code']=1
+        after['trust_rotation']=None
+        after['recovery_diagnostic']=vm.recovery_diagnostic(dict(return_code=1,native_exit_known=True,
+            stderr='{"launch_error":14}\nsupervisor: launch_unavailable'))
+        report=vm.assess(before,after,fixture,reset)
+        self.assertEqual(report['verdict'],'UNKNOWN')
+        self.assertIn('native_recovery_or_successor_not_closed',report['blockers'])
+        self.assertIn('native_trust_rotation_unavailable',report['blockers'])
+        self.assertEqual(report['recovery_diagnostic'],after['recovery_diagnostic'])
+
+
+    def test_initial_and_successor_active_failure_keep_bounded_native_evidence(self):
+        for action, phase in (('initial','initial_active'),('recover','successor_active')):
+            child=Mock()
+            child.wait_active.side_effect=ValueError('supervisor_exited_before_active')
+            child.finish.return_value=dict(return_code=1,native_exit_known=True,
+                stderr='{"readiness_stage":"Ready","role":2,"healthy":false,"private_key":"SECRET"}\n'
+                       'supervisor: launch_unavailable\nSECRET /private/path')
+            progress=dict(phase=phase)
+            with self.assertRaises(ValueError) as caught:
+                vm.wait_active_with_diagnostic(child,'epoch',progress)
+            proof=vm.guest_failure(action,progress,caught.exception)
+            self.assertTrue(vm.valid_guest_failure(proof))
+            self.assertEqual(proof['native']['return_code'],1)
+            self.assertEqual(proof['supervisor']['readiness'],[dict(readiness_stage='Ready',role=2,healthy=False)])
+            self.assertNotIn('SECRET',json.dumps(proof))
+            child.finish.assert_called_once_with(timeout=5)
+        child=Mock()
+        child.wait_active.return_value=123
+        self.assertEqual(vm.wait_active_with_diagnostic(child,'epoch',{}),123)
+        child.finish.assert_not_called()
+
+
     def failure(self):
         return dict(action='recover',phase='old_supervisor',error_kind='RunnerError',
                     reason='supervisor_registration_missing',native={})
