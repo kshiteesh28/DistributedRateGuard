@@ -360,14 +360,16 @@ def public_reboot(report):
              'guest_command_timeout_fixture_active','isolated_guest_did_not_return_with_verified_new_native_boot'}
     if report.get('reason') in reasons:
         result['reason']=report['reason']
-    if 'guest_failure' in report:
+    if 'guest_failure' in report or 'recovery_diagnostic' in report:
         # Revalidate the decoded SSH projection at the public boundary. This
         # source-pinned stdlib-only module supplies no raw stderr or paths.
         spec = importlib.util.spec_from_file_location('vm_ci_failure_contract', Path(__file__).with_name('vm_reboot.py'))
         contract = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(contract)
-        if contract.valid_guest_failure(report['guest_failure']):
+        if contract.valid_guest_failure(report.get('guest_failure')):
             result['guest_failure'] = json.loads(json.dumps(report['guest_failure']))
+        if contract.valid_recovery_diagnostic(report.get('recovery_diagnostic')):
+            result['recovery_diagnostic'] = json.loads(json.dumps(report['recovery_diagnostic']))
     result['blockers'] = [value for value in report.get('blockers', []) if type(value) is str and
                           re.fullmatch('[A-Za-z0-9_:.-]{1,200}', value)][:64]
     return result

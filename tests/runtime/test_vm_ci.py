@@ -383,6 +383,40 @@ class CiTests(unittest.TestCase):
                 self.assertNotIn('guest_failure',value)
                 self.assertNotIn('PRIVATE',json.dumps(value))
 
+
+    def test_assessed_failure_survives_orchestration_and_public_json(self):
+        spec=importlib.util.spec_from_file_location('vm_reboot_pipeline_fixture',ROOT/'tests/runtime/test_vm_reboot.py')
+        fixture_module=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixture_module)
+        vm=fixture_module.vm
+        before,after,fixture,reset=fixture_module.VMRebootTests().evidence()
+        error=ValueError('credential_probe_command_incomplete')
+        error.credential_probe=vm.credential_diagnostic(dict(return_code=1,timed_out=False,stdout_truncated=False,
+            stdout=json.dumps(dict(scope='owned_epoch_trust_rotation',positive_before_code=14,
+                private_key='PRIVATE_SECRET'))))
+        failure=vm.guest_failure('recover',dict(phase='trust_rotation'),error)
+        after['recovery_return_code']=1
+        after['recovery_diagnostic']=vm.recovery_diagnostic(dict(return_code=1,native_exit_known=True,
+            stderr='{"readiness_stage":"Ready","role":2,"healthy":false,"secret":"PRIVATE_SECRET"}'),failure)
+        assessed=vm.assess(before,after,fixture,reset)
+        self.assertEqual(assessed['verdict'],'UNKNOWN')
+        ops=FakeOperations()
+        ops.reboot_result=assessed
+        self.run_ci(ops)
+        public=json.loads((self.output/'controlled-vm-ci-result.json').read_text())['reboot']
+        self.assertEqual(public['verdict'],'UNKNOWN')
+        self.assertEqual(public['recovery_diagnostic'],after['recovery_diagnostic'])
+        self.assertEqual(public['recovery_diagnostic']['failure']['credential_probe']['positive_before_code'],14)
+        self.assertEqual(public['recovery_diagnostic']['readiness'],[dict(readiness_stage='Ready',role=2,healthy=False)])
+        self.assertNotIn('PRIVATE_SECRET',json.dumps(public))
+        for changed in (None,{'stderr':'PRIVATE_SECRET'},
+                        {**after['recovery_diagnostic'],'stderr':'PRIVATE_SECRET'},
+                        {**after['recovery_diagnostic'],'readiness':[dict(readiness_stage='Ready',role=True)]},
+                        {**after['recovery_diagnostic'],'failure':{**failure,'native':{'return_code':True}}}):
+            rejected=ci.public_reboot(dict(verdict='UNKNOWN',recovery_diagnostic=changed))
+            self.assertNotIn('recovery_diagnostic',rejected)
+            self.assertNotIn('PRIVATE_SECRET',json.dumps(rejected))
+
     def test_public_reboot_report_drops_diagnostics_and_fixture(self):
         value = ci.public_reboot(dict(verdict='UNKNOWN', scope='controlled_vm_reboot_lifecycle',
                                       stderr='PRIVATE_KEY', fixture={'secret': 'PRIVATE_KEY'},
