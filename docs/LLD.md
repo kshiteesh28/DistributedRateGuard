@@ -1,6 +1,6 @@
 # DistributedRateGuard — Low-Level Design
 
-**Revision:** 24 · **Date:** 2026-12-21 UTC · **Status:** Proposed design with component implementations; strict RPC and trusted adapter qualification have separate evidence; full runtime/deployment and release gates remain open
+**Revision:** 25 · **Date:** 2026-12-21 UTC · **Status:** Proposed design with component implementations; strict RPC and trusted adapter qualification have separate evidence; full runtime/deployment and release gates remain open
 **Current source branch:** `feature/distributed-rateguard`; layout contract on `feature/RG-006-epoch-artifact-layout`
 **Binding sources:** [PRD revision 8](PRD.md), [SRD revision 5](SRD.md)
 **Architecture input:** [proposed HLD revision 5](HLD.md), delivered with this LLD.
@@ -1123,3 +1123,16 @@ Independent tests must reject Durable-before-image-publication and Durable-while
 ### 33.1 Independent adapter-error receipt ordering
 
 An adapter terminal UNAVAILABLE may record its own transport/deadline failure before replica completion. It is not receipt of the later replica result. For that error only, the history checker does not infer Responded→Received causality. Known ALLOW/LIMITED receipts still require matching ordered commit/response. A replica deadline error (Responded outcome7) is independently terminal and may precede the authority's no-charge abort or commit under the original caller deadline; only this proven error path removes the inferred authority-to-replica causal edge. Known ALLOW/LIMITED responses remain ordered after the exact matching journal-backed decision. Offer-before-all, forwarding/completion order, original commit/forward deadlines, complete evidence and conservation remain enforced. An error never permits forwarding and remains outside the timely terminal-response numerator. This narrow correction follows the retained artifact diagnostic50874788066, not a performance result.
+
+
+## 34. Bounded immutable certificate facts — revision 25
+
+Selected implementation design; native qualification and system performance measurements are separate acceptance work. `PeerAuthenticator` may receive an optional noncopyable `RpcPeerCertificateMemo`. Default calls still perform full validation. The authority creates one memo per synchronous RPC only after its existing 1,024 in-flight admission cap and deadline validation. Initial authentication remains unchanged. The first eligibility boundary also performs full authentication and may seal immutable facts only after successful certificate pin and fresh time-validity checks.
+
+Reuse requires the same retained immutable registry object, exact current URI bytes, full current PEM bytes and registered role. Every boundary still checks the current authenticated context, TLS transport, property uniqueness and bounds, registered principal, fresh trusted UTC health/time, root and leaf validity, current authorization equality, cancellation, and deadlines. Changed inputs undergo full validation and cannot replace the original memo. A memo is never an authentication, authorization or admission decision. It is not shared between requests or used to resume a failed epoch.
+
+The private immutable record owns its bytes and registry lifetime; there is no global lookup cache, eviction policy or provider-supplied digest. At most 65,792 bytes of URI/PEM content per admitted RPC, or 67,371,008 bytes across 1,024 holders, plus bounded object/allocator overhead, are possible under existing limits. The synchronous eligibility callbacks use one request-owned memo without concurrent mutation. All original clock, identity, validity and no-late-forwarding rules remain binding. Tests must cover expiry/trust loss between checks, changed or ambiguous contexts, NUL/trailing PEM, equivalent PEM fallback, destroyed context storage, foreign registry snapshots and independent concurrent RPC ownership. Parser work reduction is a design expectation, not a measured latency or capacity result.
+
+### 34.1 Correctness evidence counters
+
+`strict_decisions` counts only independently reconciled ALLOW/LIMITED journal transitions. `authority_terminal_events` counts every recorded authority terminal event; `authority_terminal_errors` separately counts non-ALLOW/LIMITED authority outcomes. A no-charge error cannot increase validated decisions. For ten offered attempts with nine journal transitions and one authority error, these counters are nine, ten and one. The existing campaign equality and million-validated-decision target remain unchanged. These counters do not satisfy the separate timely-response or performance gates.

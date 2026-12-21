@@ -1138,3 +1138,22 @@ Historical entries below are reconstructed from retained handoffs and GitHub evi
 
 - **Independent Tester:** Actual remaining2counterexamples (readonly50875874107) have authority no-charge error5 after independent replica deadline7. Added only that source-grounded second exception, positive aborted/committed-uncertain fixtures and negative known-result reversal/journal mismatch/deadline tests.30runtimePASS;17evaluationPASS/1native-readerSKIP. Master reran22history tests PASS.
 - **Master:** Read-only[50876294252](https://github.com/kshiteesh28/DistributedRateGuard/actions/runs/50876294252), exact candidate checker42b09710 and immutable original artifact, independently verifies complete history PASS:648journal decisions,18forwarded/completed,100000received.99981terminalerrors;18timelyALLOW+1timelyLIMITED. Responsiveness is0.019%, far below99%; no million-attempt/performance acceptance. Native reader not executed in this SDK-free replay. Full native CI remains required; no field/checksum/deadline/known-response invariant waived.
+
+
+## LOG-130 — 2026-12-21: current-source qualification and accounting repair
+
+- **Master:** Run 50876673769 tested merge `ea1a84fbc055ca5a70216906f7900f28f97fa034` of review `c1d6288`. Both clean builds passed 102 test groups; retained sanitizer lanes and exact SDK manifest comparison passed. Smoke verified 20 decisions. First 100k history passed for 360 journal decisions, but the campaign rejected its decision inventory. VM recovery and trust rotation remain UNKNOWN. Component success is not release acceptance.
+- **Senior / history_review:** The old `strict_decisions` counter included no-charge authority errors. Corrected it to reconciled journal membership, with separate authority terminal-event/error counters. The unchanged campaign equality and million-decision target still apply. Independent fixtures qualify nine actual decisions from ten attempts with one uncharged error; a target of ten remains unmet, and forged counts fail. Also reject None/zero terminal outcomes even with valid export checksums.
+- **Master verification:** Counter and campaign regression tests passed. Full source qualification remains required after promotion; the severe responsiveness deficit is not fixed by this accounting correction.
+
+## LOG-131 — bounded certificate facts and independent security tests
+
+- **Senior / history_review:** Added one immutable request-owned certificate memo after the existing 1,024-call cap. Exact registry, URI, full PEM and role binding controls reuse of parsing facts only. Every existing boundary retains fresh context checks, UTC/root/leaf validity, authorization equality, cancellation and deadline checks. At most two later parses per RPC can be avoided; no latency benefit is claimed.
+- **Tester / acceptance_audit:** Reviewed ownership and failure behavior, and added independent negative tests for destroyed context storage, duplicate URI, embedded NUL, unauthenticated context and foreign registry. Developer tests cover expiry, clock trust loss, changed inputs, equivalent PEM and separate concurrent requests.
+- **Master:** Caught and repaired the generator's exact mutation anchor before native CI. Native 50905931283 then exposed an outdated harness expectation: new checks correctly detect additional failures in the same unsafe pin variant. The harness now requires all three exact failures, preserving the original control; missing, extra, duplicate, reordered or otherwise invalid results still reject. Seven portable harness tests passed and are registered in CTest.
+- **Native evidence:** Run 50906732376 / source `ee450b5` passed all six focused normal groups and the same six ASan/UBSan groups, including mutation and strict RPC tests. This qualifies the component candidate, not throughput or a release. LLD 25 records the ownership, bounds and unchanged security checks.
+
+## LOG-132 — bounded VM failure evidence
+
+- **Junior / vm_recovery:** Updated-source diagnostic preserves finite initial/successor readiness evidence and credential-probe statuses. Initial failure no longer loses its native diagnostic. No raw private paths, PEM or keys enter the public projection. The original error and all acceptance gates remain unchanged.
+- **Master:** Independently reran 35 VM portable tests successfully. Run 50906227478 remains the exact-source native diagnostic; its result must be inspected before assigning a new root cause. Final PR 13 stays unmerged.
