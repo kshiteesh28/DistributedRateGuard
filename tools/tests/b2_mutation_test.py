@@ -14,6 +14,11 @@ RPC_OK = b'PASS peer_authorization_real_tls_rpc'
 AUTH_OK = b'peer authenticator checks passed'
 PAIR_FAIL = b'FAIL known_unauthorized_pair_maps_permission_denied_before_state_spy'
 PIN_FAIL = b'FAIL: same URI with different leaf DER fails pin check'
+PIN_FAILURES = (
+    PIN_FAIL,
+    b'FAIL: memo cannot bypass changed identity/leaf/transport',
+    b'FAIL: memo cannot cross registry snapshots even for identical URI and role',
+)
 
 def cap_files():
     resource.setrlimit(resource.RLIMIT_FSIZE, (LIMIT, LIMIT))
@@ -48,7 +53,7 @@ def positive(binary, fixture, expected):
 def negative(binary, fixture, expected):
     code, stdout, stderr = run(binary, fixture)
     failures = [line.strip() for line in stderr.splitlines() if line.startswith(b'FAIL')]
-    if code != 1 or stdout or failures != [expected]:
+    if code != 1 or stdout or failures != list(expected if isinstance(expected, tuple) else (expected,)):
         raise RuntimeError('unsafe variant escaped exact expected check; output withheld')
 
 def main():
@@ -68,7 +73,7 @@ def main():
         return
     negative(args.pair_mutant_rpc, args.fixture, PAIR_FAIL)
     positive(args.normal_auth, args.fixture, AUTH_OK)
-    negative(args.pin_mutant_auth, args.fixture, PIN_FAIL)
+    negative(args.pin_mutant_auth, args.fixture, PIN_FAILURES)
     print('PASS independent permission and leaf-pin defect controls')
 
 if __name__ == '__main__':
