@@ -280,6 +280,7 @@ def read_history(path, manifest, roster, expected_budget=None, reader_path=None)
                 raise IncompleteEvidence("reserved unpublished event", dict(
                     producer_diagnostic(roster, key, p, slots), failing_sequence=seq))
             require(1 <= e['stage'] <= 6 and 0 <= e['outcome'] <= 7, "invalid event")
+            require(e['stage'] == 1 or e['outcome'] != 0, "terminal event missing outcome")
             require(owner == (1, 2, 3, 4, 4, 5)[e['stage'] - 1], "stage owner mismatch")
             payload = b'RGEV1' + u(e['stage'], 1) + u(e['outcome'], 1) + fixed(e['attempt_id'], 16) + u(e['timestamp_ns']) + u(e['cost_units'])
             require(fnv(payload) == e['checksum64'], "event checksum mismatch")

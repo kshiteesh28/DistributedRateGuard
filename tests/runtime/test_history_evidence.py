@@ -296,6 +296,32 @@ class HistoryEvidenceTests(unittest.TestCase):
                 self.assertEqual(result['model_hash'], result['actual_hash'])
                 self.assertEqual(result['performance_acceptance'], 'NOT_EVALUATED')
 
+    def test_none_outcome_is_not_a_terminal_authority_replica_or_adapter_result(self):
+        for stage, owner in ((2,2),(3,3),(4,4)):
+            def absent_outcome(manifest, events):
+                manifest['healthy_strict'] = False
+                aid = manifest['attempts'][2]['attempt_id']
+                for event in events[2]:
+                    if event['attempt_id'] == aid:
+                        event['outcome'] = 5
+                for event in events[3]:
+                    if event['attempt_id'] == aid:
+                        event['outcome'] = 7
+                for event in events[4]:
+                    if event['attempt_id'] == aid:
+                        event['outcome'] = 5
+                next(e for e in events[owner] if e['attempt_id']==aid and e['stage']==stage)['outcome']=0
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as path:
+                manifest, histories, journal=fixtures.fixture(Path(path),absent_outcome)
+                # This attempt has no commit: a fabricated None must not be
+                # accepted merely because ledger reconciliation finds no debit.
+                data=journal.read_bytes();end=178
+                for _ in range(2):
+                    end += 25 + int.from_bytes(data[end+21:end+25],'big')
+                journal.write_bytes(data[:end])
+                with self.assertRaisesRegex(check.EvidenceError,'terminal event missing outcome'):
+                    check.evaluate(manifest,histories,journal)
+
     def test_known_replica_response_cannot_precede_authority(self):
         for ordinal in (0, 2):
             def reverse(manifest, events):
