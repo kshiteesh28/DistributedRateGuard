@@ -31,7 +31,7 @@
     "implementation": "docker_epoch_binding_component_verified_full_lifecycle_pending",
     "benchmarks": "not_run",
     "model_checking": "not_run",
-    "note": "Focused native normal/SAN tests pass for typed original deadlines plus bounded timeout accounting. The 100k workload reached CLOSED but failed history ordering. Retained artifact proves adapter-error-before-replica-completion ordering; independently tested checker correction awaits full exact-source qualification. VM reaches credential rotation; its probe is incomplete. No new complete-story acceptance. PR13 remains unmerged."
+    "note": "Retained complete100k-offer history now passes independent safety reconciliation for648journal decisions after source-grounded error causality corrections. Only19/100000 timely ALLOW/LIMITED (0.019%): responsiveness and million-attempt gates remain unmet. Current exact-source full qualification pending. VM credential probe remains under diagnosis. PR13 unmerged."
   },
   "constraints": [
     "Single Docker Linux VM/shared verified CLOCK_MONOTONIC provenance.",
@@ -1114,7 +1114,13 @@
       "journal_transitions": 648,
       "late_journal_commits": 0,
       "reversed_attempts": 76479,
-      "scope": "diagnostic join only"
+      "scope": "diagnostic join only",
+      "corrected_inspection_run": 50876294252,
+      "corrected_history": "PASS",
+      "validated_decisions": 648,
+      "timely_terminal": 19,
+      "delivered": 100000,
+      "release_acceptance": "NOT_ACCEPTED"
     }
   },
   "next_actions": [

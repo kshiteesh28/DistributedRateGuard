@@ -1,0 +1,47 @@
+{
+  "artifact_id": 16910707365,
+  "artifact_sha256": "00378c8ee4184031393fa5e7d15f7f5f815e4dff2adfb5c2f43595bf06b70038",
+  "attempt_count": 100000,
+  "corrected_checker_result": {
+    "commits": 648,
+    "counts": {
+      "completed": 18,
+      "forwarded": 18,
+      "not_delivered": 0,
+      "offered": 100000,
+      "received": 100000,
+      "responded": 97432,
+      "strict_decisions": 2937,
+      "terminal_errors": 99981,
+      "timely_allow": 18,
+      "timely_limited": 1
+    },
+    "runtime_safety_acceptance": "PASS",
+    "validated_decisions": 648,
+    "verdict": "PASS"
+  },
+  "diagnostic_only": true,
+  "first_counterexamples": [],
+  "journal_transition_count": 648,
+  "late_journal_commits": 0,
+  "release_acceptance": "NOT_EVALUATED",
+  "run_id": 49602538735,
+  "schema_version": 1,
+  "scope": "retained_stage_order_counterexample",
+  "source_commit": "febcea91c304781c5066606a21e05dbd3bf6eb4b",
+  "stage_reversal_attempts": 0,
+  "violation_found": false,
+  "checker_source": {
+    "diagnostic_commit": "d3c32198ff03006ff883e579d20ab1e98c23a9cc",
+    "path": "tools/diagnostics/history_checker_candidate.py",
+    "sha256": "42b0971085f65117d240353ab8619ff75f7f215c54f5089fec118b76e9ff5db3"
+  },
+  "inspection_run": 50876294252,
+  "limitations": [
+    "Trusted recorded synthetic artifacts, not hostile-host authentication.",
+    "Native binary reader not executed in this SDK-free retained inspection.",
+    "648 validated decisions do not meet million-attempt acceptance.",
+    "19 timely ALLOW/LIMITED among100000 delivered attempts do not meet99% responsiveness.",
+    "No benchmark/current-full-source/release acceptance."
+  ]
+}
