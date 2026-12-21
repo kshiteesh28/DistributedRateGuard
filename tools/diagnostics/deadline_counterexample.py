@@ -71,7 +71,7 @@ def download():
 
 
 def select(data, source_root):
-    spec = importlib.util.spec_from_file_location('pinned_history_checker', source_root/'tools/runtime_history/check.py')
+    spec = importlib.util.spec_from_file_location('pinned_history_checker', Path(__file__).resolve().parent/'history_checker_candidate.py')
     checker = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(checker)
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
@@ -137,6 +137,7 @@ def select(data, source_root):
             pairs = [[left, right] for left, right in ((2,3),(3,4),(4,5),(5,6))
                      if left in row and right in row and
                      not ((left,right) == (3,4) and row[4]['outcome'] == 5) and
+                     not ((left,right) == (2,3) and row[3]['outcome'] == 7) and
                      row[left]['timestamp_ns'] > row[right]['timestamp_ns']]
             if not pairs:
                 continue
