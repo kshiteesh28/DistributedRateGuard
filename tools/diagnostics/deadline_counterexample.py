@@ -147,12 +147,30 @@ def select(data, source_root):
                     reversed_pairs=pairs, stages=row, observation=observed.get(aid),
                     journal=None if commit is None else
                     {key: commit[key] for key in ('commit_ns','outcome','cost_units','version')}))
+        with tempfile.TemporaryDirectory(prefix='rg-retained-history-') as temp:
+            root = Path(temp)
+            for name in selected:
+                path = root/name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(raw(name, 512 << 20))
+            try:
+                report = checker.evaluate_runtime(manifest,
+                    {role: root/('histories/'+role+'/events.ndjson')
+                     for role in ('authority','replica00','adapter00')},
+                    root/'witness-journal.v1', None, root/'launch-plan.json',
+                    root/'closed-manifest.json', root/'observations.ndjson')
+                checked = {key: report[key] for key in
+                    ('verdict','counts','commits','validated_decisions','runtime_safety_acceptance')
+                    if key in report}
+            except Exception as error:
+                checked = dict(verdict='REJECTED', reason=str(error)[:160])
         return dict(schema_version=1, diagnostic_only=True,
                     release_acceptance='NOT_EVALUATED',
                     scope='retained_stage_order_counterexample', source_commit=SOURCE,
                     run_id=RUN, artifact_id=ARTIFACT, artifact_sha256=DIGEST,
                     attempt_count=len(attempts), journal_transition_count=len(commits),
                     stage_reversal_attempts=count, first_counterexamples=reversals,
+                    corrected_checker_result=checked,
                     late_journal_commits=sum(uint(c['commit_ns']) >=
                         uint(by_id[c['attempt_id']]['deadline_ns']) for c in commits),
                     violation_found=bool(count))
