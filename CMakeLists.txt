@@ -417,6 +417,12 @@ add_test(NAME rateguard.peer_authorization_mutation
     --pin-mutant-auth "$<TARGET_FILE:rateguard_peer_authenticator_pin_mutant>"
     --fixture "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/policy_v1.json")
 set_tests_properties(rateguard.peer_authorization_mutation PROPERTIES TIMEOUT 500)
+add_test(NAME rateguard.peer_authorization_harness
+  COMMAND "${Python3_EXECUTABLE}" -m unittest discover
+    -s "${CMAKE_CURRENT_SOURCE_DIR}/tests/security"
+    -p test_b2_mutation_harness.py -q)
+set_tests_properties(rateguard.peer_authorization_harness PROPERTIES TIMEOUT 15)
+
 
 # RG-004-B3 client trust inputs, not quota/forwarding implementations.
 add_library(rateguard_client_call_guard src/security/client_call_guard.cpp)

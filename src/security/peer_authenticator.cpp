@@ -96,7 +96,7 @@ bool ExactlyOne(const std::vector<T>& values) noexcept {
 }  // namespace
 
 std::variant<AuthenticatedPeer, PeerAuthFailure> PeerAuthenticator::Authenticate(
-    const grpc::AuthContext& auth_context) const noexcept {
+    const grpc::AuthContext& auth_context, RpcPeerCertificateMemo* rpc_memo) const noexcept {
   try {
     if (!registry_) {
       return Failure(PeerAuthFailureReason::NullRegistry,
@@ -160,19 +160,25 @@ std::variant<AuthenticatedPeer, PeerAuthFailure> PeerAuthenticator::Authenticate
                      PeerAuthDisposition::Unauthenticated);
     }
 
-    Sha256Digest presented_digest{};
-    const auto digest_result = LeafPemDigest(leaf_pem, &presented_digest);
-    if (digest_result == DigestResult::InvalidPem) {
-      return Failure(PeerAuthFailureReason::InvalidLeafPem,
-                     PeerAuthDisposition::Unauthenticated);
-    }
-    if (digest_result == DigestResult::CryptoFailure) {
-      return Failure(PeerAuthFailureReason::CryptoFailure,
-                     PeerAuthDisposition::ApplicationUnavailable);
-    }
-    if (presented_digest != registered->peer.leaf_der_sha256) {
-      return Failure(PeerAuthFailureReason::LeafPinMismatch,
-                     PeerAuthDisposition::Unauthenticated);
+    const bool identical_validated_leaf = rpc_memo && rpc_memo->leaf_ &&
+        rpc_memo->leaf_->registry.get() == registry_.get() &&
+        rpc_memo->leaf_->uri == uri && rpc_memo->leaf_->pem == leaf_pem &&
+        rpc_memo->leaf_->role == registered->peer.role;
+    if (!identical_validated_leaf) {
+      Sha256Digest presented_digest{};
+      const auto digest_result = LeafPemDigest(leaf_pem, &presented_digest);
+      if (digest_result == DigestResult::InvalidPem) {
+        return Failure(PeerAuthFailureReason::InvalidLeafPem,
+                       PeerAuthDisposition::Unauthenticated);
+      }
+      if (digest_result == DigestResult::CryptoFailure) {
+        return Failure(PeerAuthFailureReason::CryptoFailure,
+                       PeerAuthDisposition::ApplicationUnavailable);
+      }
+      if (presented_digest != registered->peer.leaf_der_sha256) {
+        return Failure(PeerAuthFailureReason::LeafPinMismatch,
+                       PeerAuthDisposition::Unauthenticated);
+      }
     }
 
     if (!trusted_clock_.Healthy()) {
@@ -200,6 +206,13 @@ std::variant<AuthenticatedPeer, PeerAuthFailure> PeerAuthenticator::Authenticate
       return Failure(reason, PeerAuthDisposition::Unauthenticated);
     }
 
+    // Publish at most once, only after full authentication including fresh time.
+    // A changed context is fully validated above but never replaces the memo.
+    if (rpc_memo && !rpc_memo->leaf_) {
+      rpc_memo->leaf_ = std::make_shared<const RpcPeerCertificateMemo::ValidatedLeaf>(
+          RpcPeerCertificateMemo::ValidatedLeaf{registry_, std::string(uri),
+              std::string(leaf_pem), registered->peer.role});
+    }
     const AuthenticatedPeer authenticated(registry_, registered);
     return std::variant<AuthenticatedPeer, PeerAuthFailure>(
         std::in_place_index<0>, authenticated);
