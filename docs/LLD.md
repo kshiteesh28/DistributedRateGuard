@@ -1,6 +1,6 @@
 # DistributedRateGuard — Low-Level Design
 
-**Revision:** 23 · **Date:** 2026-12-14 UTC · **Status:** Proposed design with component implementations; strict RPC and trusted adapter qualification have separate evidence; full runtime/deployment and release gates remain open
+**Revision:** 24 · **Date:** 2026-12-21 UTC · **Status:** Proposed design with component implementations; strict RPC and trusted adapter qualification have separate evidence; full runtime/deployment and release gates remain open
 **Current source branch:** `feature/distributed-rateguard`; layout contract on `feature/RG-006-epoch-artifact-layout`
 **Binding sources:** [PRD revision 8](PRD.md), [SRD revision 5](SRD.md)
 **Architecture input:** [proposed HLD revision 5](HLD.md), delivered with this LLD.
@@ -1103,3 +1103,23 @@ The engine still samples server CLOCK_MONOTONIC for refill and the actual logica
 
 
 Deployment compatibility for §32.5: protobuf field addition is binary-readable but not semantically compatible with legacy servers that ignore it. Activate only a newly fenced epoch whose registered participants all use the new exact source/image and byte-pinned tools. Mixed/legacy serving cannot qualify readiness. Absence/zero rejection and unchanged propagation are required independent tests; rollout cannot silently rely on older transport-only enforcement.
+
+
+## 33. Timeout-only accounting resolution — revision24
+
+Selected candidate implementation; native qualification remains pending. PRD8/SRD5 unchanged. FR-006 permits committed/unresolved caller results; D5/FR-008/022 require drain on authority/identity/integrity failure. This section supersedes unconditional postcommit-timeout drain ONLY under the proof below. Existing accounting-only QueryAck/Reconcile never authorizes serving or reopening DRAINING.
+
+Original Commit completion and replica authority wait remain20ms (the latter capped by original caller budget); adapter deadline remains50ms. A positively classified local DeadlineExpired with Possible commitment may enter ONE separate accounting-only operation under fresh checked absolute Now+20ms. Total server bookkeeping may outlive the client. This does not renew Commit or extend caller waiting. Generic OwnershipFailure/stage10, missing classification, actual identity/integrity/clock failure, overflow, shutdown or an already-draining epoch cannot qualify.
+
+Retain exact immutable commit, permit/token, tenant busy reservation and CommitLease through resolution; no same-tenant successor, authority mutex over IPC, Commit retry, loop, new sequence/attempt, refund or reclamation. Existing bounded pending/tenant caps apply; at most one resolution per transition.
+
+NEW read-only ResolveTimedOutCommit(permit_token,immutable commit,cleanup_deadline) is distinct from QueryAck. Fresh UID/PID/start/epoch/common-clock checks apply before/after IPC. In existing permit→state lock order, require exact committed permit/fingerprint/payload/receipt, no committing/pending/append, exact last transition/version, expected image==commit.after and matching new_state_hash, exact Durable writer ACK, and writer+state non-draining through final proof check. It must never append, apply, repair, replay or clear drain. Durable ACK alone, pending publication, newer/different image or any draining object cannot return ContinuityConfirmed.
+
+Only fresh exact ContinuityConfirmed permits authority to recheck its unchanged poststate/hash, clock, epoch and gate, clear uncertain bookkeeping and release busy/lease. The original attempt returns Committed timeout/dependency error NEVER StrictDecision/ALLOW, even if caller deadline remains future. Later NEW attempts can proceed. Unknown/NotFound, stale or missing proof, mismatch, identity/clock/I/O failure, cleanup expiry or any drain takes the existing fail-closed epoch-drain path. No already-drained object resumes.
+
+Independent tests must reject Durable-before-image-publication and Durable-while-draining, preserve one debit/version and original failed response, block same-tenant successors through proof, enforce one nonrenewed cleanup budget and no Commit retry, reject forged/missing proof and non-timeout identity reasons, and cover overflow/shutdown. Require fresh fenced same-source/image participants, updated wire/decoder contracts, normal/SAN/native tests and unchanged original-deadline/numerical gates. Bounded model evidence is not a universal proof. No new release acceptance is claimed.
+
+
+### 33.1 Independent adapter-error receipt ordering
+
+An adapter terminal UNAVAILABLE may record its own transport/deadline failure before replica completion. It is not receipt of the later replica result. For that error only, the history checker does not infer Responded→Received causality. Known ALLOW/LIMITED receipts still require matching ordered commit/response; offer-before-all, commit-before-response, forwarding/completion order, original commit/forward deadlines, complete evidence and conservation remain enforced. An error never permits forwarding and remains outside the timely terminal-response numerator. This narrow correction follows the retained artifact diagnostic50874788066, not a performance result.

@@ -1,0 +1,100 @@
+{
+  "schema_version": 1,
+  "audit_date": "2026-12-21",
+  "scope": "Read-only source-pinned acceptance audit; not a new test execution",
+  "review_commit": "f653a4d2625d6c7c381565ed7fae1edcba833050",
+  "integration_commit": "ba14c971f2c2754c743c4872696db0d55037fb13",
+  "contracts": {
+    "PRD": 8,
+    "SRD": 5
+  },
+  "sources": [
+    "docs/STORIES.md",
+    "docs/context-blocks.json",
+    "docs/evidence/"
+  ],
+  "release_acceptance": {
+    "A": "NOT_ACCEPTED",
+    "B": "NOT_ACCEPTED",
+    "C": "NOT_ACCEPTED"
+  },
+  "final_pr_13": "KEEP_UNMERGED",
+  "stories": [
+    {
+      "id": "RG-001",
+      "status": "partial_requalification_required",
+      "remaining": "Mandatory original-deadline semantics and golden fixtures require exact-source clean build/SDK acceptance."
+    },
+    {
+      "id": "RG-002",
+      "status": "historical_component_accepted",
+      "remaining": "Retain independent arithmetic/mutation tests in exact-source qualification; dependent runtime gates remain open."
+    },
+    {
+      "id": "RG-003",
+      "status": "partial",
+      "remaining": "Composed clock provenance, actual commit/deadline timestamps and UNKNOWN cases."
+    },
+    {
+      "id": "RG-004",
+      "status": "partial",
+      "remaining": "Composed auth, existing-channel expiry, trust rotation and secret redaction."
+    },
+    {
+      "id": "RG-005",
+      "status": "partial",
+      "remaining": "Runtime stage reconciliation, cap/write failure, incomplete-history UNKNOWN, metrics and retention."
+    },
+    {
+      "id": "RG-006",
+      "status": "partial",
+      "remaining": "Full launch, exact process fencing, recovery, reboot, successor and trust rotation; credit-spender fencing for C."
+    },
+    {
+      "id": "RG-007",
+      "status": "partial",
+      "remaining": "Composed loss/rollback, duplicate/lost ACK, journal faults and timeout resolution without unsafe continuation."
+    },
+    {
+      "id": "RG-008",
+      "status": "partial",
+      "remaining": "Independent strict runtime histories, N1/N3, million attempts, zero observed safety violations and seeded defects."
+    },
+    {
+      "id": "RG-009",
+      "status": "partial",
+      "remaining": "Composed late/error forwarding exclusion, at-most-once backend calls, shutdown and no-refund accounting."
+    },
+    {
+      "id": "RG-010",
+      "status": "unimplemented_in_audited_delivery_source",
+      "remaining": "Fixed-Q grant sequence/replay, unresolved-result blocking, local spend/retirement, crash/partition and conservation."
+    },
+    {
+      "id": "RG-011",
+      "status": "partial",
+      "remaining": "Complete deterministic replay, equal-time ordering, malformed/missing rows, hashes/divergence and runtime joins."
+    },
+    {
+      "id": "RG-012",
+      "status": "partial_tooling_numerical_acceptance_pending",
+      "remaining": "Exact N1/3/8, five paired runs, noisy tenant, >=99.5% delivery, >=99% timely ALLOW/LIMITED, p99<=5ms at5000/s, >=95% admitted-cost preservation, >=50% fewer authority operations."
+    },
+    {
+      "id": "RG-013",
+      "status": "unimplemented_in_audited_delivery_source",
+      "remaining": "Independent credit state exploration, implementation-history legal-order checker, seeded mutants and reproducible counterexamples; prep branch is not delivery."
+    },
+    {
+      "id": "RG-014",
+      "status": "unaccepted_handoff_assembly_pending",
+      "remaining": "Exact-source requirement-to-evidence audit, million attempts/mode, seeded defects, two clean end-to-end reproductions."
+    }
+  ],
+  "order": [
+    "Release A current-source safety/lifecycle qualification",
+    "Release B deterministic evaluation and measured baseline",
+    "Release C credits and formal assurance",
+    "Requirement-level release audit; PR13 hold"
+  ]
+}
