@@ -14,10 +14,10 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-SOURCE = 'de95e1f788e1c947e98f7faf3d8d0d505106ec4a'
-RUN = 49197353613
-ARTIFACT = 16710808066
-DIGEST = '54fc01e523e4729e7f202c1a2744946d9b27f11dc1fe2810c7d1f743bfa01bb9'
+SOURCE = 'febcea91c304781c5066606a21e05dbd3bf6eb4b'
+RUN = 49602538735
+ARTIFACT = 16910707365
+DIGEST = '00378c8ee4184031393fa5e7d15f7f5f815e4dff2adfb5c2f43595bf06b70038'
 REPOSITORY = 'kshiteesh28/DistributedRateGuard'
 MAX_ZIP = 32 << 20
 MAX_TOTAL = 1 << 30
@@ -104,85 +104,58 @@ def select(data, source_root):
             journal = Path(temp)/'witness-journal.v1'
             journal.write_bytes(raw('witness-journal.v1', 256 << 20))
             genesis, commits = checker.read_journal(journal, manifest)
-        bad = next((commit for commit in commits if uint(commit['commit_ns']) >= uint(by_id[commit['attempt_id']]['deadline_ns'])), None)
-        result = dict(schema_version=1, diagnostic_only=True, release_acceptance='NOT_EVALUATED',
-                      scope='retained_original_deadline_counterexample', source_commit=SOURCE,
-                      run_id=RUN, artifact_id=ARTIFACT, artifact_sha256=DIGEST,
-                      attempt_count=len(attempts), journal_transition_count=len(commits),
-                      violation_found=bad is not None)
-        if bad is None:
-            return result
-        aid = fixed(bad['attempt_id'], 32)
-        original = by_id[aid]
-        ordinal = next(index for index, row in enumerate(attempts) if row['attempt_id'] == aid)
-        frozen = []
-        for line in raw('frozen.jsonl').splitlines():
-            need(len(line) <= MAX_LINE)
-            frozen.append(json.loads(line))
-        need(len(frozen) == len(attempts))
-        row = frozen[ordinal]
-        need(uint(row['ordinal']) == ordinal and row['tenant_id'] == original['tenant_id'] and
-             row['operation_id'] == original['operation_id'] and row['replica_index'] == original['replica_index'])
-        scheduled_arrival = uint(row['arrival_ns'])
-        duration = uint(row['deadline_duration_ns'])
-        deadline = uint(original['deadline_ns'])
-        need(duration == 50_000_000 and deadline >= scheduled_arrival+duration)
-        start = deadline-scheduled_arrival-duration
-        # All immutable attempts must share exactly the runtime's scheduled origin.
-        need(all(uint(attempt['deadline_ns']) == start+uint(planned['arrival_ns'])+uint(planned['deadline_duration_ns'])
-                 for attempt, planned in zip(attempts, frozen)))
-        summary_names = [name for name in ('first-cause-diagnostic.json', 'build/first-cause-diagnostic.json') if name in names]
-        need(len(summary_names) == 1)
-        entry = archive.getinfo(summary_names[0])
-        need(0 < entry.file_size <= 4 << 20)
-        summary = json.loads(archive.read(entry))
-        need(summary['campaign']['source_commit'] == SOURCE)
-        supervisors = [report['evidence'] for report in summary['reports'] if report.get('path') ==
-                       'build/diagnostic-stress/epoch-00-n1/supervisor-result.json']
-        need(len(supervisors) == 1)
-        supervisor = supervisors[0]
-        need(supervisor['native_exit_known'] is True and supervisor['return_code'] == 0 and
-             supervisor['stdout_truncated'] is False and len(supervisor['stdout']) <= 65536)
-        starts = []
-        for line in supervisor['stdout'].splitlines():
-            if line.startswith('{'):
-                marker = json.loads(line)
-                if marker.get('status') == 'workload_start' and marker.get('epoch') == manifest['epoch_id']:
-                    starts.append(uint(marker['start_ns']))
-        need(starts == [start])
-        events = {}
+        stages = {}
         for name in selected[-3:]:
             for line in raw(name, 512 << 20).splitlines():
                 need(len(line) <= MAX_LINE)
                 event = json.loads(line)
-                if event.get('type') == 'event' and event.get('attempt_id') == aid:
-                    stage = uint(event['stage'])
-                    need(1 <= stage <= 6 and stage not in events)
-                    events[stage] = uint(event['timestamp_ns'])
-        observed = None
+                if event.get('type') != 'event':
+                    continue
+                aid, stage = fixed(event['attempt_id'], 32), uint(event['stage'])
+                need(aid in by_id and 1 <= stage <= 6)
+                row = stages.setdefault(aid, {})
+                need(stage not in row)
+                row[stage] = {key: uint(event[key]) for key in
+                              ('timestamp_ns', 'outcome', 'cost_units', 'status', 'owner')}
+        commits_by_id = {fixed(c['attempt_id'], 32): c for c in commits}
+        need(len(commits_by_id) == len(commits))
+        observed = {}
         for line in raw('observations.ndjson').splitlines():
             need(len(line) <= MAX_LINE)
-            observation = json.loads(line)
-            if observation.get('ordinal') == ordinal:
-                need(observed is None)
-                observed = observation
-        need(observed and observed['delivered'] is True and observed['attempt_id'] == aid)
-        facts = dict(attempt_id=aid, ordinal=ordinal, epoch_id=manifest['epoch_id'],
-                     workload_start_ns=start, scheduled_arrival_ns=scheduled_arrival,
-                     scheduled_absolute_ns=start+scheduled_arrival, original_deadline_ns=deadline,
-                     original_deadline_duration_ns=duration, journal_genesis_ns=uint(genesis),
-                     journal_commit_ns=uint(bad['commit_ns']), journal_version=uint(bad['version']),
-                     journal_outcome=uint(bad['outcome']), journal_cost_units=uint(bad['cost_units']),
-                     charged_units=uint(bad['cost_units']) if bad['outcome'] == 1 else 0,
-                     commit_past_original_deadline_ns=uint(bad['commit_ns'])-deadline,
-                     adapter_receipt_ns=uint(observed['adapter_receipt_ns']),
-                     terminal_ns=uint(observed['terminal_ns']),
-                     delivery_delay_ns=uint(observed['delivery_delay_ns']))
-        for stage, label in ((1,'offered_ns'),(2,'authority_event_ns'),(3,'replica_responded_ns'),
-                             (4,'adapter_received_ns'),(5,'forwarded_ns'),(6,'completed_ns')):
-            facts[label] = events.get(stage)
-        result['first_counterexample'] = facts
-        return result
+            row = json.loads(line)
+            if row.get('delivered') is True:
+                aid = fixed(row['attempt_id'], 32)
+                need(aid in by_id and aid not in observed)
+                observed[aid] = {key: row.get(key) for key in
+                    ('ordinal', 'adapter_receipt_ns', 'terminal_ns', 'delivery_delay_ns',
+                     'delivered', 'outcome')}
+        reversals = []
+        count = 0
+        for ordinal, attempt in enumerate(attempts):
+            aid = attempt['attempt_id']
+            row = stages.get(aid, {})
+            pairs = [[left, right] for left, right in ((2,3),(3,4),(4,5),(5,6))
+                     if left in row and right in row and
+                     row[left]['timestamp_ns'] > row[right]['timestamp_ns']]
+            if not pairs:
+                continue
+            count += 1
+            if len(reversals) < 5:
+                commit = commits_by_id.get(aid)
+                reversals.append(dict(ordinal=ordinal, attempt_id=aid,
+                    original_deadline_ns=uint(attempt['deadline_ns']),
+                    reversed_pairs=pairs, stages=row, observation=observed.get(aid),
+                    journal=None if commit is None else
+                    {key: commit[key] for key in ('commit_ns','outcome','cost_units','version')}))
+        return dict(schema_version=1, diagnostic_only=True,
+                    release_acceptance='NOT_EVALUATED',
+                    scope='retained_stage_order_counterexample', source_commit=SOURCE,
+                    run_id=RUN, artifact_id=ARTIFACT, artifact_sha256=DIGEST,
+                    attempt_count=len(attempts), journal_transition_count=len(commits),
+                    stage_reversal_attempts=count, first_counterexamples=reversals,
+                    late_journal_commits=sum(uint(c['commit_ns']) >=
+                        uint(by_id[c['attempt_id']]['deadline_ns']) for c in commits),
+                    violation_found=bool(count))
 
 
 def main():

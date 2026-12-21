@@ -15,7 +15,7 @@ jobs:
           path: diagnostic
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: de95e1f788e1c947e98f7faf3d8d0d505106ec4a
+          ref: febcea91c304781c5066606a21e05dbd3bf6eb4b
           path: source
       - name: Read immutable retained attempt evidence
         env:
