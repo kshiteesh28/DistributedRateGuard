@@ -257,6 +257,60 @@ class HistoryEvidenceTests(unittest.TestCase):
                 self.assertEqual(result['model_hash'], result['actual_hash'])
                 self.assertEqual(result['performance_acceptance'], 'NOT_EVALUATED')
 
+    def test_replica_deadline_may_precede_authority_abort_or_commit(self):
+        for committed in (False, True):
+            def independent_timeout(manifest, events):
+                manifest['healthy_strict'] = False
+                aid = manifest['attempts'][2]['attempt_id']
+                for event in events[2]:
+                    if event['attempt_id'] == aid and not committed:
+                        event.update(outcome=5, timestamp_ns=110)
+                for event in events[3]:
+                    if event['attempt_id'] == aid:
+                        event.update(outcome=7, timestamp_ns=99)
+                for event in events[4]:
+                    if event['attempt_id'] == aid:
+                        event.update(outcome=5, timestamp_ns=111)
+                next(e for e in events[1] if e['attempt_id'] == aid)['timestamp_ns'] = 90
+            with self.subTest(committed=committed), tempfile.TemporaryDirectory() as path:
+                manifest, histories, journal = fixtures.fixture(Path(path), independent_timeout)
+                if not committed:
+                    # Keep the complete two-record ledger: the third attempt
+                    # was aborted. Rebuild no checksums or committed records.
+                    data = journal.read_bytes()
+                    end = 178
+                    for _ in range(2):
+                        size = int.from_bytes(data[end + 21:end + 25], 'big')
+                        end += 25 + size
+                    journal.write_bytes(data[:end])
+                result = check.evaluate(manifest, histories, journal)
+                self.assertEqual(result['verdict'], 'PASS')
+                self.assertEqual(result['commits'], 3 if committed else 2)
+                self.assertEqual(result['counts']['terminal_errors'], 1)
+                self.assertEqual(result['model_hash'], result['actual_hash'])
+                self.assertEqual(result['performance_acceptance'], 'NOT_EVALUATED')
+
+    def test_known_replica_response_cannot_precede_authority(self):
+        for ordinal in (0, 2):
+            def reverse(manifest, events):
+                aid = manifest['attempts'][ordinal]['attempt_id']
+                next(e for e in events[1] if e['attempt_id'] == aid)['timestamp_ns'] = 90
+                next(e for e in events[3] if e['attempt_id'] == aid)['timestamp_ns'] = 99
+            with self.subTest(ordinal=ordinal), tempfile.TemporaryDirectory() as path:
+                with self.assertRaisesRegex(check.EvidenceError, 'stage timestamp reversal'):
+                    check.evaluate(*fixtures.fixture(Path(path), reverse))
+
+    def test_replica_timeout_cannot_mask_commit_without_matching_event(self):
+        def wrong(manifest, events):
+            manifest['healthy_strict'] = False
+            aid = manifest['attempts'][2]['attempt_id']
+            next(e for e in events[2] if e['attempt_id'] == aid)['outcome'] = 5
+            next(e for e in events[3] if e['attempt_id'] == aid)['outcome'] = 7
+            next(e for e in events[4] if e['attempt_id'] == aid)['outcome'] = 5
+        with tempfile.TemporaryDirectory() as path:
+            with self.assertRaisesRegex(check.EvidenceError, 'journal/strict event mismatch'):
+                check.evaluate(*fixtures.fixture(Path(path), wrong))
+
     def test_known_receipt_cannot_precede_matching_replica_response(self):
         for ordinal in (0, 2):
             def reverse(manifest, events):
@@ -285,6 +339,7 @@ class HistoryEvidenceTests(unittest.TestCase):
             manifest['healthy_strict'] = False
             manifest['attempts'][2]['deadline_ns'] = 100
             aid = manifest['attempts'][2]['attempt_id']
+            next(e for e in events[3] if e['attempt_id'] == aid).update(outcome=7, timestamp_ns=99)
             next(e for e in events[4] if e['attempt_id'] == aid)['outcome'] = 5
         with tempfile.TemporaryDirectory() as path:
             with self.assertRaisesRegex(check.EvidenceError, 'debit after caller deadline'):

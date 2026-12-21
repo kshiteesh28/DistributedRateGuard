@@ -663,6 +663,12 @@ def evaluate(manifest, history_paths, journal_path, reader_path=None, observatio
                 # ALLOW/LIMITED receipts still require the full causal chain.
                 if (left, right) == (3, 4) and row[4]['outcome'] == 5:
                     continue
+                # A replica transport/deadline error is independent of the
+                # authority's eventual terminal event. Its shorter RPC wait may
+                # expire before an abort or a commit under the original caller
+                # deadline. A known ALLOW/LIMITED still depends on that event.
+                if (left, right) == (2, 3) and row[3]['outcome'] == 7:
+                    continue
                 require(row[left]['timestamp_ns'] <= row[right]['timestamp_ns'], "stage timestamp reversal")
         if response and response['outcome'] in (1, 2):
             require(decision and response['outcome'] == decision['outcome'], "response without matching commit")
