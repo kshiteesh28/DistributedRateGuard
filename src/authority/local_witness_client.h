@@ -43,6 +43,9 @@ class LocalWitnessClient final : public IStateWitness {
   [[nodiscard]] WitnessResult<WitnessQuery> QueryAck(
       const supervisor::witness_v1::StrictCommit&, platform::MonoNanos,
       const std::atomic_bool&) noexcept override;
+  [[nodiscard]] WitnessResult<WitnessReceipt> ResolveTimedOutCommit(
+      const WitnessPermit&,const supervisor::witness_v1::StrictCommit&,
+      platform::MonoNanos,const std::atomic_bool&) noexcept override;
   [[nodiscard]] WitnessResult<std::monostate> Abort(
       const WitnessPermit&, platform::MonoNanos, const std::atomic_bool&) noexcept override;
 
@@ -53,3 +56,4 @@ class LocalWitnessClient final : public IStateWitness {
 };
 
 }  // namespace rateguard::authority
+

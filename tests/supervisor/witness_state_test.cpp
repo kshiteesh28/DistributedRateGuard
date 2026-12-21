@@ -186,11 +186,18 @@ void TestGenesisAndStrictAllowReplay() {
   if (!std::holds_alternative<Reservation>(reservation_result)) return;
   auto reservation = std::get<Reservation>(reservation_result);
   auto commit = Candidate(f, before, "read", 1, 100, Outcome::Allow, 1'000'000'000ULL, std::nullopt);
+  CHECK(std::get<Error>(f.machine->ResolveTimedOutCommit(commit))==Error::Busy);
   auto ack_result = f.machine->Commit(reservation, commit, MonoNanos{1'000'000});
   CHECK(std::holds_alternative<DurableAck>(ack_result));
   if (!std::holds_alternative<DurableAck>(ack_result)) return;
   const auto first_index = std::get<DurableAck>(ack_result).journal_index();
   CHECK(first_index == 1);
+  auto continuity=f.machine->ResolveTimedOutCommit(commit);
+  CHECK(std::holds_alternative<DurableAck>(continuity));
+  if(const auto* ack=std::get_if<DurableAck>(&continuity))CHECK(ack->journal_index()==first_index);
+  auto changed=commit;changed.after.balance_subunits+=1;
+  CHECK(std::get<Error>(f.machine->ResolveTimedOutCommit(changed))==Error::StateMismatch);
+  CHECK(!f.machine->draining()); // Failed read-only proof never repairs/mutates state.
   auto after = Image(f);
   CHECK(after.version == 1 && after.balance_subunits == 1'000'000'000ULL && after.last_refill_ns == 100);
   auto duplicate = f.machine->Commit(reservation, commit, MonoNanos{1'000'000});

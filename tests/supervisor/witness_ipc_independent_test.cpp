@@ -65,6 +65,22 @@ void TestGoldenFrameAgainstIndependentEncoding() {
   }
 }
 
+void TestResolutionHasDistinctOpcodeWithoutReinterpretingQueryAck() {
+  const std::array<std::uint8_t,3> payload{0x11,0x22,0x33};
+  const auto raw=IndependentFrame(5,0,42,100,payload);
+  const auto decoded=DecodePacket(raw);
+  CHECK(std::holds_alternative<Packet>(decoded));
+  if(const auto* packet=std::get_if<Packet>(&decoded)) {
+    CHECK(packet->opcode==Opcode::ResolveTimedOutCommit);
+    CHECK(packet->opcode!=Opcode::QueryAck&&packet->opcode!=Opcode::Commit);
+    CHECK(!packet->response&&packet->correlation_id==42&&packet->deadline.value==100);
+    const auto encoded=EncodePacket(*packet);
+    CHECK(std::holds_alternative<std::vector<std::uint8_t>>(encoded));
+    if(const auto* bytes=std::get_if<std::vector<std::uint8_t>>(&encoded))CHECK(*bytes==raw);
+  }
+  CHECK(std::get<Packet>(DecodePacket(IndependentFrame(3,0,42,100))).opcode==Opcode::QueryAck);
+}
+
 void TestPacketMalformedBoundaries() {
   const auto valid = IndependentFrame(1, 0, 7, 100);
   CHECK(std::holds_alternative<Packet>(DecodePacket(valid)));
@@ -74,7 +90,7 @@ void TestPacketMalformedBoundaries() {
   CHECK(std::get<WireError>(DecodePacket(malformed)) == WireError::BadMagic);
   malformed = valid; Put16(malformed, 4, 2);
   CHECK(std::get<WireError>(DecodePacket(malformed)) == WireError::UnsupportedVersion);
-  malformed = valid; Put16(malformed, 6, 5);
+  malformed = valid; Put16(malformed, 6, 6);
   CHECK(std::get<WireError>(DecodePacket(malformed)) == WireError::UnknownOpcode);
   malformed = valid; Put16(malformed, 8, 2);
   CHECK(std::get<WireError>(DecodePacket(malformed)) == WireError::InvalidValue);
@@ -139,8 +155,9 @@ void TestTypedResponsePayloadsRejectAmbiguity() {
   using rateguard::authority::WitnessQuery;
   using rateguard::authority::WitnessQueryState;
   using rateguard::v1::contract::Commitment;
-  const WitnessFailure failure{Error::TimedOut, Commitment::Possible,
+  WitnessFailure failure{Error::TimedOut, Commitment::Possible,
       rateguard::authority::WitnessFailureStage::AfterResponseDeadline,3,79,127};
+  failure.process_failure_reason=rateguard::platform::LinuxProcessReason::DeadlineExpired;
   const auto encoded_failure = EncodeFailure(failure);
   const auto* failure_bytes = std::get_if<std::vector<std::uint8_t>>(&encoded_failure);
   CHECK(failure_bytes && failure_bytes->size() == 2);
@@ -155,6 +172,7 @@ void TestTypedResponsePayloadsRejectAmbiguity() {
     CHECK(std::get<WitnessFailure>(decoded).before_send_250us == 0);
     CHECK(std::get<WitnessFailure>(decoded).response_250us == 0);
     CHECK(std::get<WitnessFailure>(decoded).after_response_250us == 0);
+    CHECK(!std::get<WitnessFailure>(decoded).process_failure_reason); // Remote cannot assert a local timeout reason.
     auto extra = *failure_bytes; extra.push_back(0);
     CHECK(std::get<WireError>(DecodeFailure(extra)) == WireError::InvalidLength);
     auto unknown = *failure_bytes; unknown[0] = 0xff;
@@ -174,6 +192,7 @@ void TestTypedResponsePayloadsRejectAmbiguity() {
 
 int main() {
   TestGoldenFrameAgainstIndependentEncoding();
+  TestResolutionHasDistinctOpcodeWithoutReinterpretingQueryAck();
   TestPacketMalformedBoundaries();
   TestStrictRequestPayloadBindingAndVersion();
   TestTypedResponsePayloadsRejectAmbiguity();

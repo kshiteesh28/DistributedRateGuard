@@ -2,6 +2,7 @@
 
 #include "supervisor/witness_protocol.h"
 #include "rateguard/v1/error_contract.h"
+#include "platform/linux_process_probe.h"
 #include <atomic>
 #include <cstdint>
 #include <optional>
@@ -10,8 +11,9 @@
 
 namespace rateguard::authority {
 namespace witness = supervisor::witness_v1;
-// Diagnostic-only local IPC context. It is not serialized on the witness wire
-// and does not alter commitment, retry, admission or failure behavior.
+// Trusted local failure context, never serialized on the witness wire.
+// Stage plus typed process reason may select bounded accounting-only resolution;
+// they never authorize admission, a Commit retry, or a refund.
 enum class WitnessFailureStage : std::uint8_t {
   Unspecified, Preflight, Connect, PeerCredentials, BeforeSendIdentity,
   BeforeSendDeadline, Send, WaitResponse, Receive, DecodeResponse,
@@ -26,6 +28,9 @@ struct WitnessFailure final {
   std::uint8_t before_send_250us{};
   std::uint8_t response_250us{};
   std::uint8_t after_response_250us{};
+  // Set only from the typed LinuxProcessProbeFailure variant, never inferred
+  // from a generic ownership result or elapsed-time diagnostic.
+  std::optional<platform::LinuxProcessReason> process_failure_reason{};
 };
 template<class T> using WitnessResult = std::variant<T,WitnessFailure>;
 struct WitnessPermit final {
@@ -62,6 +67,15 @@ class IStateWitness {
   [[nodiscard]] virtual WitnessResult<WitnessQuery> QueryAck(
       const witness::StrictCommit&,platform::MonoNanos,
       const std::atomic_bool&) noexcept=0;
+  // Success proves the exact committed live postimage and non-draining
+  // witness/writer, not merely an accounting ACK. It grants no ALLOW and
+  // performs no append, replay, repair or state mutation. Older test adapters
+  // fail closed; there is deliberately no QueryAck fallback.
+  [[nodiscard]] virtual WitnessResult<WitnessReceipt> ResolveTimedOutCommit(
+      const WitnessPermit&,const witness::StrictCommit&,platform::MonoNanos,
+      const std::atomic_bool&) noexcept {
+    return WitnessFailure{witness::Error::UnsupportedMode,v1::contract::Commitment::Possible};
+  }
   [[nodiscard]] virtual WitnessResult<std::monostate> Abort(
       const WitnessPermit&,platform::MonoNanos,const std::atomic_bool&) noexcept=0;
 };

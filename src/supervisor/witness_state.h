@@ -55,6 +55,9 @@ class WitnessStateMachine final {
   // May return only the writer's acknowledgment for this exact retained last
   // commit. Querying a draining witness does not restore serving.
   [[nodiscard]] AckQuery QueryAck(const StrictCommit& commit) const noexcept;
+  // Read-only continuity proof for the exact live committed postimage. Unlike
+  // QueryAck, pending/unapplied or draining state can never return a receipt.
+  [[nodiscard]] Result<DurableAck> ResolveTimedOutCommit(const StrictCommit&) const noexcept;
 
   [[nodiscard]] Result<BucketImage> ExpectedImage(std::string_view tenant_id) const noexcept;
   [[nodiscard]] bool draining() const noexcept;

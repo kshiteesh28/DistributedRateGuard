@@ -105,7 +105,7 @@ PacketResult DecodePacket(std::span<const std::uint8_t> bytes) noexcept {
     if(bytes.size()>kMaxPacketBytes) throw WireError::TooLarge;
     Reader r(bytes); if(r.U32()!=kMagic) throw WireError::BadMagic;
     if(r.U16()!=kVersion) throw WireError::UnsupportedVersion;
-    const auto raw_op=r.U16(); if(raw_op<1||raw_op>4) throw WireError::UnknownOpcode;
+    const auto raw_op=r.U16(); if(raw_op<1||raw_op>5) throw WireError::UnknownOpcode;
     const auto flags=r.U16(); if(flags>1||r.U16()!=0) throw WireError::InvalidValue;
     const auto length=r.U32(); if(length!=bytes.size()) throw WireError::InvalidLength;
     Packet packet; packet.opcode=static_cast<Opcode>(raw_op); packet.response=flags==1;
@@ -118,7 +118,7 @@ PacketResult DecodePacket(std::span<const std::uint8_t> bytes) noexcept {
 std::variant<Bytes,WireError> EncodePacket(const Packet& packet) noexcept {
   return Guard<Bytes>([&]{
     const auto op=static_cast<std::uint16_t>(packet.opcode);
-    if(op<1||op>4||packet.correlation_id==0||packet.deadline.value==0||
+    if(op<1||op>5||packet.correlation_id==0||packet.deadline.value==0||
        packet.payload.size()>kMaxPacketBytes-kFrameHeaderBytes) throw WireError::InvalidValue;
     Writer w(kFrameHeaderBytes+packet.payload.size()); w.U32(kMagic); w.U16(kVersion); w.U16(op);
     w.U16(packet.response?1:0); w.U16(0); w.U32(static_cast<std::uint32_t>(kFrameHeaderBytes+packet.payload.size()));
