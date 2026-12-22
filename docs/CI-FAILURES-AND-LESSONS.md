@@ -228,3 +228,10 @@ Root initially named a new contract-test variable zero, colliding with the exist
 - Diagnostic protocol controls must survive setters inside the reused production probe. Record fixed minimum/maximum bounds and observed completed-handshake versions rather than labelling a requested cap as a proven negotiated protocol. An SSL callback wrapper must match the actual SSL_CTX API used by the source.
 - Verify the patch artifact itself against independently reviewed postimages. Root found that an intermediate patch file lagged the reviewed source files and regenerated it before publication. Source archive hashes, official distro patches, local patch identity and custom SDK library hashes must remain distinguishable from official package qualification.
 - Journal CallerWait expiry identifies the failed budget boundary, not the expensive operation. Do not claim a disk bottleneck or relax the 20 ms bound from that label alone.
+
+
+## 2026-12-22: SDK build-only dependencies and result parsers
+
+- Building grpc_cpp_plugin from source requires libprotoc-dev even when the official plugin binary was sufficient for earlier application builds. Use the verified matching Protobuf version and record this additional build-only dependency; do not guess or float package versions.
+- JSON object key order is not a record discriminator. Run 51120921328 completed native SDK/TLS controls but lost their structured verdict because the exporter looked for diagnostic_only as the first key. Fixed-schema parsing now accepts reordered records, rejects unknown/private fields, verifies case inventory and numeric types, and detects disagreement between raw proof fields and the native predicate. Print finite passing records before export so a collector failure does not erase useful native evidence.
+- Test-only SDK source overlays must explicitly enable CTest when upstream tests are disabled and inherit the SDK's private include paths. Authored native fault tests are not evidence until compiled and executed under the actual source-built SDK.
