@@ -104,7 +104,7 @@ def build(repository, output):
     prefix, binary = output / 'prefix', output / 'build'
     options = [
         '-DCMAKE_BUILD_TYPE=RelWithDebInfo', '-DBUILD_SHARED_LIBS=ON',
-        '-DCMAKE_INSTALL_PREFIX=' + str(prefix), '-DCMAKE_INSTALL_LIBDIR=lib',
+        '-DCMAKE_INSTALL_PREFIX=' + str(prefix), '-DgRPC_INSTALL_LIBDIR=lib',
         '-DCMAKE_INSTALL_RPATH=$ORIGIN', '-DgRPC_INSTALL=ON',
         '-DgRPC_BUILD_TESTS=OFF', '-DgRPC_BUILD_CODEGEN=ON',
         '-DgRPC_BUILD_GRPC_CPP_PLUGIN=ON',
@@ -127,6 +127,8 @@ def build(repository, output):
         source_version=SOURCE_VERSION, dsc_sha256=digest(dsc), source_archives=archives,
         local_patch_sha256=digest(patch), patched_files=inputs['expected_patched_files_sha256'],
         cmake_options=options, libraries=libraries,
+        build_only_packages={'libprotoc-dev': subprocess.check_output(
+            ['dpkg-query', '-W', '-f=${Version}', 'libprotoc-dev'], text=True).strip()},
         compiler=subprocess.check_output(['c++', '--version'], text=True).splitlines()[0],
         production_sdk_lock_changed=False,
         remaining=['native failure/write/cancellation/deadline fault tests',

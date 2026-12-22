@@ -30,6 +30,10 @@ jobs:
           import json,subprocess
           lock=json.load(open('build-lock.json'))
           subprocess.run(['sudo','apt-get','install','--yes',*[k+'='+v for k,v in lock['dependencies']['package_versions'].items()]],check=True)
+          pin=lock['dependencies']['package_versions']['libprotobuf-dev']
+          metadata=subprocess.check_output(['apt-cache','show','libprotoc-dev='+pin],text=True)
+          assert '\nVersion: '+pin+'\n' in metadata and '\nSource: protobuf' in metadata
+          subprocess.run(['sudo','apt-get','install','--yes','libprotoc-dev='+pin],check=True)
           PYSDK
       - name: Build one source-verified experimental SDK
         run: python3 tools/sdk/build_grpc_prototype.py --repository "$GITHUB_WORKSPACE" --output "$GITHUB_WORKSPACE/sdk-prototype"
