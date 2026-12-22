@@ -1,0 +1,114 @@
+--- a/src/core/tsi/ssl_transport_security.cc
++++ b/src/core/tsi/ssl_transport_security.cc
+@@ -1476,7 +1476,6 @@
+ static tsi_result ssl_handshaker_do_handshake(tsi_ssl_handshaker* impl,
+                                               std::string* error) {
+   if (ssl_handshaker_get_result(impl) != TSI_HANDSHAKE_IN_PROGRESS) {
+-    impl->result = TSI_OK;
+     return impl->result;
+   } else {
+     ERR_clear_error();
+@@ -1615,8 +1614,15 @@
+     if (error != nullptr) *error = "invalid argument";
+     return TSI_INVALID_ARGUMENT;
+   }
++  *bytes_to_send = nullptr;
++  *bytes_to_send_size = 0;
++  *handshaker_result = nullptr;
+   /* If there are received bytes, process them first.  */
+   tsi_ssl_handshaker* impl = reinterpret_cast<tsi_ssl_handshaker*>(self);
++  // A failed TLS state never becomes a successful handshaker result.
++  if (impl->result != TSI_OK && impl->result != TSI_HANDSHAKE_IN_PROGRESS) {
++    return impl->result;
++  }
+   tsi_result status = TSI_OK;
+   size_t bytes_consumed = received_bytes_size;
+   size_t bytes_written = 0;
+@@ -1628,6 +1634,21 @@
+       if (status != TSI_OK) return status;
+       status = ssl_handshaker_do_handshake(impl, error);
+     }
++  }
++  if (status == TSI_PROTOCOL_FAILURE) {
++    // OpenSSL may have queued a fatal alert. Preserve its bytes and the fatal
++    // result together; do not construct a peer or a frame protector. This is
++    // a single bounded flush, not another TLS handshake or a retry.
++    constexpr size_t kMaxFailureOutputBytes = 64 * 1024;
++    const size_t pending = BIO_ctrl_pending(impl->network_io);
++    if (bytes_written <= kMaxFailureOutputBytes &&
++        pending <= kMaxFailureOutputBytes - bytes_written &&
++        ssl_handshaker_write_output_buffer(self, &bytes_written, error) == TSI_OK) {
++      *bytes_to_send = impl->outgoing_bytes_buffer;
++      *bytes_to_send_size = bytes_written;
++    }
++    impl->result = TSI_PROTOCOL_FAILURE;
++    return TSI_PROTOCOL_FAILURE;
+   }
+   if (status != TSI_OK) return status;
+   /* Get bytes to send to the peer, if available.  */
+--- a/src/core/lib/security/transport/security_handshaker.cc
++++ b/src/core/lib/security/transport/security_handshaker.cc
+@@ -133,6 +133,9 @@
+   tsi_handshaker_result* handshaker_result_ = nullptr;
+   size_t max_frame_size_ = 0;
+   std::string tsi_handshake_error_;
++  // Protected by mu_. Non-OK only while one failed-handshake output write owns
++  // the existing handshake callback reference. Never an authenticated result.
++  grpc_error_handle failure_after_output_;
+ };
+ 
+ SecurityHandshaker::SecurityHandshaker(tsi_handshaker* handshaker,
+@@ -389,11 +392,35 @@
+     if (security_connector != nullptr) {
+       connector_type = security_connector->type().name();
+     }
+-    return grpc_set_tsi_error_result(
++    error = grpc_set_tsi_error_result(
+         GRPC_ERROR_CREATE(absl::StrCat(
+             connector_type, " handshake failed",
+             (tsi_handshake_error_.empty() ? "" : ": "), tsi_handshake_error_)),
+         result);
++    constexpr size_t kMaxFailureOutputBytes = 64 * 1024;
++    if (result == TSI_PROTOCOL_FAILURE && handshaker_result == nullptr &&
++        bytes_to_send != nullptr && bytes_to_send_size > 0 &&
++        bytes_to_send_size <= kMaxFailureOutputBytes &&
++        failure_after_output_.ok()) {
++      // The failure is latched BEFORE scheduling the write (whose completion
++      // can be inline). No deadline is renewed and no result is installed.
++      failure_after_output_ = error;
++      grpc_slice to_send = grpc_slice_from_copied_buffer(
++          reinterpret_cast<const char*>(bytes_to_send), bytes_to_send_size);
++      grpc_slice_buffer_reset_and_unref(&outgoing_);
++      grpc_slice_buffer_add(&outgoing_, to_send);
++      grpc_endpoint_write(
++          args_->endpoint, &outgoing_,
++          GRPC_CLOSURE_INIT(
++              &on_handshake_data_sent_to_peer_,
++              &SecurityHandshaker::OnHandshakeDataSentToPeerFnScheduler, this,
++              grpc_schedule_on_exec_ctx),
++          nullptr, /*max_frame_size=*/INT_MAX);
++      // Internal async ownership only: the TSI result remains fatal and the
++      // write callback must complete the handshake with that failure.
++      return absl::OkStatus();
++    }
++    return error;
+   }
+   // Update handshaker result.
+   if (handshaker_result != nullptr) {
+@@ -515,6 +542,16 @@
+                                                      grpc_error_handle error) {
+   RefCountedPtr<SecurityHandshaker> h(static_cast<SecurityHandshaker*>(arg));
+   MutexLock lock(&h->mu_);
++  // Successful transmission of a fatal alert is still handshake failure.
++  // This precedes both read-more and CheckPeerLocked, so it cannot promote an
++  // endpoint or dispatch application work. Write failure or shutdown also
++  // completes with the already latched fatal result.
++  if (!h->failure_after_output_.ok()) {
++    auto failure = h->failure_after_output_;
++    h->failure_after_output_ = absl::OkStatus();
++    h->HandshakeFailedLocked(failure);
++    return;
++  }
+   if (!error.ok() || h->is_shutdown_) {
+     h->HandshakeFailedLocked(
+         GRPC_ERROR_CREATE_REFERENCING("Handshake write failed", &error, 1));

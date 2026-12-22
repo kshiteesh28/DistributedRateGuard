@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "upstream_tag": "v1.51.1",
+  "ubuntu_source_version": "1.51.1-4.1build5",
+  "expected_quilt_applied_files_sha256": {
+    "src/core/tsi/ssl_transport_security.cc": "e6d5e9a300c6cafe71e2955d577f0fc2001d7d09182038a32b57418ea5251377",
+    "src/core/lib/security/transport/security_handshaker.cc": "48937cc74de04379e3b9d3803a90ea6cbf420568fd5455d42115b0b7329bf598"
+  },
+  "patch_sha256": "d9e6d5dd1abd8528719d4875fc5d5ca153a9b4377507114eeb08216cf73530e8",
+  "status": "PROTOTYPE_UNQUALIFIED",
+  "expected_patched_files_sha256": {
+    "src/core/tsi/ssl_transport_security.cc": "907c5d99d193d537e3904ae958472524f9bccbd52916f89e2383bcdae092de01",
+    "src/core/lib/security/transport/security_handshaker.cc": "3b1046087a1de4921091c3793693b3e8df62a893eafcb2e667ed368beeac40b7"
+  }
+}
