@@ -1209,3 +1209,20 @@ endif()
 add_test(NAME rateguard.control_connect COMMAND rateguard_control_connect_tests)
 set_tests_properties(rateguard.control_connect PROPERTIES TIMEOUT 15)
 
+
+# Explicit opt-in diagnostic; never part of product runtime or release gates.
+option(RATEGUARD_TLS_ALERT_DIAGNOSTIC "Build isolated TLS alert qualification fixture" OFF)
+if(RATEGUARD_TLS_ALERT_DIAGNOSTIC)
+  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "TLS alert qualification requires Linux")
+  endif()
+  add_executable(rateguard_tls_alert_qualification
+    tests/security/ephemeral_pki.cpp tools/diagnostics/tls_alert_qualification.cpp)
+  target_include_directories(rateguard_tls_alert_qualification PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/security")
+  target_link_libraries(rateguard_tls_alert_qualification PRIVATE
+    rateguard_security rateguard_proto nlohmann_json::nlohmann_json OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+  target_compile_options(rateguard_tls_alert_qualification PRIVATE -Wall -Wextra -Werror -pedantic)
+  add_test(NAME rateguard.tls_alert_qualification COMMAND rateguard_tls_alert_qualification)
+  set_tests_properties(rateguard.tls_alert_qualification PROPERTIES TIMEOUT 120)
+endif()
