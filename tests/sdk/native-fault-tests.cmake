@@ -1,0 +1,21 @@
+# Include only in the independently source-verified prototype SDK build.
+# Each test includes one exact patched .cc in its own executable TU. Linking
+# against the shared grpc target supplies dependencies; no SDK object is edited.
+if(NOT BUILD_SHARED_LIBS)
+  message(FATAL_ERROR "fault tests require the prototype shared SDK")
+endif()
+enable_testing()
+get_target_property(rg_sdk_private_includes grpc INCLUDE_DIRECTORIES)
+foreach(kind IN ITEMS tsi handshaker)
+  set(name rateguard_sdk_fatal_${kind}_test)
+  add_executable(${name} "${RATEGUARD_REPOSITORY}/tests/sdk/fatal_output_${kind}_test.cc")
+  target_compile_features(${name} PRIVATE cxx_std_17)
+  target_include_directories(${name} PRIVATE "${CMAKE_SOURCE_DIR}" "${CMAKE_SOURCE_DIR}/include" ${rg_sdk_private_includes})
+  target_link_libraries(${name} PRIVATE grpc ${_gRPC_SSL_LIBRARIES} ${_gRPC_ALLTARGETS_LIBRARIES})
+  if(RATEGUARD_SDK_FAULT_SANITIZE)
+    target_compile_options(${name} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(${name} PRIVATE -fsanitize=address,undefined)
+  endif()
+  add_test(NAME ${name} COMMAND ${name})
+  set_tests_properties(${name} PROPERTIES TIMEOUT 30)
+endforeach()

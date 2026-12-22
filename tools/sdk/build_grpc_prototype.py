@@ -78,7 +78,7 @@ def run(args, cwd=None):
     subprocess.run([str(a) for a in args], cwd=cwd, check=True, timeout=1800)
 
 
-def build(repository, output):
+def build(repository, output, with_fault_tests=False):
     repository = repository.resolve(strict=True)
     output = output.absolute()
     need(not output.exists() and not output.is_symlink(), 'fresh_output_required')
@@ -101,6 +101,16 @@ def build(repository, output):
     run(['patch', '--dry-run', '--batch', '--fuzz=0', '-p1', '-i', patch], source)
     run(['patch', '--batch', '--fuzz=0', '-p1', '-i', patch], source)
     verify_files(source, inputs['expected_patched_files_sha256'])
+    test_overlay = None
+    if with_fault_tests:
+        fragment = repository / 'tests/sdk/native-fault-tests.cmake'
+        cmake_file = source / 'CMakeLists.txt'
+        test_overlay = {'original_cmake_sha256': digest(cmake_file),
+            'fragment_sha256': digest(fragment),
+            'tests_sha256': {name: digest(repository / 'tests/sdk' / name) for name in
+                ('fatal_output_tsi_test.cc', 'fatal_output_handshaker_test.cc')}}
+        with cmake_file.open('a') as stream:
+            stream.write('\ninclude("${RATEGUARD_REPOSITORY}/tests/sdk/native-fault-tests.cmake")\n')
     prefix, binary = output / 'prefix', output / 'build'
     options = [
         '-DCMAKE_BUILD_TYPE=RelWithDebInfo', '-DBUILD_SHARED_LIBS=ON',
@@ -114,6 +124,8 @@ def build(repository, output):
     ]
     for language in ('CSHARP', 'NODE', 'OBJECTIVE_C', 'PHP', 'PYTHON', 'RUBY'):
         options.append('-DgRPC_BUILD_GRPC_' + language + '_PLUGIN=OFF')
+    if with_fault_tests:
+        options.append('-DRATEGUARD_REPOSITORY=' + str(repository))
     run(['cmake', '-S', source, '-B', binary, '-G', 'Ninja', *options])
     run(['cmake', '--build', binary, '--parallel', '2'])
     run(['cmake', '--install', binary])
@@ -126,7 +138,7 @@ def build(repository, output):
     report = dict(schema_version=1, status='PROTOTYPE_NOT_QUALIFIED',
         source_version=SOURCE_VERSION, dsc_sha256=digest(dsc), source_archives=archives,
         local_patch_sha256=digest(patch), patched_files=inputs['expected_patched_files_sha256'],
-        cmake_options=options, libraries=libraries,
+        cmake_options=options, libraries=libraries, test_build_overlay=test_overlay,
         build_only_packages={'libprotoc-dev': subprocess.check_output(
             ['dpkg-query', '-W', '-f=${Version}', 'libprotoc-dev'], text=True).strip()},
         compiler=subprocess.check_output(['c++', '--version'], text=True).splitlines()[0],
@@ -142,8 +154,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repository', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--with-fault-tests', action='store_true')
     args = parser.parse_args()
-    build(args.repository, args.output)
+    build(args.repository, args.output, args.with_fault_tests)
 
 
 if __name__ == '__main__':
