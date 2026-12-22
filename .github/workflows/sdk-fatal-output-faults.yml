@@ -64,7 +64,7 @@ jobs:
               assert path.is_relative_to(prefix), 'System SDK fallback rejected'
           print('All three runtime SDK libraries resolve inside the experimental prefix')
           PYLINK
-            ctest --test-dir "$rg_build" --output-on-failure --no-tests=error -R '^rateguard[.](tls_alert_qualification|credential_rotation_contract)$'
+            ctest --test-dir "$rg_build" --output-on-failure --no-tests=error -R '^rateguard[.](tls_alert_qualification|credential_rotation_contract)$' -V
           done
       - name: Export finite diagnostic records and enforce rejection evidence
         run: |
@@ -75,12 +75,8 @@ jobs:
           for build in ('build-sdk-normal','build-sdk-san'):
               path=pathlib.Path(build)/'Testing/Temporary/LastTest.log'
               assert path.stat().st_size <= 1048576
-              records=[]
-              for line in path.read_text().splitlines():
-                  if line.startswith('{"diagnostic_only":true'):
-                      record=json.loads(line)
-                      assert len(json.dumps(record))<=2048
-                      records.append(record)
+              from tools.sdk.collect_tls_diagnostic import records as read_records
+              records=read_records(path)
               assert len(records)==4
               controlled=[r for r in records if r['read_first']]
               assert len(controlled)==2
