@@ -1,0 +1,146 @@
+name: sdk-vm-qualification
+on:
+  push:
+    branches: [diagnostics/sdk-vm-qualification]
+permissions:
+  contents: read
+concurrency:
+  group: sdk-fatal-output-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  prototype:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: lukka/get-cmake@56d043d188c3612951d8755da8f4b709ec951ad6
+        with:
+          cmakeVersion: 3.31.6
+          ninjaVersion: 1.11.1
+      - name: Verify source-identity rejection tests
+        run: python3 -m unittest discover -s tests/sdk -q
+      - name: Install frozen SDK and enable signed distribution sources
+        run: |
+          sudo sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
+          sudo apt-get update -qq
+          python3 - <<'PYSDK'
+          import json,subprocess
+          lock=json.load(open('build-lock.json'))
+          subprocess.run(['sudo','apt-get','install','--yes',*[k+'='+v for k,v in lock['dependencies']['package_versions'].items()]],check=True)
+          pin=lock['dependencies']['package_versions']['libprotobuf-dev']
+          metadata=subprocess.check_output(['apt-cache','show','libprotoc-dev='+pin],text=True)
+          assert '\nVersion: '+pin+'\n' in metadata and '\nSource: protobuf' in metadata
+          subprocess.run(['sudo','apt-get','install','--yes','libprotoc-dev='+pin],check=True)
+          PYSDK
+      - name: Build one source-verified experimental SDK
+        run: python3 tools/sdk/build_grpc_prototype.py --repository "$GITHUB_WORKSPACE" --output "$GITHUB_WORKSPACE/sdk-prototype" --with-fault-tests
+      - name: Check actual patched failure paths normally and under sanitizers
+        run: |
+          export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/sdk-prototype/prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          ctest --test-dir sdk-prototype/build --output-on-failure --no-tests=error -R '^rateguard_sdk_fatal_(tsi|handshaker)_test$'
+          cmake -S sdk-prototype/source -B sdk-prototype/build -DRATEGUARD_SDK_FAULT_SANITIZE=ON
+          cmake --build sdk-prototype/build --parallel 2 --target rateguard_sdk_fatal_tsi_test rateguard_sdk_fatal_handshaker_test
+          ctest --test-dir sdk-prototype/build --output-on-failure --no-tests=error -R '^rateguard_sdk_fatal_(tsi|handshaker)_test$'
+      - name: Run controlled normal and sanitizer TLS comparisons
+        run: |
+          export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/sdk-prototype/prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          for rg_build in build-sdk-normal build-sdk-san
+          do
+            rg_sanitize=OFF
+            if [ "$rg_build" = build-sdk-san ]; then rg_sanitize=ON; fi
+            cmake -S . -B "$rg_build" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_PREFIX_PATH="$GITHUB_WORKSPACE/sdk-prototype/prefix" -DRATEGUARD_FETCH_GRPC=OFF -DRATEGUARD_REQUIRE_PRODUCT_CONTRACTS=ON -DRATEGUARD_TLS_ALERT_DIAGNOSTIC=ON -DRATEGUARD_SANITIZE_SECURITY="$rg_sanitize"
+            cmake --build "$rg_build" --parallel 2 --target rateguard_tls_alert_qualification rateguard_credential_rotation_contract_tests
+            python3 - "$rg_build/rateguard_tls_alert_qualification" "$GITHUB_WORKSPACE/sdk-prototype/prefix" <<'PYLINK'
+          import pathlib,subprocess,sys
+          prefix=pathlib.Path(sys.argv[2]).resolve()
+          rows=subprocess.check_output(['ldd',sys.argv[1]],text=True).splitlines()
+          for stem in ('libgrpc.so','libgrpc++.so','libgpr.so'):
+              matches=[r for r in rows if r.strip().startswith(stem) and ' => ' in r]
+              assert len(matches)==1, 'SDK runtime library missing'
+              path=pathlib.Path(matches[0].split(' => ',1)[1].split()[0]).resolve()
+              assert path.is_relative_to(prefix), 'System SDK fallback rejected'
+          print('All three runtime SDK libraries resolve inside the experimental prefix')
+          PYLINK
+            ctest --test-dir "$rg_build" --output-on-failure --no-tests=error -R '^rateguard[.](tls_alert_qualification|credential_rotation_contract)$' -V
+          done
+      - name: Export finite diagnostic records and enforce rejection evidence
+        run: |
+          python3 - <<'PYREPORT'
+          import json,pathlib
+          output=pathlib.Path('sdk-public');output.mkdir()
+          summary={'status':'PROTOTYPE_NOT_QUALIFIED','production_sdk_lock_changed':False,'builds':[]}
+          for build in ('build-sdk-normal','build-sdk-san'):
+              path=pathlib.Path(build)/'Testing/Temporary/LastTest.log'
+              assert path.stat().st_size <= 1048576
+              from tools.sdk.collect_tls_diagnostic import records as read_records
+              records=read_records(path)
+              assert len(records)==4
+              controlled=[r for r in records if r['read_first']]
+              assert len(controlled)==2
+              assert all(r['fixed_version_bounds'] and r['minimum_set_calls']==1 for r in records)
+              summary['builds'].append({'build':build,'records':records})
+              (output/(build+'.json')).write_text(json.dumps(records,indent=2)+'\n')
+              assert all(r['original_acceptance'] for r in controlled), 'Strict certificate-alert proof remains unmet'
+          (output/'summary.json').write_text(json.dumps(summary,indent=2)+'\n')
+          PYREPORT
+      - name: Install experimental runtime SDK under a protected prefix
+        run: |
+          sudo mkdir /usr/lib/rateguard-sdk-prototype
+          sudo cp -a "$GITHUB_WORKSPACE/sdk-prototype/prefix/." /usr/lib/rateguard-sdk-prototype/
+          sudo chown -R root:root /usr/lib/rateguard-sdk-prototype
+          sudo chmod -R go-w /usr/lib/rateguard-sdk-prototype
+      - name: Build composed runtime against the experimental SDK
+        run: |
+          export LD_LIBRARY_PATH=/usr/lib/rateguard-sdk-prototype/lib
+          cmake -S . -B build-sdk-normal -DCMAKE_PREFIX_PATH=/usr/lib/rateguard-sdk-prototype -DgRPC_DIR=/usr/lib/rateguard-sdk-prototype/lib/cmake/grpc
+          cmake --build build-sdk-normal --parallel 2 --target rateguard_supervisor rateguard_role rateguard_authority_role rateguard_replica_role rateguard_adapter_role rateguard_witness_role rateguard_recovery_inspect rateguard_history_inspect rateguard_clock_linux_smoke rateguard_credential_rotation_probe
+          python3 tools/runtime/build_image.py --build-dir "$GITHUB_WORKSPACE/build-sdk-normal" --output "$GITHUB_WORKSPACE/build-sdk-normal/runtime-image.json"
+          python3 - <<'PYPINS'
+          import hashlib,json,pathlib,subprocess
+          sdk=json.load(open('sdk-prototype/prototype-build.json'))
+          image=json.load(open('build-sdk-normal/runtime-image.json'))
+          prefix=pathlib.Path('/usr/lib/rateguard-sdk-prototype')
+          for info in sdk['libraries'].values():
+              path=prefix/info['path']
+              assert hashlib.sha256(path.read_bytes()).hexdigest()==info['sha256']
+              soname=subprocess.check_output(['readelf','-d',str(path)],text=True)
+              line=next(row for row in soname.splitlines() if '(SONAME)' in row)
+              name=line.split('[',1)[1].split(']',1)[0]
+              assert image['files_sha256']['library:'+name]==info['sha256'], 'Image SDK mismatch'
+          proof={'status':'PROTOTYPE_NOT_QUALIFIED','image_id':image['image_id'],'local_patch_sha256':sdk['local_patch_sha256'],'libraries':sdk['libraries'],'image_library_binding_verified':True}
+          pathlib.Path('build-sdk-normal/runtime-sdk-provenance.json').write_text(json.dumps(proof,sort_keys=True)+'\n')
+          PYPINS
+      - name: Install exact disposable VM host tools
+        run: |
+          python3 - <<'PYHOST'
+          import json,subprocess
+          lock=json.load(open('tools/runtime/vm-fixture-lock.json'))
+          subprocess.run(['sudo','apt-get','install','--yes',*[k+'='+v for k,v in lock['host_packages'].items()]],check=True)
+          PYHOST
+      - name: Verify reboot and credential rotation with the experimental SDK
+        run: python3 tools/runtime/vm_ci.py --source-root "$GITHUB_WORKSPACE" --build-dir "$GITHUB_WORKSPACE/build-sdk-normal" --image-manifest "$GITHUB_WORKSPACE/build-sdk-normal/runtime-image.json" --work-dir "/tmp/rgvm-sdk-${{ github.run_id }}" --output-dir "$GITHUB_WORKSPACE/build-sdk-vm" --download --deadline-seconds 1200 --boot-timeout 600
+      - name: Publish bounded experimental VM result
+        if: ${{ always() }}
+        run: |
+          python3 - <<'PYVM'
+          import json,pathlib
+          p=pathlib.Path('build-sdk-vm/controlled-vm-ci-result.json')
+          if p.is_file():
+              assert p.stat().st_size<=1048576
+              print(json.dumps({'experimental_sdk':True,'release_acceptance':'NOT_EVALUATED','evidence':json.loads(p.read_text())},sort_keys=True))
+          PYVM
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ always() }}
+        with:
+          name: sdk-fatal-output-${{ github.run_id }}
+          path: |
+            sdk-prototype/prototype-build.json
+            sdk-public/*.json
+            build-sdk-vm/controlled-vm-ci-result.json
+            build-sdk-normal/runtime-image.json
+            build-sdk-normal/runtime-sdk-provenance.json
+          retention-days: 7
+          if-no-files-found: warn
