@@ -12,6 +12,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
+      RATEGUARD_VM_WORKDIR: /tmp/rgvm-ci-sdk-${{ github.run_id }}
       ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
       UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
     steps:
@@ -35,6 +36,14 @@ jobs:
           assert '\nVersion: '+pin+'\n' in metadata and '\nSource: protobuf' in metadata
           subprocess.run(['sudo','apt-get','install','--yes','libprotoc-dev='+pin],check=True)
           PYSDK
+      - name: Validate VM directory contract before SDK compilation
+        run: |
+          python3 - <<'PYPATH'
+          import importlib.util,os,pathlib
+          spec=importlib.util.spec_from_file_location('vm_ci','tools/runtime/vm_ci.py')
+          ci=importlib.util.module_from_spec(spec);spec.loader.exec_module(ci)
+          ci.checked_work_directories(pathlib.Path(os.environ['RATEGUARD_VM_WORKDIR']),pathlib.Path('build-sdk-vm').resolve())
+          PYPATH
       - name: Build one source-verified experimental SDK
         run: python3 tools/sdk/build_grpc_prototype.py --repository "$GITHUB_WORKSPACE" --output "$GITHUB_WORKSPACE/sdk-prototype" --with-fault-tests
       - name: Check actual patched failure paths normally and under sanitizers
@@ -121,7 +130,7 @@ jobs:
           subprocess.run(['sudo','apt-get','install','--yes',*[k+'='+v for k,v in lock['host_packages'].items()]],check=True)
           PYHOST
       - name: Verify reboot and credential rotation with the experimental SDK
-        run: python3 tools/runtime/vm_ci.py --source-root "$GITHUB_WORKSPACE" --build-dir "$GITHUB_WORKSPACE/build-sdk-normal" --image-manifest "$GITHUB_WORKSPACE/build-sdk-normal/runtime-image.json" --work-dir "/tmp/rgvm-sdk-${{ github.run_id }}" --output-dir "$GITHUB_WORKSPACE/build-sdk-vm" --download --deadline-seconds 1200 --boot-timeout 600
+        run: python3 tools/runtime/vm_ci.py --source-root "$GITHUB_WORKSPACE" --build-dir "$GITHUB_WORKSPACE/build-sdk-normal" --image-manifest "$GITHUB_WORKSPACE/build-sdk-normal/runtime-image.json" --work-dir "$RATEGUARD_VM_WORKDIR" --output-dir "$GITHUB_WORKSPACE/build-sdk-vm" --download --deadline-seconds 1200 --boot-timeout 600
       - name: Publish bounded experimental VM result
         if: ${{ always() }}
         run: |

@@ -109,6 +109,14 @@ class CiTests(unittest.TestCase):
         return ci.orchestrate(self.source, self.build, self.manifest, self.work, self.output,
                               download=True, operations=operations, deadline_context=lambda _: contextlib.nullcontext())
 
+    def test_sdk_workflow_paths_use_the_same_runtime_contract(self):
+        parent = Path(self.short_temp.name)
+        output = parent / 'sdk-public'
+        valid = parent / 'rgvm-ci-sdk-51849597611'
+        self.assertEqual(ci.checked_work_directories(valid, output), (valid, output))
+        with self.assertRaisesRegex(ci.Blocked, 'short_owned_ci_workdir_required'):
+            ci.checked_work_directories(parent / 'rgvm-sdk-51849597611', output)
+
     def test_order_exact_pins_paths_private_fixture_and_public_allowlist(self):
         ops = FakeOperations()
         result = self.run_ci(ops)

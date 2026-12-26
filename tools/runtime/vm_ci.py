@@ -375,12 +375,17 @@ def public_reboot(report):
     return result
 
 
-def orchestrate(source, build, image_manifest, workdir, output, cloud_image=None, download=False,
-                deadline_seconds=1200, boot_timeout=300, operations=None, deadline_context=deadline):
-    source, build, image_manifest = Path(source).resolve(strict=True), Path(build).resolve(strict=True), Path(image_manifest).resolve(strict=True)
+def checked_work_directories(workdir, output):
     workdir, output = new_directory(workdir), new_directory(output)
     need(workdir != output and workdir not in output.parents and output not in workdir.parents, 'separate_private_and_public_directories')
     need(workdir.name.startswith('rgvm-ci-') and len(str(workdir / 'rgvm-guest/qmp.sock').encode()) < 108, 'short_owned_ci_workdir_required')
+    return workdir, output
+
+
+def orchestrate(source, build, image_manifest, workdir, output, cloud_image=None, download=False,
+                deadline_seconds=1200, boot_timeout=300, operations=None, deadline_context=deadline):
+    source, build, image_manifest = Path(source).resolve(strict=True), Path(build).resolve(strict=True), Path(image_manifest).resolve(strict=True)
+    workdir, output = checked_work_directories(workdir, output)
     need((cloud_image is not None) != download and 60 <= deadline_seconds <= 1800 and 10 <= boot_timeout <= 900,
          'bounded_explicit_vm_inputs_required')
     workdir.mkdir(mode=0o700)
