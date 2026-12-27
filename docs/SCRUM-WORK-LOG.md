@@ -1176,3 +1176,24 @@ Historical entries below are reconstructed from retained handoffs and GitHub evi
 - **Root / native result:** Run 51120921328 built the patched SDK, verified all three loaded runtime SDK libraries under the experimental prefix, and completed the normal and sanitizer TLS control groups. It failed in the result collector: the fixture's added completed-handshake field changed JSON key order. Therefore no certificate-alert result was accepted. The collector now parses JSON structurally, enforces a finite schema, independently checks the native predicate against raw evidence, and preserves missing-alert failure. Twelve portable source/collector tests passed. Verbose fixture output now survives in the job log.
 - **Independent tester / acceptance_audit:** Authored two native executables using the actual patched implementation translation units. Cases cover zero/bounded/oversized output, sticky failure, no result, immediate/deferred write completion and error, shutdown, cleanup and the actual HandshakeManager's original 20 ms timer. No native execution was claimed. Root reviewed API layouts, added a null-buffer negative control, enabled CTest explicitly and preserved SDK include paths and sanitizer flags in the test overlay.
 - **Root / publication:** Published the fault-test branch ending `230356f`; run 51124100482 is active. The superseded run 51123183352 was cancelled after the concrete collector correction, not because observation timed out. These builds remain experimental; SDK fault results, wire-alert evidence, clean reproductions, image identities, VM recovery and numerical gates remain open. Final PR 13 is unmerged.
+
+
+## LOG-135 — 2026-12-25: native SDK proof and packaged VM candidate
+
+- **Root evidence review:** Exact-source run 51124100482 succeeded. Both native fault groups passed in normal and sanitizer builds. Both TLS control groups passed in normal and sanitizer builds. All eight TLS observations reported certificate alert 48 and original acceptance true, with positive controls and fixed-version/identity checks preserved. Runtime library paths were verified under the experimental SDK prefix. This is component evidence, not release qualification.
+- **Root packaging:** Prepared a controlled VM candidate that installs experimental SDK files under a separate root-owned, non-group/world-writable /usr/lib prefix. Existing dependency path/owner checks remain unchanged. Every custom core-library hash must match the packaged image's SONAME entry before VM execution. SDK provenance is a separate sidecar; the runtime image schema and production build lock remain unchanged.
+- **Validation:** Eight workflow shell blocks and embedded Python parsed successfully. The VM candidate repeats the native failure/TLS controls before composed runtime packaging. New source/image/SDK evidence is required; no recovery result or numerical result is claimed in advance. Final PR 13 remains unmerged.
+
+
+## LOG-136 — VM path preflight repair
+
+- **Root:** Run 51849597611 repeated the native SDK fault and TLS controls successfully, built the composed runtime image and checked the custom SDK library hashes. The VM was not provisioned: the workflow supplied rgvm-sdk-* while the harness requires rgvm-ci-*. This was a workflow wiring error, not a failed credential-rejection result.
+- **Repair:** Use one RATEGUARD_VM_WORKDIR value with the required short prefix. Extract the unchanged private/public-directory contract into checked_work_directories and call that same function before SDK compilation and during VM orchestration. Preserve the 108-byte socket-path bound, freshness, separation, and ownership rules.
+- **Verification:** All 25 VM CI portable tests passed, including acceptance of the corrected SDK path and rejection of the exact old failed prefix. Native VM and release qualification remain pending. No production SDK lock or final PR 13 merge changed.
+
+
+## LOG-137 — distinguish successor Start uncertainty without changing safety
+
+- Run 51891605326 passed SDK/TLS checks but stopped at successor_active with StartUncertain. This did not reach credential rotation and supplies no new rotation acceptance.
+- Root source review found that deadline creation, Unix HTTP failure, non-204 Docker response and exceptions all collapsed into the same label. Added one finite failure-only record with stage, fixed role name, bounded code and request-possibly-sent flag. No raw Docker response, path, certificate or participant ID is exported.
+- All original StartUncertain returns, durable start-dispatch state, deadlines, no-retry rules and fencing requirements remain unchanged. Python projection tests verify the full public-report path, invalid/private-field rejection and status categories. Three new tests and 95 existing VM tests pass. Native compilation and actual diagnosis remain pending.
