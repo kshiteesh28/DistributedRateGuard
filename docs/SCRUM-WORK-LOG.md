@@ -1190,3 +1190,10 @@ Historical entries below are reconstructed from retained handoffs and GitHub evi
 - **Root:** Run 51849597611 repeated the native SDK fault and TLS controls successfully, built the composed runtime image and checked the custom SDK library hashes. The VM was not provisioned: the workflow supplied rgvm-sdk-* while the harness requires rgvm-ci-*. This was a workflow wiring error, not a failed credential-rejection result.
 - **Repair:** Use one RATEGUARD_VM_WORKDIR value with the required short prefix. Extract the unchanged private/public-directory contract into checked_work_directories and call that same function before SDK compilation and during VM orchestration. Preserve the 108-byte socket-path bound, freshness, separation, and ownership rules.
 - **Verification:** All 25 VM CI portable tests passed, including acceptance of the corrected SDK path and rejection of the exact old failed prefix. Native VM and release qualification remain pending. No production SDK lock or final PR 13 merge changed.
+
+
+## LOG-137 — distinguish successor Start uncertainty without changing safety
+
+- Run 51891605326 passed SDK/TLS checks but stopped at successor_active with StartUncertain. This did not reach credential rotation and supplies no new rotation acceptance.
+- Root source review found that deadline creation, Unix HTTP failure, non-204 Docker response and exceptions all collapsed into the same label. Added one finite failure-only record with stage, fixed role name, bounded code and request-possibly-sent flag. No raw Docker response, path, certificate or participant ID is exported.
+- All original StartUncertain returns, durable start-dispatch state, deadlines, no-retry rules and fencing requirements remain unchanged. Python projection tests verify the full public-report path, invalid/private-field rejection and status categories. Three new tests and 95 existing VM tests pass. Native compilation and actual diagnosis remain pending.

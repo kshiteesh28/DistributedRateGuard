@@ -44,6 +44,8 @@ jobs:
           ci=importlib.util.module_from_spec(spec);spec.loader.exec_module(ci)
           ci.checked_work_directories(pathlib.Path(os.environ['RATEGUARD_VM_WORKDIR']),pathlib.Path('build-sdk-vm').resolve())
           PYPATH
+      - name: Check launch failure projection before SDK build
+        run: python3 -m unittest discover -s tests/runtime -p test_launch_start_projection.py -q
       - name: Build one source-verified experimental SDK
         run: python3 tools/sdk/build_grpc_prototype.py --repository "$GITHUB_WORKSPACE" --output "$GITHUB_WORKSPACE/sdk-prototype" --with-fault-tests
       - name: Check actual patched failure paths normally and under sanitizers

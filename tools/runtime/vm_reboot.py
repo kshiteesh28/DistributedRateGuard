@@ -146,6 +146,19 @@ READINESS_HEALTH = {'clock_healthy','wall_healthy','recorder_stopped','witness_h
 def readiness_diagnostic(value):
     if type(value) is not dict:
         return None
+    if 'launch_start_stage' in value:
+        stages={'deadline','transport','http','exception'}
+        if (set(value)!={'launch_start_stage','participant_role','code','request_possibly_sent'} or
+                value['launch_start_stage'] not in stages or
+                value['participant_role'] not in ('authority','witness','replica','adapter','unknown') or
+                type(value['code']) is not int or type(value['request_possibly_sent']) is not bool):
+            return None
+        stage,code=value['launch_start_stage'],value['code']
+        if not ((stage=='http' and 100<=code<=599) or
+                (stage=='transport' and 0<=code<=12) or
+                (stage in ('deadline','exception') and code==0)):
+            return None
+        return dict(value)
     result = {}
     if type(value.get('readiness_stage')) is str and value['readiness_stage'] in READINESS_STAGES:
         result['readiness_stage'] = value['readiness_stage']

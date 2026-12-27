@@ -17,6 +17,9 @@ using platform::file::UniqueFd;
 bool Ok(const LaunchStatus&s){return std::holds_alternative<std::monostate>(s);}
 std::string Hex(const auto&a){constexpr char h[]="0123456789abcdef";std::string s;for(auto b:a){s+=h[b>>4];s+=h[b&15];}return s;}
 const char* Role(ParticipantRole r){switch(r){case ParticipantRole::Authority:return "authority";case ParticipantRole::Replica:return "replica";case ParticipantRole::Adapter:return "adapter";case ParticipantRole::Witness:return "witness";}return "invalid";}
+void StartDiagnostic(const char* stage,const char* role,unsigned code,bool sent) noexcept {
+ try { std::cerr<<Json{{"launch_start_stage",stage},{"participant_role",role},{"code",code},{"request_possibly_sent",sent}}.dump()<<"\n"; } catch(...) {}
+}
 DockerCreateIntentIdentity Intent(const LaunchEpoch&e,const LaunchRecord&r){
  return {e.metadata.domain_id,e.metadata.epoch_id,e.metadata.authority_incarnation,e.metadata.policy_digest,
   r.spec.participant.role,r.spec.participant.slot_id,r.spec.participant.participant_id,r.spec.participant.incarnation,
@@ -189,15 +192,16 @@ LaunchStatus ContainerLauncher::StartAll(std::size_t index,BootstrapStore& store
   }
   for(std::size_t i=0;i<epoch.records.size();++i){auto r=epoch.records[i];r.phase=LaunchRecordPhase::StartDispatched;r.start_uncertain=true;
    auto saved=journal_.UpdateRecord(index,i,r);if(!Ok(saved))return saved;
-   auto deadline=MakeDefaultInspectDeadline(clock_);if(!std::holds_alternative<ControllerDeadline>(deadline))return LaunchError::StartUncertain;
+   auto deadline=MakeDefaultInspectDeadline(clock_);if(!std::holds_alternative<ControllerDeadline>(deadline)){StartDiagnostic("deadline",Role(r.spec.participant.role),0,false);return LaunchError::StartUncertain;}
    if(!Ok(journal_.Validate()))return LaunchError::OwnerLost;
    auto reply=transport_->RoundTrip(UnixHttpMethod::Post,"/v"+api_+"/containers/"+r.container_id+"/start",std::get<ControllerDeadline>(deadline).at,cancel_);
-   auto* response=std::get_if<UnixHttpResponse>(&reply);if(!response||response->status!=204)return LaunchError::StartUncertain;
+   if(auto* failure=std::get_if<UnixHttpFailure>(&reply)){StartDiagnostic("transport",Role(r.spec.participant.role),static_cast<unsigned>(failure->reason),failure->request_possibly_sent);return LaunchError::StartUncertain;}
+   auto* response=std::get_if<UnixHttpResponse>(&reply);if(!response||response->status!=204){StartDiagnostic("http",Role(r.spec.participant.role),response?response->status:0,true);return LaunchError::StartUncertain;}
    r.phase=LaunchRecordPhase::StartReturned;r.start_uncertain=false;saved=journal_.UpdateRecord(index,i,r);if(!Ok(saved))return saved;
    auto observed=Observe(index,i,&store);if(!Ok(observed))return observed;
   }
   return std::monostate{};
- }catch(...){return LaunchError::StartUncertain;}
+ }catch(...){StartDiagnostic("exception","unknown",0,true);return LaunchError::StartUncertain;}
 }
 void ContainerLauncher::JoinStarts() noexcept {std::lock_guard lock(starts_);}
 LaunchStatus ContainerLauncher::Reconcile(std::size_t index) noexcept {
