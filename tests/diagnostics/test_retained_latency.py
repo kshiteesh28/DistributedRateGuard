@@ -212,12 +212,26 @@ class RetainedLatencyTest(unittest.TestCase):
         files['alias/'] = ''
         self.assertEqual(evaluate(files, 'alias')['reason'], 'duplicate_zip_entry')
 
-    def test_deeply_nested_json_returns_fixed_error_without_input_text(self):
+    def test_deeply_nested_row_is_rejected_without_input_text(self):
         files = fixture()
-        files[PREFIX + 'frozen.jsonl'] = '[' * 2000 + '0' + ']' * 2000 + '\n'
+        private_payload = 'private-nested-payload'
+        files[PREFIX + 'frozen.jsonl'] = '[' * 2000 + json.dumps(private_payload) + ']' * 2000 + '\n'
         result = evaluate(files)
         self.assertEqual(result['status'], 'ERROR')
+        # Python versions differ in parser recursion limits. Successful parsing
+        # still reaches the mandatory object-row check and must reject the list.
+        self.assertIn(result['reason'], ('malformed_artifact', 'row_shape'))
+        self.assertEqual(result['epochs'], [])
+        self.assertNotIn(private_payload, json.dumps(result))
+
+    def test_parser_recursion_failure_returns_fixed_error_without_exception_text(self):
+        data = archive(fixture())
+        with patch.object(diagnostic.json, 'loads', side_effect=RecursionError('private-parser-error')):
+            result = diagnostic.analyze(data, hashlib.sha256(data).hexdigest())
+        self.assertEqual(result['status'], 'ERROR')
         self.assertEqual(result['reason'], 'malformed_artifact')
+        self.assertEqual(result['epochs'], [])
+        self.assertNotIn('private-parser-error', json.dumps(result))
 
     def test_digest_and_resource_caps_are_enforced(self):
         data = archive(fixture())
