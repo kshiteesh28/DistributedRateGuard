@@ -1,0 +1,70 @@
+name: strict-retained-latency-diagnostic
+on:
+  push:
+    branches: [diagnostics/strict-retained-latency]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Test bounded offline diagnostic
+        run: python3 -m unittest discover -s tests/diagnostics -p test_retained_latency.py -v
+      - name: Fetch one immutable historical artifact without rebuilding
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PYFETCH'
+          import hashlib,json,pathlib,resource,subprocess
+          repo='kshiteesh28/DistributedRateGuard'
+          run_id=50907880884
+          artifact_id=17488205566
+          expected='c7beb945dc6ec5e4f744835703c2240ffa4529213b5df3de0271a90e656dd8f9'
+          expected_head='b6dc6b8841d3b506ca0f2bfc1b5aa8744d6cdd40'
+          def api(path):
+              result=subprocess.run(['gh','api','repos/'+repo+'/'+path],capture_output=True,timeout=60)
+              if result.returncode or len(result.stdout)>1048576:
+                  raise RuntimeError('historical_metadata_unavailable')
+              return json.loads(result.stdout)
+          run=api('actions/runs/'+str(run_id))
+          listing=api('actions/runs/'+str(run_id)+'/artifacts?per_page=100')
+          rows=[a for a in listing['artifacts'] if a.get('id')==artifact_id]
+          if run.get('head_sha')!=expected_head or len(rows)!=1:
+              raise RuntimeError('historical_source_binding_mismatch')
+          item=rows[0]
+          if (item.get('expired') is not False or item.get('digest')!='sha256:'+expected or
+              item.get('size_in_bytes')!=759883 or item.get('name')!='rg001-build-manifest-50907880884-1' or
+              item.get('workflow_run',{}).get('id')!=run_id or item.get('workflow_run',{}).get('head_sha')!=expected_head):
+              raise RuntimeError('historical_artifact_identity_mismatch')
+          def bound_file():
+              resource.setrlimit(resource.RLIMIT_FSIZE,(8388608,8388608))
+          with open('historical-artifact.zip','xb') as out:
+              result=subprocess.run(['gh','api','repos/'+repo+'/actions/artifacts/'+str(artifact_id)+'/zip'],
+                  stdout=out,stderr=subprocess.PIPE,timeout=120,preexec_fn=bound_file)
+          if result.returncode:
+              raise RuntimeError('historical_artifact_fetch_failed')
+          path=pathlib.Path('historical-artifact.zip')
+          observed=hashlib.sha256(path.read_bytes()).hexdigest()
+          if observed!=expected or path.stat().st_size!=759883:
+              raise RuntimeError('historical_archive_digest_mismatch')
+          pathlib.Path('artifact-source.json').write_text(json.dumps({
+              'run_id':run_id,'artifact_id':artifact_id,'workflow_head':expected_head,
+              'archive_sha256':observed,'archive_bytes':path.stat().st_size,
+              'release_acceptance':'NOT_EVALUATED'},sort_keys=True)+'\n')
+          PYFETCH
+      - name: Analyze retained synthetic timing evidence
+        run: |
+          python3 tools/diagnostics/retained_latency.py --artifact historical-artifact.zip --expected-sha256 c7beb945dc6ec5e4f744835703c2240ffa4529213b5df3de0271a90e656dd8f9 --output retained-latency.json
+          cat retained-latency.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ always() }}
+        with:
+          name: retained-latency-${{ github.run_id }}
+          path: |
+            artifact-source.json
+            retained-latency.json
+          retention-days: 30
+          if-no-files-found: error
