@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "scope": "journal_subphase_component_diagnostic",
+  "source_commit": "7fe69aae352bebcb17d8e494db1f3cd13309917e",
+  "run_id": 52146051578,
+  "job_id": 161245820836,
+  "overall_workflow": "FAIL",
+  "normal_test_groups_passed": 12,
+  "sanitizer_test_groups_passed": 7,
+  "smoke": {
+    "validated_decisions": 20,
+    "history_verdict": "PASS",
+    "performance_acceptance": "NOT_EVALUATED"
+  },
+  "stress": {
+    "scheduled_attempts": 100000,
+    "verdict": "FAIL",
+    "accepted_campaign_decisions": 0,
+    "first_authority_diagnostic": {
+      "after_response_250us": 0,
+      "before_send_250us": 1,
+      "reason": "WitnessCommitFailure",
+      "reason_code": 18,
+      "response_250us": 84,
+      "witness_commitment": 1,
+      "witness_error": 17,
+      "witness_failure_present": true,
+      "witness_stage": 8
+    },
+    "witness_healthy": true,
+    "journal_drain_stage": "NOT_OBSERVED",
+    "classification_scope": "Local receive failure; peer identity change, deadline expiry and fsync causality not established"
+  },
+  "artifact": {
+    "id": 17989883546,
+    "sha256": "b63056cf3771acc24f756c95f40527dc9adeb58f52718841cb0a483d979b39db"
+  },
+  "release_acceptance": "NOT_EVALUATED",
+  "old_callerwait_failure": "NOT_REPRODUCED_OR_RESOLVED"
+}
