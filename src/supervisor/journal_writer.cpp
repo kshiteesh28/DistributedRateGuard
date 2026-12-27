@@ -720,7 +720,7 @@ Result<DurableAck> JournalWriter::AppendAndFlush(
     return Error::StateMismatch;
   }
   if (deadline.value <= now.value) {
-    RecordDrain(*state_,Error::DurabilityUncertain,JournalDrainStage::CallerWait);
+    RecordDrain(*state_,Error::DurabilityUncertain,JournalDrainStage::CallerDeadlineBeforeQueue);
     state_->draining.store(true, std::memory_order_release);
     return Error::DurabilityUncertain;
   }
@@ -757,8 +757,10 @@ Result<DurableAck> JournalWriter::AppendAndFlush(
       if (pending->complete && pending->result) return std::move(*pending->result);
     }
     platform::MonoNanos current{};
-    if (!ClockNow(*state_->clock, current) || current.value >= effective_deadline.value) {
-      RecordDrain(*state_,Error::DurabilityUncertain,JournalDrainStage::CallerWait);
+    const bool clock_ok=ClockNow(*state_->clock, current);
+    if (!clock_ok || current.value >= effective_deadline.value) {
+      RecordDrain(*state_,Error::DurabilityUncertain,clock_ok?
+          JournalDrainStage::CallerWait:JournalDrainStage::CallerClockWhileWaiting);
       {
         std::lock_guard lock(pending->mutex);
         pending->caller_timed_out = true;

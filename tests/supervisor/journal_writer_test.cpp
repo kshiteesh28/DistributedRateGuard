@@ -7,13 +7,17 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <fcntl.h>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <span>
@@ -26,6 +30,11 @@ namespace {
 using namespace rateguard;
 using namespace rateguard::supervisor;
 using namespace rateguard::supervisor::witness_v1;
+
+static_assert(static_cast<unsigned>(JournalDrainStage::CallerWait)==14);
+static_assert(static_cast<unsigned>(JournalDrainStage::Stop)==18);
+static_assert(static_cast<unsigned>(JournalDrainStage::CallerDeadlineBeforeQueue)==19);
+static_assert(static_cast<unsigned>(JournalDrainStage::CallerClockWhileWaiting)==20);
 
 int failures = 0;
 #define CHECK(expr) do { if (!(expr)) { std::cerr << __FILE__ << ':' << __LINE__ \
@@ -46,7 +55,7 @@ class FixedClock final : public platform::IClock {
   platform::ClockResult<platform::ClockIdentity> Provenance() override {
     return Identity();
   }
-  bool Healthy() const override { return true; }
+  bool Healthy() const override { return healthy_.load(std::memory_order_relaxed); }
   static platform::ClockIdentity Identity() {
     platform::ClockIdentity identity{};
     identity.boot_uuid = Fill<16>(0x11);
@@ -56,8 +65,10 @@ class FixedClock final : public platform::IClock {
     return identity;
   }
   void Set(std::uint64_t value) noexcept { now_.store(value, std::memory_order_relaxed); }
+  void SetHealthy(bool value) noexcept { healthy_.store(value, std::memory_order_relaxed); }
  private:
   std::atomic<std::uint64_t> now_{100};
+  std::atomic<bool> healthy_{true};
 };
 
 class OneFault final : public IJournalIo {
@@ -69,6 +80,33 @@ class OneFault final : public IJournalIo {
  private:
   JournalIoPoint target_;
   std::atomic<bool> fired_{false};
+};
+
+// Deterministically hold the worker after dequeue without using sleep timing.
+// This changes no production deadline; the wall-clock wait is a test watchdog.
+class HoldBeforeWrite final : public IJournalIo {
+ public:
+  bool FailAt(JournalIoPoint point) noexcept override {
+    if(point!=JournalIoPoint::BeforeRecordWrite)return false;
+    std::unique_lock lock(mutex_);
+    entered_=true;
+    cv_.notify_all();
+    cv_.wait(lock,[&]{return released_;});
+    return false;
+  }
+  bool WaitUntilEntered() {
+    std::unique_lock lock(mutex_);
+    return cv_.wait_for(lock,std::chrono::seconds(5),[&]{return entered_;});
+  }
+  void Release() {
+    std::lock_guard lock(mutex_);
+    released_=true;
+    cv_.notify_all();
+  }
+ private:
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  bool entered_{},released_{};
 };
 
 std::string PolicyJson() {
@@ -433,6 +471,76 @@ void TestRejectsInvalidInputBeforeQueueing() {
   CHECK(!writer->draining());
 }
 
+void TestDeadlineBeforeQueueIsDistinctAndDrains() {
+  // Exact equality is expired, as is an earlier deadline. Neither is enqueued.
+  for(const auto deadline:{99ULL,100ULL}) {
+    Fixture fixture;
+    CHECK(fixture.ready);
+    if(!fixture.ready)return;
+    auto created=JournalWriter::CreateNew(*fixture.owner,*fixture.seed,fixture.clock);
+    CHECK(std::holds_alternative<std::unique_ptr<JournalWriter>>(created));
+    if(!std::holds_alternative<std::unique_ptr<JournalWriter>>(created))return;
+    auto writer=std::move(std::get<std::unique_ptr<JournalWriter>>(created));
+    const auto commit=fixture.Commit();
+    const auto result=writer->AppendAndFlush(commit,platform::MonoNanos{deadline});
+    CHECK(std::holds_alternative<Error>(result));
+    if(const auto* error=std::get_if<Error>(&result))CHECK(*error==Error::DurabilityUncertain);
+    CHECK(writer->draining());
+    CHECK(ReadFile(fixture.JournalPath()).size()==kFileHeaderBytes);
+    const auto first=writer->drain_diagnostic();
+    CHECK(first&&first->stage==JournalDrainStage::CallerDeadlineBeforeQueue&&
+          first->error==Error::DurabilityUncertain);
+    CHECK(writer->QueryAck(commit).state==AckQueryState::Unknown);
+    CHECK(std::get<Error>(writer->AppendAndFlush(commit,platform::MonoNanos{50'000'100}))==Error::Draining);
+    const auto retained=writer->drain_diagnostic();
+    CHECK(retained&&first&&retained->stage==first->stage&&retained->error==first->error);
+  }
+}
+
+void TestQueuedCallerExpiryAndClockFailureAreDistinct() {
+  for(const bool clock_failure:{false,true}) {
+    Fixture fixture;
+    CHECK(fixture.ready);
+    if(!fixture.ready)return;
+    HoldBeforeWrite hold;
+    auto created=JournalWriter::CreateNew(*fixture.owner,*fixture.seed,fixture.clock,&hold);
+    CHECK(std::holds_alternative<std::unique_ptr<JournalWriter>>(created));
+    if(!std::holds_alternative<std::unique_ptr<JournalWriter>>(created))return;
+    auto writer=std::move(std::get<std::unique_ptr<JournalWriter>>(created));
+    const auto commit=fixture.Commit();
+    auto caller=std::async(std::launch::async,[&]{
+      return writer->AppendAndFlush(commit,platform::MonoNanos{50'000'100});
+    });
+    const bool entered=hold.WaitUntilEntered();
+    CHECK(entered);
+    if(entered) {
+      if(clock_failure)fixture.clock.SetHealthy(false);
+      // Incoming deadline is still future: equality to the original internal
+      // 20 ms completion bound must expire without extending that bound.
+      else fixture.clock.Set(20'000'100);
+    }
+    const bool finished=caller.wait_for(std::chrono::seconds(5))==std::future_status::ready;
+    CHECK(finished);
+    const auto first=writer->drain_diagnostic();
+    const auto expected=clock_failure?JournalDrainStage::CallerClockWhileWaiting:
+        JournalDrainStage::CallerWait;
+    if(entered&&finished) {
+      CHECK(first&&first->stage==expected&&first->error==Error::DurabilityUncertain);
+      CHECK(writer->draining());
+      CHECK(ReadFile(fixture.JournalPath()).size()==kFileHeaderBytes);
+      CHECK(writer->QueryAck(commit).state==AckQueryState::Unknown);
+    }
+    // Always release before waiting for writer destruction, including failures.
+    hold.Release();
+    const auto result=caller.get();
+    CHECK(std::holds_alternative<Error>(result));
+    if(const auto* error=std::get_if<Error>(&result))CHECK(*error==Error::DurabilityUncertain);
+    CHECK(std::get<Error>(writer->AppendAndFlush(commit,platform::MonoNanos{50'000'100}))==Error::Draining);
+    const auto retained=writer->drain_diagnostic();
+    if(entered&&finished)CHECK(retained&&first&&retained->stage==first->stage&&retained->error==first->error);
+  }
+}
+
 void TestClockRegressionAndJournalMutationFailClosed() {
   {
     Fixture fixture;
@@ -516,6 +624,8 @@ int main() {
   TestHeaderFaultsDoNotReturnWriter();
   TestRecordFaultsAndPostSyncQuery();
   TestRejectsInvalidInputBeforeQueueing();
+  TestDeadlineBeforeQueueIsDistinctAndDrains();
+  TestQueuedCallerExpiryAndClockFailureAreDistinct();
   TestClockRegressionAndJournalMutationFailClosed();
   TestTruncatedJournalFailsClosed();
   return failures == 0 ? 0 : 1;

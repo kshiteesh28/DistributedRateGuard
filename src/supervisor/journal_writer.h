@@ -42,6 +42,9 @@ enum class JournalDrainStage : std::uint8_t {
   Owner=1, Clock, CommitTime, QueueDeadline, Paths, Contents, Validation,
   Encoding, Write, Sync, AfterSyncPaths, AfterSyncChecks, AfterSyncFault,
   CallerWait, CallerClock, CallerCommitTime, Exception, Stop,
+  // Append-only values preserve existing diagnostic codes. CallerWait now
+  // identifies expiry after enqueue; these distinguish the other two paths.
+  CallerDeadlineBeforeQueue, CallerClockWhileWaiting,
 };
 struct JournalDrainDiagnostic final {
   JournalDrainStage stage;
